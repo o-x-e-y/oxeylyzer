@@ -144,12 +144,9 @@ fn run_one(
         ),
         AlgorithmKind::Ils => drive(
             // tuned 2026-06-12: (5, 25) found the optimum ~8x/min — the best
-            // of all tuned configs; (6, 25) and (5, 35) perform comparably
-            &IteratedLocalSearch {
-                analyzer,
-                perturb_swaps: 5,
-                rounds: 25,
-            },
+            // of all tuned configs; (6, 25) and (5, 35) perform comparably.
+            // Params live in oxeylyzer_core::generate::ils (TUNED_* / ::tuned).
+            &IteratedLocalSearch::tuned(analyzer),
             idx,
             analyzer,
             basis,

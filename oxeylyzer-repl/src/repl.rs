@@ -403,7 +403,7 @@ impl Repl {
             }
         };
 
-        let count = count.unwrap_or(2500);
+        let count = count.unwrap_or(700);
         let pins = match pin_chars {
             Some(chars) => self.pin_positions(&layout, chars),
             None => vec![],

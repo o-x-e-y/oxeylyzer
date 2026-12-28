@@ -5,6 +5,8 @@ use std::fmt::Write;
 use itertools::{EitherOrBoth, Itertools};
 use oxeylyzer_core::fast_layout::*;
 use oxeylyzer_core::generate::LayoutStats;
+use oxeylyzer_core::generate::engine::Engine;
+use oxeylyzer_core::generate::ils::IteratedLocalSearch;
 use oxeylyzer_core::rayon::iter::ParallelIterator;
 use oxeylyzer_core::{analyzer_data::AnalyzerData, generate::Oxeylyzer};
 
@@ -53,7 +55,9 @@ pub fn generate_n_with_pins(
         .expect("Couldn't initialize the progress bar template")
         .progress_chars("=>-"));
 
-    let mut layouts = layout_gen
+    let ils = IteratedLocalSearch::tuned(layout_gen);
+
+    let mut layouts = ils
         .generate_n_with_pins_iter(amount, &based_on, pins)
         .map(|l| (layout_gen.score(&l), l))
         .progress_with(pb)

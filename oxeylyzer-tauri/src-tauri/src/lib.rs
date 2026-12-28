@@ -974,13 +974,9 @@ fn generate_batch(
     };
 
     match algorithm {
-        "ils" => IteratedLocalSearch {
-            analyzer: engine,
-            perturb_swaps: 5,
-            rounds: 25,
-        }
-        .generate_n_with_pins_iter(n, basis, pins)
-        .collect(),
+        "ils" => IteratedLocalSearch::tuned(engine)
+            .generate_n_with_pins_iter(n, basis, pins)
+            .collect(),
         "sa" => SimulatedAnnealing {
             analyzer: engine,
             cooling: 0.9997,
@@ -1099,7 +1095,7 @@ async fn start_generate(
     let run = GenerateRun {
         pins: pin_positions(&base, &engine, &pins),
         engine,
-        algorithm: algorithm.unwrap_or_else(|| "hill".to_string()),
+        algorithm: algorithm.unwrap_or_else(|| "ils".to_string()),
         count,
         base,
         max_cores: state.config.lock().unwrap().max_cores,

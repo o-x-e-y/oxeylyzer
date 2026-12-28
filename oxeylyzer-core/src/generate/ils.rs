@@ -7,6 +7,12 @@ use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
 use crate::generate::engine::{Engine, filtered_swaps};
 
+/// Empirically tuned perturbation size — see oxeylyzer-bench tuning
+/// (best optimum-hits/min, confirmed across english/finnish/hebrew).
+pub const TUNED_PERTURB_SWAPS: usize = 5;
+/// Empirically tuned number of perturb+climb rounds.
+pub const TUNED_ROUNDS: usize = 25;
+
 /// Iterated local search over the swap neighborhood.
 pub struct IteratedLocalSearch<'a> {
     /// The analyzer providing scoring and swap evaluation.
@@ -15,6 +21,20 @@ pub struct IteratedLocalSearch<'a> {
     pub perturb_swaps: usize,
     /// Number of perturb+climb rounds after the initial climb.
     pub rounds: usize,
+}
+
+impl<'a> IteratedLocalSearch<'a> {
+    /// ILS with the empirically tuned default parameters
+    /// ([`TUNED_PERTURB_SWAPS`], [`TUNED_ROUNDS`]) — the most reliable engine
+    /// for reaching the optimum. Single source of truth for the REPL/GUI
+    /// generation defaults.
+    pub fn tuned(analyzer: &'a Oxeylyzer) -> Self {
+        Self {
+            analyzer,
+            perturb_swaps: TUNED_PERTURB_SWAPS,
+            rounds: TUNED_ROUNDS,
+        }
+    }
 }
 
 impl Engine for IteratedLocalSearch<'_> {

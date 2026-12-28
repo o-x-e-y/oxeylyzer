@@ -29,7 +29,7 @@ cargo bench --bench generation -- score_swap
 # Run the search-algorithm comparison suite (ratatui TUI; q/Esc quits)
 cargo run --release -p oxeylyzer-bench -- -n 100
 
-# Headless (markdown table): -a picks algorithms, -t sets a per-algorithm time budget in seconds
+# Headless (prints a results table): -a picks algorithms, -t sets a per-algorithm time budget in seconds
 cargo run --release -p oxeylyzer-bench -- -n 50 -a hill,sa,ils --headless
 ```
 
@@ -86,7 +86,7 @@ Implementations in `oxeylyzer-core/src/generate/`, all structs holding `&Oxeylyz
 
 - `hill_climber.rs` — `CachedHillClimber`, named wrapper over the built-in random-restart greedy climb (baseline).
 - `annealing.rs` — `SimulatedAnnealing` (self-scaling initial temperature, geometric cooling, greedy polish).
-- `ils.rs` — `IteratedLocalSearch` (climb → perturb k swaps → re-climb, keep best).
+- `ils.rs` — `IteratedLocalSearch` (climb → perturb k swaps → re-climb, keep best). Default engine in the REPL and GUI via `IteratedLocalSearch::tuned`.
 - `lahc.rs` — `LateAcceptanceHillClimbing` (ring buffer of past scores).
 - `depth.rs` — `best_double_swap` (depth-2 search; can return a degenerate no-op pair at local optima, so callers must guard with strict `score > current`), `DepthTwoHillClimber` (full quadratic search per move), `VariableNeighborhoodDescent` (depth-2 only as escape at depth-1 optima; always ends on a climb).
 
