@@ -10,6 +10,7 @@ use crate::analyzer_data::AnalyzerData;
 use crate::char_mapping::CharMapping;
 use crate::data::Data;
 use crate::fast_layout::*;
+use crate::generate::climber::Climber;
 use crate::layout::{Layout, PosPair};
 use crate::magic::{ContextCounts, KeyTable, MAGIC_CHARS, MagicKey};
 use crate::trigram_patterns::{TrigramPattern, get_trigram_combinations};
@@ -682,6 +683,24 @@ where {
         );
     }
 
+    /// How much one trigram with this pattern counts towards the score.
+    fn pattern_weight(&self, pattern: TrigramPattern) -> i64 {
+        use TrigramPattern::*;
+
+        match pattern {
+            Alternate => self.weights.alternates,
+            AlternateSfs => self.weights.alternates_sfs,
+            Inroll => self.weights.inrolls,
+            Outroll => self.weights.outrolls,
+            Onehand => self.weights.onehands,
+            Redirect => self.weights.redirects,
+            RedirectSfs => self.weights.redirects_sfs,
+            BadRedirect => self.weights.bad_redirects,
+            BadRedirectSfs => self.weights.bad_redirects_sfs,
+            Sfb | BadSfb | Sft | Thumb | Other | Invalid => 0,
+        }
+    }
+
     #[inline]
     fn trigram_score_iter<'a, T>(&self, layout: &FastLayout, trigrams: T) -> i64
     where
@@ -1130,11 +1149,12 @@ where {
     }
 
     fn optimize(&self, mut layout: FastLayout) -> FastLayout {
-        let mut cache = self.initialize_cache(&layout);
         let possible_swaps = std::mem::take(&mut layout.possible_swaps);
+        let (mut climber, mut position) = Climber::new(self, layout);
 
-        self.climb(&mut layout, &mut cache, &possible_swaps, 200);
+        climber.climb(&mut position, &possible_swaps, 200);
 
+        let mut layout = climber.into_layout(position);
         layout.possible_swaps = possible_swaps;
         layout
     }
@@ -1212,6 +1232,9 @@ pub mod depth;
 
 /// Searches for magic rules and key positions at the same time.
 pub mod magic_search;
+
+mod climber;
+mod swap_table;
 
 mod obsolete;
 

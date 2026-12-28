@@ -21,7 +21,6 @@ use crate::{
     },
     layout::PosPair,
     magic::{ContextCounts, KeyTable, MAGIC_CHARS, MagicKey, can_be_in_rule},
-    trigram_patterns::TrigramPattern,
 };
 
 /// The default for [`MagicSearch::max_rules`].
@@ -826,22 +825,8 @@ impl<'a> State<'a> {
     }
 
     fn trigram_weight(&self, trigram: &[u8; 3]) -> i64 {
-        use TrigramPattern::*;
-
-        let weights = &self.analyzer.weights;
-
-        match self.analyzer.get_trigram_pattern(&self.layout, trigram) {
-            Alternate => weights.alternates,
-            AlternateSfs => weights.alternates_sfs,
-            Inroll => weights.inrolls,
-            Outroll => weights.outrolls,
-            Onehand => weights.onehands,
-            Redirect => weights.redirects,
-            RedirectSfs => weights.redirects_sfs,
-            BadRedirect => weights.bad_redirects,
-            BadRedirectSfs => weights.bad_redirects_sfs,
-            Sfb | BadSfb | Sft | Thumb | Other | Invalid => 0,
-        }
+        let pattern = self.analyzer.get_trigram_pattern(&self.layout, trigram);
+        self.analyzer.pattern_weight(pattern)
     }
 }
 

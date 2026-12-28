@@ -5,6 +5,7 @@ use nanorand::{Rng, WyRand};
 
 use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
+use crate::generate::climber::Climber;
 use crate::generate::engine::{Engine, filtered_swaps};
 
 /// Empirically tuned perturbation size — see oxeylyzer-bench tuning
@@ -42,45 +43,28 @@ impl Engine for IteratedLocalSearch<'_> {
         let analyzer = self.analyzer;
         let swaps = filtered_swaps(based_on, pins);
         let mut rng = WyRand::new_seed(seed);
-        let mut best = based_on.random_with_pins_from(pins, &mut rng);
+        let layout = based_on.random_with_pins_from(pins, &mut rng);
 
         if swaps.is_empty() {
-            return best;
+            return layout;
         }
 
-        let mut best_cache = analyzer.initialize_cache(&best);
-        analyzer.climb(&mut best, &mut best_cache, &swaps, 200);
-        let mut best_score = best_cache.total_score();
+        let (mut climber, mut best) = Climber::new(analyzer, layout);
+        climber.climb(&mut best, &swaps, 200);
 
         for _ in 0..self.rounds {
             let mut candidate = best.clone();
-            let mut cache = best_cache.clone();
+            climber.perturb(&mut candidate, self.perturb_swaps, || {
+                swaps[rng.generate_range(0..swaps.len())]
+            });
+            climber.climb(&mut candidate, &swaps, 200);
 
-            // perturb: k random accepted swaps (bounded retries skip no-op swaps)
-            let mut applied = 0;
-            for _ in 0..self.perturb_swaps * 10 {
-                if applied == self.perturb_swaps {
-                    break;
-                }
-                let swap = swaps[rng.generate_range(0..swaps.len())];
-                if analyzer
-                    .accept_swap(&mut candidate, &swap, &mut cache)
-                    .is_some()
-                {
-                    applied += 1;
-                }
-            }
-
-            analyzer.climb(&mut candidate, &mut cache, &swaps, 200);
-
-            if cache.total_score() > best_score {
-                best_score = cache.total_score();
+            if candidate.score() > best.score() {
                 best = candidate;
-                best_cache = cache;
             }
         }
 
-        best
+        climber.into_layout(best)
     }
 }
 
