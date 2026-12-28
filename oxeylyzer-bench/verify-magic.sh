@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Checks that this version generates exactly the same layouts, scores and magic rules as another
+# checkout, for the same seeds.
+#
+# Usage: oxeylyzer-bench/verify-magic.sh <reference checkout> <language data> <normal layout> [seeds]
+# Both checkouts must be built with `cargo build --release -p oxeylyzer-bench`. The language data
+# must include context n-grams.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+reference=$(cd "$1" && pwd)
+data=$2
+normal=$3
+seeds=${4:-64}
+magic=$repo/oxeylyzer-core/static/layouts/opal.dof
+out=$(mktemp -d)
+failed=0
+
+check() {
+    local name=$1
+    shift
+    for version in reference repo; do
+        "${!version}/target/release/magic" "$@" --config "$repo/config.toml" \
+            > "$out/$version" 2> "$out/$version.time"
+    done
+    if [ -s "$out/repo" ] && cmp -s "$out/reference" "$out/repo"; then
+        echo "same       $name ($(wc -l < "$out/repo") layouts)"
+    else
+        echo "DIFFERENT  $name, see $out"
+        failed=1
+        exit 1
+    fi
+}
+
+check "normal, ils" ils "$data" "$normal" -n $((seeds * 4))
+check "normal, hill" hill "$data" "$normal" -n $((seeds * 16))
+check "normal, pins" ils "$data" "$normal" -n "$seeds" --pins 0,5,10,11,12,13
+check "fixed rules, ils" ils "$data" "$magic" -n $((seeds * 4))
+check "fixed rules, hill" hill "$data" "$magic" -n $((seeds * 16))
+check "rule search" rules "$data" "$magic" -n $((seeds * 2))
+check "rule search, pins" rules "$data" "$magic" -n "$seeds" -s 1000 --pins 2,10,11,12,13
+check "rule search, few rules" rules "$data" "$magic" -n "$seeds" -s 2000 --max-rules 3
+check "rule search, many rules" rules "$data" "$magic" -n "$seeds" -s 3000 --max-rules 40 --rounds 5
+check "rule search, frequent updates" rules "$data" "$magic" -n "$seeds" -s 4000 \
+    --swaps-per-update 3 --rounds 5
