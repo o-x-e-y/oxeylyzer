@@ -1,3 +1,4 @@
+use oxeylyzer_core::generate::magic_search::DEFAULT_MAX_RULES;
 use sexp::Sexp;
 
 use crate::repl::*;
@@ -85,7 +86,11 @@ impl Repl {
             Compare(c) => self.compare(&c.name1, &c.name2),
             Swap(s) => self.swap(&s.name, &s.swaps),
             Rank(_) => self.rank(),
-            Generate(i) => self.generate(i.name.as_deref(), i.count, i.pins),
+            Generate(i) => {
+                let max_rules = (i.search_rules || i.max_rules.is_some())
+                    .then(|| i.max_rules.unwrap_or(DEFAULT_MAX_RULES));
+                self.generate(i.name.as_deref(), i.count, i.pins, max_rules)
+            }
             Save(s) => self.save(&s.name_or_nr, s.name),
             Sfbs(s) => self.sfbs(&s.name, s.count),
             Remove(r) => self.remove(&r.name, r.yes),

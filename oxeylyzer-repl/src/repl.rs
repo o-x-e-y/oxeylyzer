@@ -12,7 +12,7 @@ use oxeylyzer_core::data::Data;
 use oxeylyzer_core::{OxeylyzerError, OxeylyzerResultExt};
 use oxeylyzer_core::{
     fast_layout::*,
-    generate::Oxeylyzer,
+    generate::{Oxeylyzer, ils::IteratedLocalSearch, magic_search::MagicSearch},
     layout::{Layout, PosPair},
     magic::MAGIC_CHARS,
     rayon,
@@ -46,6 +46,8 @@ pub enum ReplError {
     UnknownLayout(String),
     #[error("No layouts are loaded to generate from. Add some to `layouts` in config.toml.")]
     NoLayoutsLoaded,
+    #[error("This layout has no magic key to search rules for. Add one to its .dof as `&name`.")]
+    NoMagicKeys,
     #[error("Could not find a placeholder name, try `save <index> <your own name>` instead")]
     FailedToFindPlaceholderName,
     #[error("Path '{0}' either doesn't exist or is not a directory")]
@@ -420,6 +422,7 @@ impl Repl {
         name: Option<&str>,
         count: Option<usize>,
         pin_chars: Option<String>,
+        max_rules: Option<usize>,
     ) -> Result<ReplResponse> {
         // `generate 500` means a count, unless a layout is actually called "500".
         let (name, count) = match (name, count) {
@@ -445,9 +448,24 @@ impl Repl {
             None => vec![],
         };
 
-        let response = self
-            .thread_pool
-            .install(|| generate_n_with_pins(&analyzer, count, layout, &pins))?;
+        let response = match max_rules {
+            None => {
+                let ils = IteratedLocalSearch::tuned(&analyzer);
+                let analyzer_for = |_: &FastLayout| Ok(analyzer.clone());
+
+                self.thread_pool
+                    .install(|| generate_layouts(&ils, analyzer_for, count, &layout, &pins))?
+            }
+            Some(_) if layout.magic.is_empty() => return Err(ReplError::NoMagicKeys),
+            Some(max_rules) => {
+                let search = MagicSearch::new(&self.layout_gen, &layout.magic, max_rules)?;
+                let analyzer_for =
+                    |l: &FastLayout| Ok(Arc::new(self.layout_gen.with_magic(&l.magic)?));
+
+                self.thread_pool
+                    .install(|| generate_layouts(&search, analyzer_for, count, &layout, &pins))?
+            }
+        };
 
         use ReplResponse as RR;
 
@@ -1293,7 +1311,7 @@ mod tests {
         let mut repl = Repl::new(OxeylyzerDirs::with_override(root.clone())).unwrap();
         let best = repl.best_layout().unwrap();
 
-        repl.generate(Some("2"), None, None).unwrap();
+        repl.generate(Some("2"), None, None, None).unwrap();
         assert_eq!(repl.temp_generated.len(), 2);
 
         let sorted_keys = |l: &FastLayout| {
@@ -1305,8 +1323,12 @@ mod tests {
         assert_eq!(sorted_keys(&generated), sorted_keys(&best));
 
         assert!(matches!(
-            repl.generate(Some("no-such-layout"), Some(1), None),
+            repl.generate(Some("no-such-layout"), Some(1), None, None),
             Err(ReplError::UnknownLayout(_))
+        ));
+        assert!(matches!(
+            repl.generate(Some("gust"), Some(1), None, Some(10)),
+            Err(ReplError::NoMagicKeys)
         ));
 
         std::fs::remove_dir_all(root).unwrap();
@@ -1357,7 +1379,7 @@ mod tests {
         repl.compare("opal", "opal").unwrap();
         repl.rank().unwrap();
 
-        repl.generate(Some("opal"), Some(2), Some("*nstd".into()))
+        repl.generate(Some("opal"), Some(2), Some("*nstd".into()), None)
             .unwrap();
         repl.save("0", Some("generated".into())).unwrap();
         let before = score(&repl, "generated");
@@ -1372,6 +1394,13 @@ mod tests {
         }
 
         reloaded.swap("opal", &["b*".into()]).unwrap();
+
+        repl.generate(Some("opal"), Some(1), Some("*nstdkreai".into()), Some(3))
+            .unwrap();
+        repl.save("0", Some("searched".into())).unwrap();
+        let (_, searched) = repl.layout("searched").unwrap();
+        assert_ne!(searched.magic, opal.magic);
+        assert_eq!(searched.magic[0].non_repeat_rules(), 3);
 
         std::fs::remove_dir_all(root).unwrap();
     }

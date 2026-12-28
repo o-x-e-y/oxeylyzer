@@ -28,8 +28,14 @@ xflags::xflags! {
         cmd generate gen g improve i optimize {
             optional name: String
             optional count: usize
-            /// Sets pinned characters on the layout to optimize, `-p abc` pins `abc`.
+            /// Sets pinned characters on the layout to optimize, `-p abc` pins `abc`. `*` pins the
+            /// magic key.
             optional -p, --pins pins: String
+            /// Also search for the best rules for the magic key. Without this, generated layouts
+            /// keep the magic rules of the base layout.
+            optional -r, --search-rules
+            /// The most magic rules to use with --search-rules, not counting repeats. 10 by default.
+            optional -m, --max-rules max_rules: usize
         }
         /// Saves a layout by index or name. Optionally, you can provide a save name as a second argument.
         cmd save s {

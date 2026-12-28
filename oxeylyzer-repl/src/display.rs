@@ -1,12 +1,12 @@
 use crate::repl::{ReplResponse, Result};
 
 use std::fmt::Write;
+use std::sync::Arc;
 
 use itertools::{EitherOrBoth, Itertools};
 use oxeylyzer_core::fast_layout::*;
 use oxeylyzer_core::generate::LayoutStats;
 use oxeylyzer_core::generate::engine::Engine;
-use oxeylyzer_core::generate::ils::IteratedLocalSearch;
 use oxeylyzer_core::magic::MAGIC_CHARS;
 use oxeylyzer_core::rayon::iter::ParallelIterator;
 use oxeylyzer_core::{analyzer_data::AnalyzerData, generate::Oxeylyzer};
@@ -92,10 +92,13 @@ pub fn analyze_layout(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<Strin
     Ok(buf)
 }
 
-pub fn generate_n_with_pins(
-    layout_gen: &Oxeylyzer,
+/// Generates layouts and shows the best ones. `analyzer_for` gives the analyzer for the magic rules
+/// of a generated layout.
+pub fn generate_layouts<E: Engine>(
+    engine: &E,
+    analyzer_for: impl Fn(&FastLayout) -> Result<Arc<Oxeylyzer>> + Sync,
     amount: usize,
-    based_on: FastLayout,
+    based_on: &FastLayout,
     pins: &[usize],
 ) -> Result<ReplResponse> {
     if amount == 0 {
@@ -103,7 +106,6 @@ pub fn generate_n_with_pins(
         return Ok(ReplResponse::Nothing);
     }
 
-    let fmt_score = |base| (base as f64) / (layout_gen.data.char_total as f64) / 100.0;
     let mut buf = String::new();
 
     let start = std::time::Instant::now();
@@ -114,13 +116,11 @@ pub fn generate_n_with_pins(
         .expect("Couldn't initialize the progress bar template")
         .progress_chars("=>-"));
 
-    let ils = IteratedLocalSearch::tuned(layout_gen);
-
-    let mut layouts = ils
-        .generate_n_with_pins_iter(amount, &based_on, pins)
-        .map(|l| (layout_gen.score_with_precision(&l, usize::MAX), l))
+    let mut layouts = engine
+        .generate_n_with_pins_iter(amount, based_on, pins)
+        .map(|l| Ok((analyzer_for(&l)?.score_with_precision(&l, usize::MAX), l)))
         .progress_with(pb)
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     println!(
         "Optimizing {} variants took: {} seconds",
@@ -131,12 +131,16 @@ pub fn generate_n_with_pins(
     layouts.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
 
     for (i, (score, layout)) in layouts.iter().enumerate().take(10) {
-        let printable = heatmap_string(layout, &layout_gen.data);
+        let analyzer = analyzer_for(layout)?;
         writeln!(
             &mut buf,
-            "#{i}, score: {:.5}\n{printable}",
-            fmt_score(*score),
+            "#{i}, score: {:.5}\n{}",
+            (*score as f64) / (analyzer.data.char_total as f64) / 100.0,
+            heatmap_string(layout, &analyzer.data),
         )?;
+        if layout.magic != based_on.magic {
+            writeln!(&mut buf, "{}", magic_string(&analyzer)?)?;
+        }
     }
 
     let layouts = layouts
