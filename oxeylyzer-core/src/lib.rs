@@ -9,6 +9,7 @@
 pub mod analyzer_data;
 /// Mapping between characters and internal byte representations.
 pub mod char_mapping;
+pub mod context_ngrams;
 /// Tools for cleaning and processing corpus data.
 pub mod corpus_cleaner;
 /// Basic data structures for corpus information.

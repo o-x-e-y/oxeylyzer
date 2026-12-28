@@ -3070,6 +3070,7 @@ dependencies = [
  "ahash",
  "anyhow",
  "approx",
+ "base64 0.22.1",
  "fancy-regex",
  "file-chunker",
  "fxhash",
