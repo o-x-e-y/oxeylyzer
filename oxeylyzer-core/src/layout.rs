@@ -1,9 +1,13 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use libdof::{combos::Combos, magic::Magic, prelude::*};
+use libdof::{combos::Combos, prelude::*};
 use serde::{Deserialize, Serialize};
 
-use crate::{fast_layout::FastLayout, *};
+use crate::{
+    fast_layout::FastLayout,
+    magic::{self, MAGIC_CHARS, MagicKey},
+    *,
+};
 
 /// Type alias representing a position index on the layout.
 ///
@@ -67,7 +71,7 @@ pub struct LayoutMetadata {
 
 /// A keyboard layout representation containing keys, fingers, and geometry.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(from = "Dof", into = "Dof")]
+#[serde(try_from = "Dof", into = "Dof")]
 pub struct Layout {
     /// The name of the layout.
     pub name: String,
@@ -81,6 +85,9 @@ pub struct Layout {
     pub shape: Shape,
     /// Metadata associated with the layout.
     pub metadata: Arc<LayoutMetadata>,
+    /// The magic keys on the layout. In [`Self::keys`], each one is represented by the character at
+    /// the same index in [`MAGIC_CHARS`].
+    pub magic: Arc<[MagicKey]>,
 }
 
 impl Layout {
@@ -100,8 +107,8 @@ impl Layout {
         let s = std::fs::read_to_string(&path).path_context(path)?;
 
         serde_json::from_str::<Dof>(&s)
-            .map(Into::into)
-            .map_err(|e| OxeylyzerError::AnyhowError(e.into()))
+            .map_err(|e| OxeylyzerError::AnyhowError(e.into()))?
+            .try_into()
     }
 
     /// Loads a layout from a JSON file at a specific URL. This JSON file should use the
@@ -123,13 +130,18 @@ impl Layout {
             .json::<Dof>()
             .await?;
 
-        Ok(dof.into())
+        dof.try_into()
     }
 }
 
-impl From<Dof> for Layout {
-    fn from(dof: Dof) -> Self {
+impl TryFrom<Dof> for Layout {
+    type Error = OxeylyzerError;
+
+    fn try_from(dof: Dof) -> Result<Self> {
         use libdof::prelude::{Key, SpecialKey};
+
+        let labels = dof.main_layer().keys().filter_map(Key::magic_label);
+        let magic = magic::from_dof(labels, dof.magic())?;
 
         let keys = dof
             .main_layer()
@@ -142,9 +154,23 @@ impl From<Dof> for Layout {
                     SpecialKey::Shift => SHIFT_CHAR,
                     _ => REPLACEMENT_CHAR,
                 },
+                Key::Magic { label } => magic
+                    .iter()
+                    .zip(MAGIC_CHARS)
+                    .find(|(key, _)| key.label == *label)
+                    .map_or(REPLACEMENT_CHAR, |(_, c)| c),
                 _ => REPLACEMENT_CHAR,
             })
             .collect();
+
+        if let Some(c) = dof
+            .main_layer()
+            .keys()
+            .filter_map(Key::char_output)
+            .find(|c| MAGIC_CHARS[..magic.len()].contains(c))
+        {
+            return Err(OxeylyzerError::ReservedCharacter(c));
+        }
 
         let DofInternal {
             name,
@@ -174,14 +200,15 @@ impl From<Dof> for Layout {
             parsed_board,
         });
 
-        Layout {
+        Ok(Layout {
             name,
             keys,
             fingers,
             keyboard,
             shape,
             metadata,
-        }
+            magic,
+        })
     }
 }
 
@@ -197,6 +224,12 @@ impl From<Layout> for Dof {
             parsed_board,
         } = layout.metadata.as_ref().clone();
 
+        let magic_key = |c| {
+            let mut keys = layout.magic.iter().zip(MAGIC_CHARS);
+            keys.find(|(_, magic_char)| *magic_char == c)
+                .map(|(key, _)| key)
+        };
+
         let mut key_iter = layout.keys.iter();
         let main_layer = layout
             .shape
@@ -211,7 +244,12 @@ impl From<Layout> for Dof {
                         REPEAT_KEY => Key::Special(SpecialKey::Repeat),
                         SPACE_CHAR => Key::Special(SpecialKey::Space),
                         SHIFT_CHAR => Key::Special(SpecialKey::Shift),
-                        c => Key::Char(c),
+                        c => match magic_key(c) {
+                            Some(key) => Key::Magic {
+                                label: key.label.clone(),
+                            },
+                            None => Key::Char(c),
+                        },
                     })
                     .collect::<Vec<_>>()
             })
@@ -244,7 +282,7 @@ impl From<Layout> for Dof {
             board: board.into(),
             layers: BTreeMap::from_iter([("main".into(), main_layer.into())]),
             anchor,
-            magic: Magic::default(),
+            magic: magic::to_dof(&layout.magic),
             combos: Combos::default(),
             fingering: fingering.into(),
             fingering_name,
@@ -280,6 +318,7 @@ impl From<FastLayout> for Layout {
             keyboard: layout.keyboard,
             shape: layout.shape,
             metadata: layout.metadata.clone(),
+            magic: layout.magic,
         }
     }
 }

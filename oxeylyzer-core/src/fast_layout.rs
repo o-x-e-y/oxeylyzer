@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::{
     char_mapping::CharMapping,
     layout::{LayoutMetadata, Pos, PosPair},
+    magic::MagicKey,
     utility::*,
     weights::FingerWeights,
 };
@@ -63,6 +64,8 @@ pub struct FastLayout {
     pub metadata: Arc<LayoutMetadata>,
     /// The shape of the keyboard.
     pub shape: Shape,
+    /// The magic keys on the layout, see [`Layout::magic`](crate::layout::Layout::magic).
+    pub magic: Arc<[MagicKey]>,
 }
 
 impl FastLayout {
@@ -222,7 +225,7 @@ impl FastLayout {
         let mut res = self.clone();
 
         res.name = None;
-        res.char_to_finger = Box::new([None; 60]);
+        res.char_to_finger.fill(None);
 
         shuffle_pins(&mut res.keys, pins);
 

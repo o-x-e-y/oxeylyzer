@@ -31,6 +31,50 @@ pub struct AnalyzerData {
     pub mapping: Arc<CharMapping>,
 }
 
+/// N-gram counts, indexed by the characters of a [`CharMapping`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Counts {
+    pub chars: Vec<i64>,
+    pub bigrams: Vec<i64>,
+    pub skipgrams: Vec<i64>,
+    pub skipgrams2: Vec<i64>,
+    pub skipgrams3: Vec<i64>,
+    pub trigrams: Vec<i64>,
+}
+
+impl Counts {
+    pub fn new(len: usize) -> Self {
+        Self {
+            chars: vec![0; len],
+            bigrams: vec![0; len.pow(2)],
+            skipgrams: vec![0; len.pow(2)],
+            skipgrams2: vec![0; len.pow(2)],
+            skipgrams3: vec![0; len.pow(2)],
+            trigrams: vec![0; len.pow(3)],
+        }
+    }
+
+    /// All trigrams that occur, most frequent first. Ties are broken by the trigram itself, so the
+    /// first n are always the same ones.
+    fn sorted_trigrams(&self) -> Box<[([u8; 3], i64)]> {
+        let len = self.chars.len();
+
+        let mut trigrams = self
+            .trigrams
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count != 0)
+            .map(|(i, &count)| {
+                let trigram = [i / (len * len), i / len % len, i % len].map(|u| u as u8);
+                (trigram, count)
+            })
+            .collect::<Box<[_]>>();
+
+        trigrams.sort_unstable_by_key(|&(trigram, count)| (std::cmp::Reverse(count), trigram));
+        trigrams
+    }
+}
+
 impl AnalyzerData {
     /// Creates a new `AnalyzerData` from raw corpus data and layout weights.
     ///
@@ -139,6 +183,68 @@ impl AnalyzerData {
             })
             .collect::<Box<_>>();
 
+        let counts = Counts {
+            chars,
+            bigrams,
+            skipgrams,
+            skipgrams2,
+            skipgrams3,
+            trigrams,
+        };
+
+        Self {
+            name: data.name,
+
+            char_total,
+            bigram_total,
+            skipgram_total,
+            skipgram2_total,
+            skipgram3_total,
+            trigram_total,
+
+            ..Self::from_counts(counts, gen_trigrams, mapping, weights)
+        }
+    }
+
+    /// Replaces the counts, for when the same corpus is typed with different keys.
+    pub(crate) fn with_counts(
+        &self,
+        counts: Counts,
+        mapping: CharMapping,
+        weights: &Weights,
+    ) -> Self {
+        let trigrams = counts.sorted_trigrams();
+
+        Self {
+            name: self.name.clone(),
+
+            char_total: self.char_total,
+            bigram_total: self.bigram_total,
+            skipgram_total: self.skipgram_total,
+            skipgram2_total: self.skipgram2_total,
+            skipgram3_total: self.skipgram3_total,
+            trigram_total: self.trigram_total,
+
+            ..Self::from_counts(counts, trigrams, mapping, weights)
+        }
+    }
+
+    fn from_counts(
+        counts: Counts,
+        gen_trigrams: Box<[([u8; 3], i64)]>,
+        mapping: CharMapping,
+        weights: &Weights,
+    ) -> Self {
+        let Counts {
+            chars,
+            bigrams,
+            skipgrams,
+            skipgrams2,
+            skipgrams3,
+            trigrams,
+        } = counts;
+        let len = chars.len();
+
         let dsfb_ratio = weights.sfs / weights.sfbs;
 
         let sfwb = bigrams
@@ -187,10 +293,7 @@ impl AnalyzerData {
             })
             .collect::<Box<_>>();
 
-        let mapping = Arc::new(mapping);
-
         Self {
-            name: data.name,
             chars: chars.into(),
             bigrams: bigrams.into(),
             skipgrams: skipgrams.into(),
@@ -200,15 +303,8 @@ impl AnalyzerData {
             gen_trigrams,
             same_finger_weighted_bigrams,
             stretch_weighted_bigrams,
-
-            char_total,
-            bigram_total,
-            skipgram_total,
-            skipgram2_total,
-            skipgram3_total,
-            trigram_total,
-
-            mapping,
+            mapping: Arc::new(mapping),
+            ..Self::default()
         }
     }
 

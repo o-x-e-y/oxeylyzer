@@ -10,8 +10,10 @@ use crate::char_mapping::CharMapping;
 use crate::data::Data;
 use crate::fast_layout::*;
 use crate::layout::{Layout, PosPair};
+use crate::magic::{ContextCounts, KeyTable, MAGIC_CHARS, MagicKey};
 use crate::trigram_patterns::{TrigramPattern, get_trigram_combinations};
-use crate::weights::{AnalyzerWeights, Config};
+use crate::weights::{AnalyzerWeights, Config, Weights};
+use crate::{OxeylyzerError, Result};
 
 /// Data structure for holding character frequencies.
 ///
@@ -223,6 +225,11 @@ pub struct Oxeylyzer {
 
     /// Weights used for scoring layouts.
     pub weights: AnalyzerWeights,
+    config_weights: Weights,
+
+    /// The magic keys that `data` is typed with.
+    magic: Arc<[MagicKey]>,
+    context_counts: Option<Arc<ContextCounts>>,
 }
 
 impl Oxeylyzer {
@@ -236,24 +243,96 @@ impl Oxeylyzer {
     /// let oxeylyzer = Oxeylyzer::new(data, config);
     /// assert_eq!(oxeylyzer.language, "");
     /// ```
-    pub fn new(data: Data, config: Config) -> Self
+    pub fn new(mut data: Data, config: Config) -> Self
 where {
+        let context_data = Data {
+            chars: data.chars.clone(),
+            bigrams: data.bigrams.clone(),
+            char_total: data.char_total,
+            bigram_total: data.bigram_total,
+            context_ngrams: data.context_ngrams.take(),
+            ..Default::default()
+        };
         let data = AnalyzerData::new(data, &config.weights);
+        let context_counts = ContextCounts::new(&context_data, &data.mapping).map(Arc::new);
 
+        Self::from_analyzer_data(
+            data,
+            config.weights,
+            config.trigram_precision,
+            Arc::new([]),
+            context_counts,
+        )
+    }
+
+    fn from_analyzer_data(
+        data: AnalyzerData,
+        weights: Weights,
+        trigram_precision: usize,
+        magic: Arc<[MagicKey]>,
+        context_counts: Option<Arc<ContextCounts>>,
+    ) -> Self {
         Self {
             language: data.name().to_string(),
             per_char_trigrams: Self::per_char_trigrams(
                 data.gen_trigrams(),
                 data.len() as u8,
-                config.trigram_precision(),
+                trigram_precision,
             ),
             mapping: data.mapping.clone(),
-            trigram_precision: config.trigram_precision(),
+            trigram_precision,
             trigram_patterns: get_trigram_combinations(),
             data,
 
-            weights: config.weights.into(),
+            weights: weights.clone().into(),
+            config_weights: weights,
+
+            magic,
+            context_counts,
         }
+    }
+
+    /// Creates an `Oxeylyzer` for layouts with these magic keys, by rewriting the corpus into the
+    /// keys that are pressed to type it. Layouts with other magic rules need their own.
+    ///
+    /// `trigram_precision` applies to the rewritten trigrams, most frequent first.
+    pub fn with_magic(&self, magic: &Arc<[MagicKey]>) -> Result<Self> {
+        let context_counts = self.context_counts()?;
+        let mapping = context_counts.mapping_with_magic(magic.len())?;
+        let keys = KeyTable::new(&mapping, magic);
+        let counts = context_counts.key_presses(&keys);
+        let data = self.data.with_counts(counts, mapping, &self.config_weights);
+
+        Ok(Self::from_analyzer_data(
+            data,
+            self.config_weights.clone(),
+            self.trigram_precision,
+            magic.clone(),
+            self.context_counts.clone(),
+        ))
+    }
+
+    fn context_counts(&self) -> Result<&Arc<ContextCounts>> {
+        self.context_counts
+            .as_ref()
+            .ok_or_else(|| OxeylyzerError::MissingContextNgrams(self.language.clone()))
+    }
+
+    /// The magic keys this analyzer was made for.
+    pub fn magic(&self) -> &Arc<[MagicKey]> {
+        &self.magic
+    }
+
+    /// How often the magic key at `index` is pressed, as a fraction of all key presses.
+    pub fn magic_usage(&self, index: usize) -> f64 {
+        self.data.get_char(MAGIC_CHARS[index]) as f64 / self.data.char_total as f64
+    }
+
+    /// How often a magic rule is used, as a fraction of all key presses.
+    pub fn magic_rule_usage(&self, from: char, to: char) -> Result<f64> {
+        let count = self.context_counts()?.bigram(from, to);
+
+        Ok(count as f64 / self.data.char_total as f64)
     }
 
     /// Converts a standard [`Layout`] to a [`FastLayout`].
@@ -294,7 +373,7 @@ where {
             .map(Into::into)
             .collect();
 
-        let mut char_to_finger = Box::new([None; 60]);
+        let mut char_to_finger = vec![None; mapping.len().max(60)].into_boxed_slice();
         matrix
             .iter()
             .enumerate()
@@ -327,6 +406,7 @@ where {
             metadata,
             mapping,
             shape,
+            magic: layout.magic.clone(),
         }
     }
 
