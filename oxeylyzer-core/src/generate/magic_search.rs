@@ -42,6 +42,8 @@ pub struct MagicSearch {
     /// The counts without any rules.
     data: AnalyzerData,
     index: RuleIndex,
+    /// See [`State::key_pairs`].
+    key_pairs: Box<[BothWays]>,
     /// The score of a trigram by the fingers it's typed with, including [`NO_FINGER`].
     trigram_scores: Box<[i64]>,
     /// The most rules a layout can have, over all of its magic keys. Repeats are not counted.
@@ -95,9 +97,21 @@ impl MagicSearch {
 
         let mut data = analyzer.data.clone();
         data.gen_trigrams = Vec::new();
+        let index = RuleIndex::new(&context_counts, chars.into())?;
+        let counts = |a: u8, b: u8| data.pair_counts(a as usize * data.len() + b as usize);
+        let key_pairs = index
+            .layout_chars
+            .iter()
+            .flat_map(|&a| index.layout_chars.iter().map(move |&b| (a, b)))
+            .map(|(a, b)| {
+                let (after, before) = (counts(a, b), counts(b, a));
+                std::array::from_fn(|i| if i < 4 { after[i] } else { before[i - 4] } as i32)
+            })
+            .collect();
 
         Ok(Self {
-            index: RuleIndex::new(&context_counts, chars.into())?,
+            index,
+            key_pairs,
             data,
             analyzer,
             trigram_scores,
@@ -215,48 +229,51 @@ struct Frequent {
     bound: i64,
     /// From most to least frequent.
     sorted: Vec<TrigramCount>,
+    /// The same trigrams, for the key positions at the last [`State::measure_distances`].
+    with_keys: Vec<KeyTrigram>,
     /// Trigrams by their first key, by their first two and by their last two.
     by_first: Grouped,
     by_start: Grouped,
     by_end: Grouped,
 }
 
-/// The keys of a trigram and its count.
-type KeysCount = ([u8; 3], u32);
+/// A trigram that is grouped by some of its keys.
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyTrigram {
+    keys: [u8; 3],
+    is_selected: bool,
+    count: u32,
+    /// The score of a single one of these with the current key positions.
+    score: i32,
+}
 
 /// Trigrams in groups, from most to least frequent within each group.
 #[derive(Default)]
 struct Grouped {
     starts: Vec<u32>,
-    trigrams: Vec<KeysCount>,
+    trigrams: Vec<KeyTrigram>,
 }
 
 impl Grouped {
-    fn update(
-        &mut self,
-        sorted: &[TrigramCount],
-        len: usize,
-        groups: usize,
-        group: impl Fn(u32) -> usize,
-    ) {
+    fn update(&mut self, sorted: &[KeyTrigram], groups: usize, group: impl Fn([u8; 3]) -> usize) {
         self.starts.clear();
         self.starts.resize(groups + 2, 0);
         self.trigrams.resize(sorted.len(), Default::default());
 
-        for (trigram, _) in sorted {
-            self.starts[group(*trigram) + 2] += 1;
+        for trigram in sorted {
+            self.starts[group(trigram.keys) + 2] += 1;
         }
         for i in 2..self.starts.len() {
             self.starts[i] += self.starts[i - 1];
         }
-        for &(i, count) in sorted {
-            let next = &mut self.starts[group(i) + 1];
-            self.trigrams[*next as usize] = (trigram(i as usize, len), count as u32);
+        for &trigram in sorted {
+            let next = &mut self.starts[group(trigram.keys) + 1];
+            self.trigrams[*next as usize] = trigram;
             *next += 1;
         }
     }
 
-    fn get(&self, groups: std::ops::Range<usize>) -> &[KeysCount] {
+    fn get(&self, groups: std::ops::Range<usize>) -> &[KeyTrigram] {
         &self.trigrams[self.starts[groups.start] as usize..self.starts[groups.end] as usize]
     }
 }
@@ -345,6 +362,8 @@ struct State<'a> {
     frequent: Frequent,
     /// See [`RuleIndex::pairs_with_char`], but with the keys that characters are typed with.
     pairs_with_key: Box<[BothWays]>,
+    /// How often each pair of keys occurs together, by [`RuleIndex::number`].
+    key_pairs: Box<[BothWays]>,
     keys: KeyTable,
     /// The output of each magic key after each character.
     rules: Box<[Box<[Option<u8>]>]>,
@@ -391,6 +410,7 @@ impl<'a> State<'a> {
             data: search.data.clone(),
             frequent: Frequent::default(),
             pairs_with_key: search.index.pairs_with_char.clone(),
+            key_pairs: search.key_pairs.clone(),
             keys: KeyTable::new(&analyzer.mapping, &[]),
             rules: vec![vec![None; search.index.len()].into(); analyzer.magic().len()].into(),
             rules_to: vec![Vec::new(); len].into(),
@@ -712,6 +732,8 @@ impl<'a> State<'a> {
         for &pair in &layout.pinky_ring_indices.pairs {
             add(pair, 0, 0, self.search.analyzer.weights.pinky_ring_bigrams);
         }
+
+        self.group_frequent_trigrams();
     }
 
     /// Lists the pairs that these changes affect.
@@ -785,74 +807,68 @@ impl<'a> State<'a> {
             }
         }
 
+        let len = self.data.len();
         for (i, &key) in affected[..amount].iter().enumerate() {
+            let number = index.number(key);
+
             for neighbor in &self.neighbors[key as usize] {
                 let other = neighbor.key;
                 if affected[..i].contains(&other) {
                     continue;
                 }
+                let other_number = index.number(other);
 
-                // Changes in how often `other` comes after `key` and the other way around
-                let mut after = [0; 4];
-                let mut before = [0; 4];
-
-                for a in moves {
-                    let with_key = &self.pairs_with_key[index.pair_number(a.pair) * size..][..size];
-                    let (sign_key, sign_other) = (a.sign(key), a.sign(other));
-
-                    let counts = &with_key[index.number(other)];
-                    for d in 0..4 {
-                        after[d] += sign_key * counts[d] as i64;
-                        before[d] += sign_key * counts[4 + d] as i64;
+                // How often `other` comes after `key`, and then the other way around
+                let mut counts = self.key_pairs[number * size + other_number];
+                let old_bigrams = counts[0] + counts[4];
+                let mut add = |sign: i32, change: &BothWays| {
+                    for (count, change) in counts.iter_mut().zip(change) {
+                        *count += sign * change;
                     }
-                    if sign_other == 0 {
-                        continue;
-                    }
-                    let counts = &with_key[index.number(key)];
-                    for d in 0..4 {
-                        after[d] += sign_other * counts[4 + d] as i64;
-                        before[d] += sign_other * counts[d] as i64;
-                    }
-                }
-
-                // Both keys can be from pairs that move
-                for a in moves {
-                    for b in moves {
-                        let sign_after = a.sign(key) * b.sign(other);
-                        let sign_before = a.sign(other) * b.sign(key);
-                        if sign_after == 0 && sign_before == 0 {
-                            continue;
-                        }
-                        let i = index.pair_number(b.pair) * pair_amount + index.pair_number(a.pair);
-                        let counts = &index.pairs_together[i];
-                        for d in 0..4 {
-                            after[d] += sign_after * counts[d] as i64;
-                            before[d] += sign_before * counts[d] as i64;
-                        }
-                    }
-                }
-
-                gain += (after[0] + before[0]) * neighbor.pinky_ring;
-
-                let len = self.data.len();
-                let i = key as usize * len + other as usize;
-                let mirrored = other as usize * len + key as usize;
-                let (old_after, old_before) =
-                    (self.data.pair_counts(i), self.data.pair_counts(mirrored));
-                for d in 0..4 {
-                    after[d] += old_after[d];
-                    before[d] += old_before[d];
-                }
-                let weigh = |weight| {
-                    self.pair_weights.weigh(after, weight) + self.pair_weights.weigh(before, weight)
                 };
 
+                let other_moves = affected[..amount].contains(&other);
+                for m in moves {
+                    let with_key = &self.pairs_with_key[index.pair_number(m.pair) * size..][..size];
+                    let sign = m.sign(key) as i32;
+                    if sign != 0 {
+                        add(sign, &with_key[other_number]);
+                    }
+                    let sign = m.sign(other) as i32;
+                    if other_moves && sign != 0 {
+                        let [a, b, c, d, e, f, g, h] = with_key[number];
+                        add(sign, &[e, f, g, h, a, b, c, d]);
+                    }
+                }
+
+                if other_moves {
+                    // Both keys can be from pairs that move
+                    for a in moves {
+                        for b in moves {
+                            let after = (a.sign(key) * b.sign(other)) as i32;
+                            let before = (a.sign(other) * b.sign(key)) as i32;
+                            if after != 0 || before != 0 {
+                                let i = index.pair_number(b.pair) * pair_amount
+                                    + index.pair_number(a.pair);
+                                let [c0, c1, c2, c3, ..] = index.pairs_together[i];
+                                add(after, &[c0, c1, c2, c3, 0, 0, 0, 0]);
+                                add(before, &[0, 0, 0, 0, c0, c1, c2, c3]);
+                            }
+                        }
+                    }
+                }
+
+                gain += (counts[0] + counts[4] - old_bigrams) as i64 * neighbor.pinky_ring;
+
+                let weigh = |weight| self.pair_weights.weigh_both(&counts, weight);
+                let i = key as usize * len + other as usize;
+
                 if neighbor.fspeed != 0 {
-                    let old = self.data.get_same_finger_weighted_bigram_u([key, other]);
+                    let old = self.data.same_finger_weighted_bigrams[i];
                     gain += (weigh(weights.sfbs) - old) * neighbor.fspeed;
                 }
                 if neighbor.stretch != 0 {
-                    let old = self.data.get_stretch_weighted_bigram_u([key, other]);
+                    let old = self.data.stretch_weighted_bigrams[i];
                     gain += (weigh(weights.stretches) - old) * neighbor.stretch;
                 }
             }
@@ -899,24 +915,24 @@ impl<'a> State<'a> {
         // Trigrams that are less frequent than this don't matter when they only become less frequent
         let needed = sorted
             .get(precision.saturating_add(spare_trigrams(precision)))
-            .map_or(1, |(_, count)| *count);
+            .map_or(1, |(_, count)| *count as u32);
         let mut gain = 0;
         let mut no_longer_selected = 0;
         let mut changed_needed = 0;
 
-        let mut visit = |keys: [u8; 3], old: i64, change: i64| {
+        let mut visit = |old: &KeyTrigram, change: i64| {
             if change == 0 {
                 return;
             }
 
-            let i = trigram_index(keys, len) as u32;
-            let score = self.trigram_score(keys);
-            let (old, new) = ((i, old), (i, old + change));
+            let i = trigram_index(old.keys, len) as u32;
+            let score = old.score as i64;
+            let new = (i, old.count as i64 + change);
             changed.push(i);
-            changed_needed += (old.1 >= needed) as usize;
+            changed_needed += (old.count >= needed) as usize;
 
-            if old.1 != 0 && is_selected(old) {
-                gain -= score * old.1;
+            if old.is_selected {
+                gain -= score * old.count as i64;
                 no_longer_selected += 1;
             }
             if new.1 != 0 {
@@ -940,17 +956,16 @@ impl<'a> State<'a> {
         for_each_moved(moves, |key| {
             let key_is_new = is_new(key);
 
-            for &(keys, count) in self.frequent.by_first.get(key as usize..key as usize + 1) {
-                let count = count as i64;
-                let others_move = is_moved(keys[1]) || is_moved(keys[2]);
-                if count < needed && !key_is_new && !others_move {
+            for t in self.frequent.by_first.get(key as usize..key as usize + 1) {
+                let others_move = is_moved(t.keys[1]) || is_moved(t.keys[2]);
+                if t.count < needed && !key_is_new && !others_move {
                     continue;
                 }
                 let change = match others_move {
-                    false => self.first_count_change(keys, moves),
-                    true => self.count_change(keys, moves),
+                    false => self.first_count_change(t.keys, moves),
+                    true => self.count_change(t.keys, moves),
                 };
-                visit(keys, count, change);
+                visit(t, change);
             }
         });
 
@@ -966,15 +981,15 @@ impl<'a> State<'a> {
             for_each_moved(moves, |key| {
                 let pair = previous as usize * len + key as usize;
 
-                for &(keys, count) in self.frequent.by_end.get(pair..pair + 1) {
-                    if !is_moved(keys[0]) {
-                        visit(keys, count as i64, self.count_change(keys, moves));
+                for t in self.frequent.by_end.get(pair..pair + 1) {
+                    if !is_moved(t.keys[0]) {
+                        visit(t, self.count_change(t.keys, moves));
                     }
                 }
                 if !is_moved(previous) {
-                    for &(keys, count) in self.frequent.by_start.get(pair..pair + 1) {
-                        if !(is_moved(keys[2]) && is_before_moved(key)) {
-                            visit(keys, count as i64, self.count_change(keys, moves));
+                    for t in self.frequent.by_start.get(pair..pair + 1) {
+                        if !(is_moved(t.keys[2]) && is_before_moved(key)) {
+                            visit(t, self.count_change(t.keys, moves));
                         }
                     }
                 }
@@ -988,7 +1003,14 @@ impl<'a> State<'a> {
             let count = self.data.trigrams[i];
             if count < bound && !added.contains(&i) {
                 added.push(i);
-                visit(keys, count, self.count_change(keys, moves));
+                let t = KeyTrigram {
+                    keys,
+                    // A lower bound of 1 means that all trigrams are frequent
+                    is_selected: false,
+                    count: count as u32,
+                    score: self.trigram_score(keys) as i32,
+                };
+                visit(&t, self.count_change(keys, moves));
             }
         };
         let new_key = |pair: Pair| {
@@ -1099,9 +1121,10 @@ impl<'a> State<'a> {
 
     #[inline]
     fn trigram_score(&self, keys: [u8; 3]) -> i64 {
-        let [a, b, c] = keys.map(|key| self.fingers[key as usize] as usize);
+        let [a, b, c] = keys;
+        let finger = |key: u8| self.fingers[key as usize] as usize;
         let fingers = NO_FINGER + 1;
-        self.search.trigram_scores[(a * fingers + b) * fingers + c]
+        self.search.trigram_scores[(finger(a) * fingers + finger(b)) * fingers + finger(c)]
     }
 
     /// The character that `key` types after `previous`, if it's used there at all.
@@ -1257,11 +1280,20 @@ impl<'a> State<'a> {
             self.change_counts(change);
         }
 
+        let len = self.data.len();
         for &(c, count) in &self.changes.chars {
             self.data.chars[c as usize] += count;
         }
         for &i in &self.changes.changed_pairs {
             let change = self.changes.pairs[i as usize];
+            let (a, b) = (i as usize / len, i as usize % len);
+            if index.has_number(a as u8) && index.has_number(b as u8) {
+                let (a, b) = (index.number(a as u8), index.number(b as u8));
+                for (d, change) in change.into_iter().enumerate() {
+                    self.key_pairs[a * size + b][d] += change as i32;
+                    self.key_pairs[b * size + a][4 + d] += change as i32;
+                }
+            }
             self.data.change_pair_counts(
                 i as usize,
                 change,
@@ -1341,19 +1373,35 @@ impl<'a> State<'a> {
         self.group_frequent_trigrams();
     }
 
+    /// Updates how frequent trigrams can be looked up after they or the key positions have changed.
     fn group_frequent_trigrams(&mut self) {
         let len = self.data.len();
-        let Frequent {
-            sorted,
-            by_first,
-            by_start,
-            by_end,
-            ..
-        } = &mut self.frequent;
+        let precision = self.search.analyzer.trigram_precision;
 
-        by_first.update(sorted, len, len, |i| i as usize / (len * len));
-        by_start.update(sorted, len, len * len, |i| i as usize / len);
-        by_end.update(sorted, len, len * len, |i| i as usize % (len * len));
+        let mut trigrams = std::mem::take(&mut self.frequent.with_keys);
+        trigrams.clear();
+        let sorted = self.frequent.sorted.iter().enumerate();
+        trigrams.extend(sorted.map(|(rank, &(i, count))| {
+            let keys = trigram(i as usize, len);
+            KeyTrigram {
+                keys,
+                is_selected: rank < precision,
+                count: count as u32,
+                score: self.trigram_score(keys) as i32,
+            }
+        }));
+
+        let frequent = &mut self.frequent;
+        frequent
+            .by_first
+            .update(&trigrams, len, |[a, ..]| a as usize);
+        frequent.by_start.update(&trigrams, len * len, |[a, b, _]| {
+            a as usize * len + b as usize
+        });
+        frequent.by_end.update(&trigrams, len * len, |[_, b, c]| {
+            b as usize * len + c as usize
+        });
+        frequent.with_keys = trigrams;
     }
 
     /// Makes swaps use the current counts.

@@ -90,7 +90,8 @@ impl RuleIndex {
 
         // No other count can be higher than that of the most frequent bigram
         let highest = bigrams.iter().map(|(_, count)| *count).max().unwrap_or(0);
-        if highest > (i32::MAX / 2) as i64 {
+        // Up to 8 counts are added up when evaluating a change
+        if highest > (i32::MAX / 8) as i64 {
             return Err(OxeylyzerError::CorpusTooLarge);
         }
 
@@ -194,6 +195,10 @@ impl RuleIndex {
     #[inline]
     pub fn number(&self, c: u8) -> usize {
         self.numbers[c as usize] as usize
+    }
+
+    pub fn has_number(&self, c: u8) -> bool {
+        self.numbers[c as usize] != NOT_ON_LAYOUT
     }
 
     /// The number of a pair of which both characters are on the layout.

@@ -13,8 +13,8 @@ pub struct AnalyzerData {
     skipgrams3: Box<[i64]>,
     pub(crate) trigrams: Box<[i64]>,
     pub(crate) gen_trigrams: Vec<([u8; 3], i64)>,
-    same_finger_weighted_bigrams: Box<[i64]>,
-    stretch_weighted_bigrams: Box<[i64]>,
+    pub(crate) same_finger_weighted_bigrams: Box<[i64]>,
+    pub(crate) stretch_weighted_bigrams: Box<[i64]>,
     /// Total number of characters in the corpus.
     pub char_total: i64,
     /// Total number of bigrams in the corpus.
@@ -98,6 +98,18 @@ impl PairWeights {
         let sfs2 = (s2 as f64) * self.0[1];
         let sfs3 = (s3 as f64) * self.0[2];
         ((sfb + sfs + sfs2 + sfs3) * weight) as i64
+    }
+
+    /// The sum of weighing the first four and the last four counts.
+    #[inline]
+    pub fn weigh_both(&self, &[b1, s1, s2, s3, b2, t1, t2, t3]: &[i32; 8], weight: f64) -> i64 {
+        // Each step does the same as in `weigh`, for both at the same time
+        let sfb = [b1 as f64, b2 as f64];
+        let sfs = [s1 as f64 * self.0[0], t1 as f64 * self.0[0]];
+        let sfs2 = [s2 as f64 * self.0[1], t2 as f64 * self.0[1]];
+        let sfs3 = [s3 as f64 * self.0[2], t3 as f64 * self.0[2]];
+        let sum: [f64; 2] = std::array::from_fn(|i| (sfb[i] + sfs[i] + sfs2[i] + sfs3[i]) * weight);
+        sum[0] as i64 + sum[1] as i64
     }
 }
 
