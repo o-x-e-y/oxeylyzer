@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ahash::AHashMap as HashMap;
 use itertools::Itertools;
 use libdof::prelude::Finger;
+use nanorand::WyRand;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use crate::analyzer_data::AnalyzerData;
@@ -12,6 +13,7 @@ use crate::fast_layout::*;
 use crate::layout::{Layout, PosPair};
 use crate::magic::{ContextCounts, KeyTable, MAGIC_CHARS, MagicKey};
 use crate::trigram_patterns::{TrigramPattern, get_trigram_combinations};
+use crate::utility::random_seed;
 use crate::weights::{AnalyzerWeights, Config, Weights};
 use crate::{OxeylyzerError, Result};
 
@@ -1138,13 +1140,18 @@ where {
     /// from a basis. The finger map, number of keys and their contents and such are used to create
     /// the new layout. Returns the optimized [`FastLayout`].
     pub fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
+        self.generate_seeded(based_on, pins, random_seed())
+    }
+
+    /// [`Self::generate_with_pins`] with a given seed. The same seed always gives the same layout.
+    pub fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let mut layout = based_on.clone();
 
         if !pins.is_empty() {
             layout.possible_swaps = engine::filtered_swaps(&layout, pins).into();
         }
 
-        self.optimize(layout.random_with_pins(pins))
+        self.optimize(layout.random_with_pins_from(pins, &mut WyRand::new_seed(seed)))
     }
 
     /// Generates multiple optimized layouts in parallel. Returns the
@@ -1325,6 +1332,30 @@ mod tests {
             );
             assert_eq!(Some(cache.total_score()), accepted_score);
             assert_eq!(GEN.initialize_cache(&qwerty), cache);
+        }
+    }
+
+    #[test]
+    fn cached_totals_with_magic() {
+        use nanorand::Rng;
+
+        let analyzer = test_util::magic_analyzer();
+        let mut layout = analyzer.fast_layout(&test_util::opal(), &[]);
+        let mut cache = analyzer.initialize_cache(&layout);
+        let swaps = layout.possible_swaps.clone();
+        let mut rng = WyRand::new_seed(1);
+
+        for _ in 0..2_000 {
+            let swap = swaps[rng.generate_range(0..swaps.len())];
+            let predicted = analyzer.score_swap_cached(&mut layout, &swap, &cache);
+            let accepted = analyzer.accept_swap(&mut layout, &swap, &mut cache);
+
+            assert_eq!(predicted, accepted);
+            assert_eq!(cache, analyzer.initialize_cache(&layout));
+            assert_eq!(
+                cache.total_score(),
+                analyzer.score_with_precision(&layout, analyzer.trigram_precision)
+            );
         }
     }
 

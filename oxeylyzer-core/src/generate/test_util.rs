@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use crate::corpus_cleaner::CorpusCleaner;
 use crate::data::Data;
 use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
@@ -47,6 +48,30 @@ pub(crate) fn qwerty() -> &'static FastLayout {
 }
 
 /// Scores the given layout using the analyzer's cache-based scoring method.
+/// An analyzer for [`opal`], with data from monkeyracer.
+pub(crate) fn magic_analyzer() -> &'static Oxeylyzer {
+    static GEN: OnceLock<Oxeylyzer> = OnceLock::new();
+    GEN.get_or_init(|| {
+        let base = PathBuf::from(concat!(std::env!("CARGO_MANIFEST_DIR"), "/.."));
+        let config = Config::with_loaded_weights(base.join("config.toml")).unwrap();
+        let cleaner = CorpusCleaner::builder()
+            .with_chars('a'..='z')
+            .qwerty_punctuation_mappings(true)
+            .build();
+        let text = base.join("static/text/monkeyracer/mr.txt");
+        let data = Data::from_paths(&[text], "monkeyracer", &cleaner).unwrap();
+
+        Oxeylyzer::new(data, config)
+            .with_magic(&opal().magic)
+            .unwrap()
+    })
+}
+
+pub(crate) fn opal() -> Layout {
+    let path = "/static/layouts/opal.dof";
+    Layout::load(format!("{}{path}", std::env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
 pub(crate) fn score(layout: &FastLayout) -> i64 {
     analyzer().initialize_cache(layout).total_score()
 }

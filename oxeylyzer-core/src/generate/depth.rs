@@ -5,6 +5,8 @@
 //! [`VariableNeighborhoodDescent`] only pays the quadratic cost at depth-1
 //! local optima, as an escape mechanism.
 
+use nanorand::WyRand;
+
 use crate::fast_layout::FastLayout;
 use crate::generate::engine::{Engine, filtered_swaps};
 use crate::generate::{LayoutCache, Oxeylyzer};
@@ -62,10 +64,10 @@ pub struct DepthTwoHillClimber<'a> {
 }
 
 impl Engine for DepthTwoHillClimber<'_> {
-    fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
+    fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let analyzer = self.analyzer;
         let swaps = filtered_swaps(based_on, pins);
-        let mut layout = based_on.random_with_pins(pins);
+        let mut layout = based_on.random_with_pins_from(pins, &mut WyRand::new_seed(seed));
 
         if swaps.is_empty() {
             return layout;
@@ -102,10 +104,10 @@ pub struct VariableNeighborhoodDescent<'a> {
 }
 
 impl Engine for VariableNeighborhoodDescent<'_> {
-    fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
+    fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let analyzer = self.analyzer;
         let swaps = filtered_swaps(based_on, pins);
-        let mut layout = based_on.random_with_pins(pins);
+        let mut layout = based_on.random_with_pins_from(pins, &mut WyRand::new_seed(seed));
 
         if swaps.is_empty() {
             return layout;

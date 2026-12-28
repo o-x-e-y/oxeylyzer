@@ -40,6 +40,10 @@ fn main() -> anyhow::Result<()> {
             .or_else(|| saved.values().next())
             .with_context(|| format!("no layouts found for language '{language}'"))?,
     };
+    let analyzer = match basis_layout.magic.is_empty() {
+        true => analyzer,
+        false => analyzer.with_magic(&basis_layout.magic)?,
+    };
     let basis = analyzer.fast_layout(basis_layout, &[]);
 
     // pins are given as characters; translate to positions on the basis

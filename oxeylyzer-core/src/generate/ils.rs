@@ -1,7 +1,7 @@
 //! Iterated local search: climb to a local optimum, perturb with k random
 //! swaps, re-climb, and keep the result only if it improved.
 
-use nanorand::{Rng, tls_rng};
+use nanorand::{Rng, WyRand};
 
 use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
@@ -38,16 +38,16 @@ impl<'a> IteratedLocalSearch<'a> {
 }
 
 impl Engine for IteratedLocalSearch<'_> {
-    fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
+    fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let analyzer = self.analyzer;
         let swaps = filtered_swaps(based_on, pins);
-        let mut best = based_on.random_with_pins(pins);
+        let mut rng = WyRand::new_seed(seed);
+        let mut best = based_on.random_with_pins_from(pins, &mut rng);
 
         if swaps.is_empty() {
             return best;
         }
 
-        let mut rng = tls_rng();
         let mut best_cache = analyzer.initialize_cache(&best);
         analyzer.climb(&mut best, &mut best_cache, &swaps, 200);
         let mut best_score = best_cache.total_score();

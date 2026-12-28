@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ahash::AHashMap as HashMap;
 use itertools::Itertools;
 use libdof::prelude::{Finger, PhysicalKey, Shape};
+use nanorand::WyRand;
 use serde::Serialize;
 
 use crate::{
@@ -222,12 +223,17 @@ impl FastLayout {
     /// assert_eq!(fast_layout.fingers, random.fingers);
     /// ```
     pub fn random_with_pins(&self, pins: &[usize]) -> Self {
+        self.random_with_pins_from(pins, &mut WyRand::new_seed(random_seed()))
+    }
+
+    /// [`Self::random_with_pins`] with a given random number generator.
+    pub fn random_with_pins_from(&self, pins: &[usize], rng: &mut WyRand) -> Self {
         let mut res = self.clone();
 
         res.name = None;
         res.char_to_finger.fill(None);
 
-        shuffle_pins(&mut res.keys, pins);
+        shuffle_pins_with(&mut res.keys, pins, rng);
 
         res.keys
             .iter()

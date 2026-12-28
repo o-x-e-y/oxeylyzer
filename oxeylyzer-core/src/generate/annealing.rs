@@ -1,7 +1,7 @@
 //! Simulated annealing: random swaps, accepting worse moves with probability
 //! `e^(Δ/T)` under a geometric cooling schedule, followed by a greedy polish.
 
-use nanorand::{Rng, tls_rng};
+use nanorand::{Rng, WyRand};
 
 use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
@@ -18,17 +18,17 @@ pub struct SimulatedAnnealing<'a> {
 }
 
 impl Engine for SimulatedAnnealing<'_> {
-    fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
+    fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let analyzer = self.analyzer;
         let swaps = filtered_swaps(based_on, pins);
-        let mut layout = based_on.random_with_pins(pins);
+        let mut rng = WyRand::new_seed(seed);
+        let mut layout = based_on.random_with_pins_from(pins, &mut rng);
 
         if swaps.is_empty() {
             return layout;
         }
 
         let mut cache = analyzer.initialize_cache(&layout);
-        let mut rng = tls_rng();
 
         // Initial temperature: mean |Δ| over a sample of random swaps, so the
         // schedule self-scales to the corpus/weight magnitudes.

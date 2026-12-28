@@ -1,7 +1,7 @@
 //! Late acceptance hill climbing: accept a swap if it beats the score from
 //! `history` iterations ago. One parameter, no cooling schedule.
 
-use nanorand::{Rng, tls_rng};
+use nanorand::{Rng, WyRand};
 
 use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
@@ -18,17 +18,17 @@ pub struct LateAcceptanceHillClimbing<'a> {
 }
 
 impl Engine for LateAcceptanceHillClimbing<'_> {
-    fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
+    fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let analyzer = self.analyzer;
         let swaps = filtered_swaps(based_on, pins);
-        let mut layout = based_on.random_with_pins(pins);
+        let mut rng = WyRand::new_seed(seed);
+        let mut layout = based_on.random_with_pins_from(pins, &mut rng);
 
         if swaps.is_empty() || self.history == 0 {
             return layout;
         }
 
         let mut cache = analyzer.initialize_cache(&layout);
-        let mut rng = tls_rng();
 
         let mut current = cache.total_score();
         let mut history = vec![current; self.history];
