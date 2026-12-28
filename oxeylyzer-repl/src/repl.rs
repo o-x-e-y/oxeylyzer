@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use itertools::Itertools;
 use oxeylyzer_core::corpus_cleaner::CorpusCleaner;
@@ -13,6 +14,7 @@ use oxeylyzer_core::{
     fast_layout::*,
     generate::Oxeylyzer,
     layout::{Layout, PosPair},
+    magic::MAGIC_CHARS,
     rayon,
     weights::Config,
 };
@@ -157,7 +159,7 @@ impl ReplResponse {
 
 pub struct Repl {
     language: String,
-    layout_gen: Oxeylyzer,
+    layout_gen: Arc<Oxeylyzer>,
     saved: HashMap<String, Layout>,
     temp_generated: Vec<Layout>,
     temp_command_layouts: HashMap<String, Layout>,
@@ -202,7 +204,7 @@ impl Repl {
         Ok(Self {
             saved,
             language,
-            layout_gen,
+            layout_gen: Arc::new(layout_gen),
             temp_generated: Vec::new(),
             temp_command_layouts: HashMap::new(),
             thread_pool,
@@ -295,31 +297,63 @@ impl Repl {
         self.temp_command_layouts.clear();
     }
 
-    pub fn layout(&self, name: &str) -> Result<FastLayout> {
+    /// The analyzer for this layout's magic rules.
+    fn analyzer_for(&self, layout: &Layout) -> Result<Arc<Oxeylyzer>> {
+        match layout.magic.is_empty() {
+            true => Ok(self.layout_gen.clone()),
+            false => Ok(Arc::new(self.layout_gen.with_magic(&layout.magic)?)),
+        }
+    }
+
+    fn prepare(&self, layout: &Layout) -> Result<(Arc<Oxeylyzer>, FastLayout)> {
+        let analyzer = self.analyzer_for(layout)?;
+        let fast_layout = analyzer.fast_layout(layout, &[]);
+
+        Ok((analyzer, fast_layout))
+    }
+
+    pub fn layout(&self, name: &str) -> Result<(Arc<Oxeylyzer>, FastLayout)> {
         self.saved
             .get(&name.to_lowercase())
             .or_else(|| self.temp_command_layouts.get(name))
-            .map(|layout| self.layout_gen.fast_layout(layout, &[]))
             .ok_or_else(|| match is_md5_hash(name) {
                 true => ReplError::CommandDoesNotReturnLayout(name.to_string()),
                 false => ReplError::UnknownLayout(name.into()),
             })
+            .and_then(|layout| self.prepare(layout))
     }
 
-    pub fn nth_layout(&self, index: usize) -> Result<FastLayout> {
+    pub fn nth_layout(&self, index: usize) -> Result<(Arc<Oxeylyzer>, FastLayout)> {
         self.temp_generated
             .get(index)
-            .map(|l| self.layout_gen.fast_layout(l, &[]))
             .ok_or(ReplError::IndexOutOfBounds(
                 index,
                 self.temp_generated.len(),
             ))
+            .and_then(|layout| self.prepare(layout))
+    }
+
+    /// Scores every saved layout the same way `analyze` does. Layouts that can't be scored are
+    /// reported and left out.
+    fn scored_layouts(&self) -> Vec<(&String, FastLayout, i64)> {
+        self.saved
+            .iter()
+            .filter_map(|(name, layout)| {
+                let (analyzer, fast) = self
+                    .prepare(layout)
+                    .inspect_err(|e| println!("Skipping '{name}': {e}"))
+                    .ok()?;
+                let score = analyzer.score_with_precision(&fast, usize::MAX);
+
+                Some((name, fast, score))
+            })
+            .collect()
     }
 
     pub fn analyze(&self, name_or_nr: &str) -> Result<ReplResponse> {
         let mut buf = String::new();
 
-        let layout = match name_or_nr.parse::<usize>() {
+        let (analyzer, layout) = match name_or_nr.parse::<usize>() {
             Ok(nr) => self.nth_layout(nr)?,
             Err(_) => self.layout(name_or_nr)?,
         };
@@ -335,7 +369,7 @@ impl Repl {
                     .unwrap_or_else(|| name_or_nr.to_string())
             )?,
         }
-        write!(&mut buf, "{}", self.analyze_layout(&layout)?)?;
+        write!(&mut buf, "{}", analyze_layout(&analyzer, &layout)?)?;
 
         Ok(ReplResponse::single_layout(layout, buf))
     }
@@ -343,11 +377,9 @@ impl Repl {
     pub fn rank(&self) -> Result<ReplResponse> {
         let mut buf = String::new();
 
-        self.saved
-            .iter()
-            .map(|(n, l)| {
-                let fast = self.layout_gen.fast_layout(l, &[]);
-                let s = self.layout_gen.score(&fast);
+        self.scored_layouts()
+            .into_iter()
+            .map(|(n, _, s)| {
                 let score = (s as f64) / (self.layout_gen.data.char_total as f64) / 100.0;
                 (n, score)
             })
@@ -364,18 +396,22 @@ impl Repl {
         layout
             .keys
             .iter()
-            .map(|u| self.layout_gen.mapping.get_c(*u))
+            .map(|u| layout.mapping.get_c(*u))
             .enumerate()
-            .filter_map(|(i, k)| m.contains(&k).then_some(i))
+            .filter_map(|(i, k)| {
+                let is_magic = MAGIC_CHARS[..layout.magic.len()].contains(&k);
+
+                (m.contains(&k) || is_magic && m.contains(&'*')).then_some(i)
+            })
             .collect()
     }
 
     /// The best-scoring loaded layout, which `generate` uses when no base is named.
     fn best_layout(&self) -> Result<FastLayout> {
-        self.saved
-            .values()
-            .map(|l| self.layout_gen.fast_layout(l, &[]))
-            .max_by_key(|fast| self.layout_gen.score(fast))
+        self.scored_layouts()
+            .into_iter()
+            .max_by_key(|(_, _, score)| *score)
+            .map(|(_, layout, _)| layout)
             .ok_or(ReplError::NoLayoutsLoaded)
     }
 
@@ -392,14 +428,14 @@ impl Repl {
             }
             other => other,
         };
-        let layout = match name {
+        let (analyzer, layout) = match name {
             Some(name) => self.layout(name)?,
             None => {
                 let best = self.best_layout()?;
                 if let Some(name) = &best.name {
                     println!("Generating from the keys and board of '{name}'.");
                 }
-                best
+                self.prepare(&best.into())?
             }
         };
 
@@ -411,7 +447,7 @@ impl Repl {
 
         let response = self
             .thread_pool
-            .install(|| generate_n_with_pins(&self.layout_gen, count, layout, &pins))?;
+            .install(|| generate_n_with_pins(&analyzer, count, layout, &pins))?;
 
         use ReplResponse as RR;
 
@@ -431,10 +467,11 @@ impl Repl {
                 .iter()
                 .skip(10)
                 .take(4)
-                .map(|u| self.layout_gen.mapping.get_c(*u))
+                .map(|u| layout.mapping.get_c(*u))
                 .chain(i.to_string().chars())
                 .collect::<String>()
-                .replace('*', "-");
+                .replace('*', "-")
+                .replace(MAGIC_CHARS, "-");
 
             if !self.saved.contains_key(&new_name) {
                 return Ok(new_name);
@@ -444,9 +481,9 @@ impl Repl {
     }
 
     pub fn save(&mut self, name_or_nr: &str, name: Option<String>) -> Result<ReplResponse> {
-        let mut layout = match name_or_nr.parse::<usize>() {
-            Ok(nr) => self.nth_layout(nr)?.clone(),
-            Err(_) => self.layout(name_or_nr)?.clone(),
+        let (_, mut layout) = match name_or_nr.parse::<usize>() {
+            Ok(nr) => self.nth_layout(nr)?,
+            Err(_) => self.layout(name_or_nr)?,
         };
         let new_name = match name {
             Some(name) => name,
@@ -513,37 +550,21 @@ impl Repl {
         Ok(ReplResponse::no_layout(format!("Removed '{name}'.")))
     }
 
-    pub fn analyze_layout(&self, layout: &FastLayout) -> Result<String> {
-        let mut buf = String::new();
-        let stats = self.layout_gen.get_layout_stats(layout);
-
-        let layout_str = heatmap_string(layout, &self.layout_gen.data);
-
-        writeln!(&mut buf, "{layout_str}\n")?;
-        write!(
-            &mut buf,
-            "{}",
-            get_print_layout_stats(&stats, &self.layout_gen.data)?
-        )?;
-
-        Ok(buf)
-    }
-
     pub fn compare(&self, name1: &str, name2: &str) -> Result<ReplResponse> {
         let mut buf = String::new();
 
-        let l1 = self.layout(name1)?;
-        let l2 = self.layout(name2)?;
+        let (a1, l1) = self.layout(name1)?;
+        let (a2, l2) = self.layout(name2)?;
 
         writeln!(&mut buf, "\n{: <32}{}", name1, name2)?;
         write!(
             &mut buf,
             "{}",
-            get_print_compare_layouts(&l1, &l2, &self.layout_gen.data)?
+            get_print_compare_layouts(&a1, &l1, &a2, &l2)?
         )?;
 
-        let s1 = self.layout_gen.get_layout_stats(&l1);
-        let s2 = self.layout_gen.get_layout_stats(&l2);
+        let s1 = a1.get_layout_stats(&l1);
+        let s2 = a2.get_layout_stats(&l2);
 
         write!(
             &mut buf,
@@ -551,25 +572,29 @@ impl Repl {
             get_print_compare_stats(&s1, &s2, &self.layout_gen.data)?
         )?;
 
+        for (name, analyzer) in [(name1, a1), (name2, a2)] {
+            if !analyzer.magic().is_empty() {
+                write!(&mut buf, "\n{name}\n{}", magic_string(&analyzer)?)?;
+            }
+        }
+
         Ok(ReplResponse::multiple_layouts(&[l1, l2], buf))
     }
 
     pub fn swap(&self, name: &str, swaps: &[String]) -> Result<ReplResponse> {
-        let mut layout = self.layout(name)?.clone();
+        let (analyzer, mut layout) = self.layout(name)?;
+        let position = |layout: &FastLayout, c| {
+            let mut keys = layout.keys.iter().map(|u| layout.mapping.get_c(*u));
+            keys.position(|k| k == c || (c == '*' && k == MAGIC_CHARS[0]))
+        };
 
         swaps
             .iter()
             .filter(|swap| swap.len() >= 2)
             .flat_map(|swap| swap.chars().zip(swap.chars().skip(1)).collect::<Vec<_>>())
             .for_each(|(c1, c2)| {
-                let p1 = layout
-                    .keys
-                    .iter()
-                    .position(|&k| k == self.layout_gen.mapping.get_u(c1));
-                let p2 = layout
-                    .keys
-                    .iter()
-                    .position(|&k| k == self.layout_gen.mapping.get_u(c2));
+                let p1 = position(&layout, c1);
+                let p2 = position(&layout, c2);
 
                 match (p1, p2) {
                     (Some(p1), Some(p2)) => assert!(layout.swap(p1 as u8, p2 as u8).is_some()),
@@ -585,7 +610,7 @@ impl Repl {
                 }
             });
 
-        let printable = self.analyze_layout(&layout)?;
+        let printable = analyze_layout(&analyzer, &layout)?;
 
         Ok(ReplResponse::single_layout(layout, printable))
     }
@@ -599,7 +624,7 @@ impl Repl {
     }
 
     fn bigram_stat(
-        &self,
+        analyzer: &Oxeylyzer,
         pairs: &[BigramPair],
         freq: impl Fn(&Oxeylyzer, &FastLayout, &BigramPair) -> i64,
         layout: &FastLayout,
@@ -607,7 +632,7 @@ impl Repl {
         is_percent: bool,
     ) -> Result<String> {
         let fmt_freq = |v| {
-            let f = v as f64 / self.layout_gen.data.bigram_total as f64;
+            let f = v as f64 / analyzer.data.bigram_total as f64;
             match is_percent {
                 true => format!("{:.3}%", f),
                 false => format!("{:.3}", f),
@@ -622,23 +647,15 @@ impl Repl {
                 let u1 = layout.char(pair.pair.0)?;
                 let u2 = layout.char(pair.pair.1)?;
 
-                let bigram = self
-                    .layout_gen
-                    .mapping
-                    .map_us(&[u1, u2])
-                    .collect::<String>();
+                let bigram = analyzer.mapping.map_us(&[u1, u2]).collect::<String>();
 
-                let bigram2 = self
-                    .layout_gen
-                    .mapping
-                    .map_us(&[u2, u1])
-                    .collect::<String>();
+                let bigram2 = analyzer.mapping.map_us(&[u2, u1]).collect::<String>();
 
                 let fmt = format!("{bigram}/{bigram2}");
 
                 let freq = match is_percent {
-                    true => 100 * freq(&self.layout_gen, layout, pair),
-                    false => freq(&self.layout_gen, layout, pair),
+                    true => 100 * freq(analyzer, layout, pair),
+                    false => freq(analyzer, layout, pair),
                 };
 
                 Some((fmt, freq))
@@ -655,7 +672,7 @@ impl Repl {
     }
 
     fn percent_stat(
-        &self,
+        analyzer: &Oxeylyzer,
         layout: &FastLayout,
         count: usize,
         indices: &[PosPair],
@@ -665,17 +682,18 @@ impl Repl {
             .map(|p| BigramPair { pair: *p, dist: 1 })
             .collect::<Vec<_>>();
 
-        self.bigram_stat(&pairs, Oxeylyzer::pair_sfb, layout, count, true)
+        Self::bigram_stat(analyzer, &pairs, Oxeylyzer::pair_sfb, layout, count, true)
     }
 
     pub fn sfbs(&self, name: &str, top_n: Option<usize>) -> Result<ReplResponse> {
         let mut buf = String::new();
-        let layout = self.layout(name)?;
+        let (analyzer, layout) = self.layout(name)?;
         let count = top_n.unwrap_or(10).min(layout.fspeed_indices.all.len());
 
         writeln!(&mut buf, "top {} sfbs for {name}:", count)?;
 
-        let sfbs = self.bigram_stat(
+        let sfbs = Self::bigram_stat(
+            &analyzer,
             &layout.fspeed_indices.all,
             Oxeylyzer::pair_sfb,
             &layout,
@@ -690,14 +708,15 @@ impl Repl {
 
     pub fn pinky_ring(&self, name: &str, top_n: Option<usize>) -> Result<ReplResponse> {
         let mut buf = String::new();
-        let layout = self.layout(name)?;
+        let (analyzer, layout) = self.layout(name)?;
         let count = top_n
             .unwrap_or(10)
             .min(layout.pinky_ring_indices.pairs.len());
 
         writeln!(&mut buf, "top {} pinky-ring bigrams for {name}:", count)?;
 
-        let pinky_ring = self.percent_stat(&layout, count, &layout.pinky_ring_indices.pairs)?;
+        let pinky_ring =
+            Self::percent_stat(&analyzer, &layout, count, &layout.pinky_ring_indices.pairs)?;
 
         write!(&mut buf, "{}", pinky_ring)?;
 
@@ -706,12 +725,13 @@ impl Repl {
 
     pub fn fspeed(&self, name: &str, top_n: Option<usize>) -> Result<ReplResponse> {
         let mut buf = String::new();
-        let layout = self.layout(name)?;
+        let (analyzer, layout) = self.layout(name)?;
         let count = top_n.unwrap_or(10).min(layout.fspeed_indices.all.len());
 
         writeln!(&mut buf, "top {} fspeed pairs for {name}:", count)?;
 
-        let fspeed = self.bigram_stat(
+        let fspeed = Self::bigram_stat(
+            &analyzer,
             &layout.fspeed_indices.all,
             Oxeylyzer::pair_fspeed,
             &layout,
@@ -726,14 +746,15 @@ impl Repl {
 
     pub fn stretches(&self, name: &str, top_n: Option<usize>) -> Result<ReplResponse> {
         let mut buf = String::new();
-        let layout = self.layout(name)?;
+        let (analyzer, layout) = self.layout(name)?;
         let count = top_n
             .unwrap_or(10)
             .min(layout.stretch_indices.all_pairs.len());
 
         writeln!(&mut buf, "top {} stretch pairs for {name}:", count)?;
 
-        let stretches = self.bigram_stat(
+        let stretches = Self::bigram_stat(
+            &analyzer,
             &layout.stretch_indices.all_pairs,
             Oxeylyzer::pair_stretch,
             &layout,
@@ -748,12 +769,13 @@ impl Repl {
 
     pub fn scissors(&self, name: &str, top_n: Option<usize>) -> Result<ReplResponse> {
         let mut buf = String::new();
-        let layout = self.layout(name)?;
+        let (analyzer, layout) = self.layout(name)?;
         let count = top_n.unwrap_or(10).min(layout.scissor_indices.pairs.len());
 
         writeln!(&mut buf, "top {} scissor pairs for {name}:", count)?;
 
-        let scissors = self.percent_stat(&layout, count, &layout.scissor_indices.pairs)?;
+        let scissors =
+            Self::percent_stat(&analyzer, &layout, count, &layout.scissor_indices.pairs)?;
 
         write!(&mut buf, "{}", scissors)?;
 
@@ -762,12 +784,12 @@ impl Repl {
 
     pub fn lsbs(&self, name: &str, top_n: Option<usize>) -> Result<ReplResponse> {
         let mut buf = String::new();
-        let layout = self.layout(name)?;
+        let (analyzer, layout) = self.layout(name)?;
         let count = top_n.unwrap_or(10).min(layout.lsb_indices.pairs.len());
 
         writeln!(&mut buf, "top {} lsbs for {name}:", count)?;
 
-        let lsbs = self.percent_stat(&layout, count, &layout.lsb_indices.pairs)?;
+        let lsbs = Self::percent_stat(&analyzer, &layout, count, &layout.lsb_indices.pairs)?;
 
         write!(&mut buf, "{}", lsbs)?;
 
@@ -811,13 +833,16 @@ impl Repl {
                 Ok::<_, ReplError>(layouts)
             })
             .flatten()
-            .map(|(name, l)| {
-                self.saved.insert(name, l.clone());
-                self.layout_gen.fast_layout(&l, &[])
+            .map(|(name, layout)| {
+                self.saved.insert(name, layout.clone());
+                layout
             })
             .collect::<Vec<_>>();
 
-        Ok(ReplResponse::multiple_layouts(&layouts, String::new()))
+        Ok(ReplResponse::MultipleLayouts {
+            layouts,
+            printable: String::new(),
+        })
     }
 
     pub fn languages(&self) -> Result<ReplResponse> {
@@ -1047,13 +1072,13 @@ impl Repl {
 
         self.language_data = language_data;
         self.corpus_configs = corpus_configs;
-        self.layout_gen = generator;
+        self.layout_gen = Arc::new(generator);
         self.language = language.to_string();
         self.saved = saved;
-        self.temp_generated.iter_mut().for_each(|l| {
-            let fast_layout = self.layout_gen.fast_layout(l, &[]);
-            *l = fast_layout.into();
-        });
+        self.temp_generated
+            .iter_mut()
+            .filter(|l| l.magic.is_empty())
+            .for_each(|l| *l = self.layout_gen.fast_layout(l, &[]).into());
 
         Ok(())
     }
@@ -1283,6 +1308,70 @@ mod tests {
             repl.generate(Some("no-such-layout"), Some(1), None),
             Err(ReplError::UnknownLayout(_))
         ));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn magic_layouts_can_be_analyzed_generated_and_saved() {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = std::env::temp_dir().join(format!("oxeylyzer-magic-{}", std::process::id()));
+        let layouts = root.join("static/layouts/magic");
+        std::fs::create_dir_all(&layouts).unwrap();
+        std::fs::copy(
+            repo.join("oxeylyzer-core/static/layouts/opal.dof"),
+            layouts.join("opal.dof"),
+        )
+        .unwrap();
+
+        let cleaner = CorpusCleaner::builder()
+            .with_chars('a'..='z')
+            .qwerty_punctuation_mappings(true)
+            .build();
+        let text = repo.join("static/text/monkeyracer/mr.txt");
+        let data = Data::from_paths(&[text], "magic", &cleaner).unwrap();
+        data.save(root.join("static/language_data")).unwrap();
+
+        let config = Config {
+            corpus: "static/language_data/magic.json".into(),
+            layouts: vec!["static/layouts/magic/*.dof".into()],
+            ..Default::default()
+        };
+        std::fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+        let dirs = OxeylyzerDirs::with_override(root.clone());
+        let mut repl = Repl::new(dirs.clone()).unwrap();
+
+        let score = |repl: &Repl, name: &str| {
+            let (analyzer, layout) = repl.layout(name).unwrap();
+            assert_eq!(layout.magic.len(), 1);
+            assert!(!layout.keys.contains(&0));
+            assert!(analyzer.magic_usage(0) > 0.01);
+            analyzer.get_layout_stats(&layout).score
+        };
+
+        let ReplResponse::SingleLayout { printable, .. } = repl.analyze("opal").unwrap() else {
+            panic!("analyze returns a layout")
+        };
+        assert!(printable.contains("Magic key ★ (mgc)"), "{printable}");
+        assert!(printable.contains("a -> y"), "{printable}");
+        repl.compare("opal", "opal").unwrap();
+        repl.rank().unwrap();
+
+        repl.generate(Some("opal"), Some(2), Some("*nstd".into()))
+            .unwrap();
+        repl.save("0", Some("generated".into())).unwrap();
+        let before = score(&repl, "generated");
+
+        let reloaded = Repl::new(dirs).unwrap();
+        assert_eq!(score(&reloaded, "generated"), before);
+        let (_, opal) = reloaded.layout("opal").unwrap();
+        let (_, generated) = reloaded.layout("generated").unwrap();
+        assert_eq!(generated.magic, opal.magic);
+        for pinned in [2, 10, 11, 12, 13] {
+            assert_eq!(generated.keys[pinned], opal.keys[pinned]);
+        }
+
+        reloaded.swap("opal", &["b*".into()]).unwrap();
 
         std::fs::remove_dir_all(root).unwrap();
     }
