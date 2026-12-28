@@ -168,6 +168,13 @@ pub(crate) struct Arrangement {
     pub score: i64,
 }
 
+impl Arrangement {
+    /// The key at each position.
+    pub fn keys(&self) -> &[u8] {
+        &self.keys
+    }
+}
+
 /// Working memory for [`SwapTable::best_swap`].
 pub(crate) struct Scratch {
     moved: Box<[PerFinger]>,
