@@ -672,17 +672,6 @@ where {
             .collect()
     }
 
-    /// Updates the trigrams used for swaps after `data` has changed, for the keys on this layout.
-    fn group_trigrams(&mut self, layout: &FastLayout) {
-        let chars = layout.keys.iter().copied().sorted_unstable().dedup();
-
-        self.per_char_trigrams = Self::per_char_trigrams(
-            self.data.gen_trigrams(),
-            chars.collect::<Vec<_>>().into_iter(),
-            self.trigram_precision,
-        );
-    }
-
     /// How much one trigram with this pattern counts towards the score.
     fn pattern_weight(&self, pattern: TrigramPattern) -> i64 {
         use TrigramPattern::*;
@@ -1234,6 +1223,7 @@ pub mod depth;
 pub mod magic_search;
 
 mod climber;
+mod rule_index;
 mod swap_table;
 
 mod obsolete;

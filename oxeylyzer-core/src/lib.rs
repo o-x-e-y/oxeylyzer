@@ -107,6 +107,12 @@ pub enum OxeylyzerError {
     /// The corpus or layout uses a character that represents a magic key.
     #[error("'{0}' is used to represent a magic key, so it can't be a normal character as well.")]
     ReservedCharacter(char),
+    /// The corpus is too large to search for magic rules with.
+    #[error("The corpus is too large to search for magic rules with.")]
+    CorpusTooLarge,
+    /// A layout has multiple keys for the same character, which the rule search doesn't support.
+    #[error("Searching for magic rules needs a layout with only one key for '{0}'.")]
+    RepeatedKey(char),
     /// The language data is too old to analyze magic keys with.
     #[error(
         "The data for language '{0}' doesn't contain what is needed to analyze magic keys. \

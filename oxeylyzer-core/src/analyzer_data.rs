@@ -80,15 +80,25 @@ pub(crate) fn trigram_order(&(trigram, count): &([u8; 3], i64)) -> (Reverse<i64>
     (Reverse(count), trigram)
 }
 
-/// Weighs the counts of a bigram and the skipgrams with the same characters.
-pub(crate) fn weigh([b, s, s2, s3]: [i64; 4], weights: &Weights, weight: f64) -> i64 {
-    let dsfb_ratio = weights.sfs / weights.sfbs;
+/// How much skipgrams count compared to bigrams, by their length.
+pub(crate) struct PairWeights([f64; 3]);
 
-    let sfb = b as f64;
-    let sfs = (s as f64) * dsfb_ratio;
-    let sfs2 = (s2 as f64) * dsfb_ratio.powi(2);
-    let sfs3 = (s3 as f64) * dsfb_ratio.powi(3);
-    ((sfb + sfs + sfs2 + sfs3) * weight) as i64
+impl PairWeights {
+    pub fn new(weights: &Weights) -> Self {
+        let dsfb_ratio = weights.sfs / weights.sfbs;
+
+        Self([dsfb_ratio, dsfb_ratio.powi(2), dsfb_ratio.powi(3)])
+    }
+
+    /// Weighs the counts of a bigram and the skipgrams with the same characters.
+    #[inline]
+    pub fn weigh(&self, [b, s, s2, s3]: [i64; 4], weight: f64) -> i64 {
+        let sfb = b as f64;
+        let sfs = (s as f64) * self.0[0];
+        let sfs2 = (s2 as f64) * self.0[1];
+        let sfs3 = (s3 as f64) * self.0[2];
+        ((sfb + sfs + sfs2 + sfs3) * weight) as i64
+    }
 }
 
 impl AnalyzerData {
@@ -261,11 +271,12 @@ impl AnalyzerData {
         } = counts;
         let len = chars.len();
 
+        let pair_weights = PairWeights::new(weights);
         let weigh_all = |weight| {
             (0..bigrams.len())
                 .map(|i| {
                     let counts = [bigrams[i], skipgrams[i], skipgrams2[i], skipgrams3[i]];
-                    weigh(counts, weights, weight)
+                    pair_weights.weigh(counts, weight)
                 })
                 .collect::<Vec<_>>()
         };
@@ -315,7 +326,13 @@ impl AnalyzerData {
         ]
     }
 
-    pub(crate) fn change_pair_counts(&mut self, index: usize, change: [i64; 4], weights: &Weights) {
+    pub(crate) fn change_pair_counts(
+        &mut self,
+        index: usize,
+        change: [i64; 4],
+        weights: &Weights,
+        pair_weights: &PairWeights,
+    ) {
         self.bigrams[index] += change[0];
         self.skipgrams[index] += change[1];
         self.skipgrams2[index] += change[2];
@@ -323,12 +340,12 @@ impl AnalyzerData {
 
         let mirrored = index % self.len() * self.len() + index / self.len();
         let [counts, other] = [index, mirrored].map(|i| self.pair_counts(i));
+        let weigh = |weight| pair_weights.weigh(counts, weight) + pair_weights.weigh(other, weight);
+        let (same_finger, stretch) = (weigh(weights.sfbs), weigh(weights.stretches));
 
         for i in [index, mirrored] {
-            self.same_finger_weighted_bigrams[i] =
-                weigh(counts, weights, weights.sfbs) + weigh(other, weights, weights.sfbs);
-            self.stretch_weighted_bigrams[i] = weigh(counts, weights, weights.stretches)
-                + weigh(other, weights, weights.stretches);
+            self.same_finger_weighted_bigrams[i] = same_finger;
+            self.stretch_weighted_bigrams[i] = stretch;
         }
     }
 

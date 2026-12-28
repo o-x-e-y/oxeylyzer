@@ -1,0 +1,88 @@
+# Magic keys
+
+Notes on how magic keys work in the analyzer and generator, why they work that way, what was tried
+and how fast it is. Speeds are layouts per second on a Ryzen AI Max+ 395 with 32 threads, with
+release builds, the shai corpus and `config.toml`.
+
+## Behaviour
+
+- A magic key's output depends on the previous output character. If a rule applies it is always
+  used, so the key for a character is a function of that character and the one before it.
+- Repeat is written as rules like `"e": "e"`.
+- In the REPL magic keys show up as ★ (then ☆ ✦ ✧ ◆ ◇ ● ○). `*` also works in pins and swaps.
+- `generate <layout> <count>` keeps the rules of the layout. `-r` searches for rules as well, with at
+  most `-m` non-repeat rules (default 10). Repeats are free.
+
+## Analysis
+
+`Oxeylyzer::with_magic` rewrites the corpus counts into counts of pressed keys once per rule set,
+with each magic key as an extra character. The scoring code doesn't know about magic keys.
+
+The data file has three extra tables of `[p, a, q, c]`: `a` and `c` are 2, 3 or 4 characters apart, and
+`p` and `q` are the characters right before them. That is exactly what decides which keys type `a` and
+`c`, so nothing is approximated. For shai this is 2.14M entries. Stored as sorted gaps and counts in
+base64, the file goes from 2.1 to 8.2 MB and loads in 15-21 ms instead of 4. Counting the 503 MB
+corpus takes 3.5 s instead of 1.0.
+
+Tests type monkeyracer key by key in the simplest way possible, and compare every table with n-grams
+counted on the result. They are equal.
+
+Regenerating shai gives the existing `shai.json` byte for byte, apart from the new tables. This does
+depend on the CPU count: text is split into (CPUs - 1) chunks and skipgrams across a split are lost.
+The existing file was made with 16.
+
+## Decisions to check
+
+- **`trigram_precision` is broken for normal layouts on `main`**, and still is here. `AnalyzerData::new`
+  takes the first 1000 trigrams in hash map order instead of the most frequent ones. Those are 3.4%
+  of all trigrams by frequency, the real top 1000 is 75.7%. Magic layouts do use the most frequent
+  ones. Sorting `gen_trigrams` fixes it, but changes what normal generation optimizes for.
+- **`rank` and `generate` show a different number than before.** They left out stretches, so they never
+  matched `analyze`. All three now show the score from `analyze`.
+- After a shift press no rule applies: the cleaned corpus has shift as a character of its own, so the
+  previous character of `B` in `aB` is shift and not `a`.
+- Layouts with a rule that isn't one character to one character are refused when loading, so they
+  don't show up in the REPL at all other than the error at startup.
+- The rule search doesn't use characters that aren't on the layout, and doesn't type space with
+  magic. A rule can come after space, if the corpus has it.
+- Two magic keys can't have the same rule. Loading gives an error.
+- The rule search refuses layouts with two keys for the same character.
+- `data-files` still has the old `shai.json`, so a new install can't analyze magic layouts until it is
+  replaced or `load shai` is used.
+- PR #43 (rounding) isn't included. Magic tables are always exact, normal ones can be one too low.
+
+## Rule search
+
+Iterated local search like the normal generator: climb with swaps, update the rules, repeat until no
+swap and no single rule change helps, then perturb and climb again. When all rules are in use it also
+tries replacing one rule by one for another character.
+
+Each search has its own counts. The effect of a change is computed exactly, including which trigrams
+are among the `trigram_precision` most frequent ones afterwards.
+
+## Optimization
+
+The reference is `~/Repos/oxeylyzer-magic-reference` (commit 072fd98, never edited).
+`oxeylyzer-bench/verify-magic.sh` compares layouts, scores and rules with it for the same seeds:
+
+    cargo build --release -p oxeylyzer-bench
+    oxeylyzer-bench/verify-magic.sh ~/Repos/oxeylyzer-magic-reference <data> <normal layout> 64
+
+`<data>` is a shai.json with the new tables. Measure with `target/release/magic`.
+
+| Version | normal, ILS | fixed rules, ILS | rule search |
+|---|---|---|---|
+| `main` (`oxeylyzer-bench`, 3 runs) | 85.0 | - | - |
+| reference (`oxeylyzer-bench`, 3 runs) | 84.1 | - | - |
+| reference (`magic`, 3 runs) | 97.1 | 62.1 | 4.36 |
+| score all swaps at once | 6413 | 4188 | |
+| look up rule gains | 6880 | 4111 | 34.5 |
+
+All 813 normal layouts in `data-files` that load have exactly the same scores and stats as on `main`.
+
+### Left to do
+
+- Profile the rule search again.
+- Compare schedules (`--swaps-per-update`) in a fixed time. Not measured yet, the default of 0
+  (update at each local optimum) is a guess.
+- SA, LAHC and depth-2 still score swaps the old way.

@@ -10,9 +10,8 @@
 //!
 //! All of this is exact: the scores are the same integers as those from `score_swap_cached`.
 
-use std::sync::Arc;
-
 use crate::{
+    analyzer_data::AnalyzerData,
     fast_layout::{BigramPair, FastLayout},
     generate::{Oxeylyzer, SMALLEST_SCORE},
     layout::PosPair,
@@ -139,6 +138,8 @@ pub(crate) struct SwapTable {
     len: usize,
     /// The character of each key.
     chars: Box<[u8]>,
+    /// The key of each character.
+    key_of: [Option<u8>; 256],
     /// Whether the corpus has each key at all.
     is_used: Box<[bool]>,
     fingers: Box<[u8]>,
@@ -146,11 +147,11 @@ pub(crate) struct SwapTable {
     distances: [Box<[i64]>; COSTS],
     /// How often a pair of keys is used, weighted, by both keys.
     pairs: [Box<[i64]>; COSTS],
-    patterns: Arc<PatternScores>,
-    distinct: Box<[DistinctTrigram]>,
-    repeated: Box<[RepeatedTrigram]>,
-    /// Trigrams with a single key
-    single: Box<[(u8, i64)]>,
+    patterns: PatternScores,
+    distinct: Vec<DistinctTrigram>,
+    repeated: Vec<RepeatedTrigram>,
+    /// Trigrams with a single key.
+    single: Vec<(u8, i64)>,
     /// The part of the score that is the same for every arrangement.
     constant: i64,
 }
@@ -187,7 +188,7 @@ impl SwapTable {
 
         let mut key_of = [None; 256];
         for (i, &c) in layout.keys.iter().enumerate() {
-            if is_used[i] && key_of[c as usize].replace(i as u8).is_some() {
+            if key_of[c as usize].replace(i as u8).is_some() && is_used[i] {
                 return None;
             }
         }
@@ -208,46 +209,83 @@ impl SwapTable {
             set(2, pair, analyzer.weights.pinky_ring_bigrams);
         }
 
-        let per_pair = |count: &dyn Fn([u8; 2]) -> i64| {
-            let keys = layout.keys.iter();
-            keys.clone()
-                .flat_map(|&a| keys.clone().map(move |&b| [a, b]))
-                .map(count)
-                .collect::<Box<[_]>>()
+        let mut table = Self {
+            len,
+            chars: layout.keys.clone(),
+            key_of,
+            is_used,
+            fingers: layout.fingers.iter().map(|f| *f as u8).collect(),
+            distances,
+            pairs: [(); COSTS].map(|_| vec![0; len * len].into()),
+            patterns: PatternScores::new(analyzer),
+            distinct: Vec::new(),
+            repeated: Vec::new(),
+            single: Vec::new(),
+            constant: 0,
         };
-        let pairs = [
-            per_pair(&|pair| data.get_same_finger_weighted_bigram_u(pair)),
-            per_pair(&|pair| data.get_stretch_weighted_bigram_u(pair)),
-            per_pair(&|[a, b]| data.get_bigram_u([a, b]) + data.get_bigram_u([b, a])),
-        ];
+
+        let mut arrangement = Arrangement {
+            fingers: table.fingers.clone(),
+            costs: vec![0; len * len].into(),
+            keys: (0..len as u8).collect(),
+            score: 0,
+        };
+        let trigrams = data.gen_trigrams().iter().take(analyzer.trigram_precision);
+        table.update_counts(data, trigrams.copied(), &mut arrangement);
+        table.constant = analyzer.initialize_cache(layout).total_score() - arrangement.score;
+        table.update_score(&mut arrangement);
+
+        Some((table, arrangement))
+    }
+
+    /// Changes the counts that the score is based on. `trigrams` are the ones that count.
+    pub fn update_counts(
+        &mut self,
+        data: &AnalyzerData,
+        trigrams: impl Iterator<Item = ([u8; 3], i64)>,
+        arrangement: &mut Arrangement,
+    ) {
+        let len = self.len;
+
+        for (is_used, &c) in self.is_used.iter_mut().zip(&self.chars) {
+            *is_used = data.get_char_u(c) != 0;
+        }
+
+        for (i, &a) in self.chars.iter().enumerate() {
+            for (j, &b) in self.chars.iter().enumerate() {
+                let i = i * len + j;
+                self.pairs[0][i] = data.get_same_finger_weighted_bigram_u([a, b]);
+                self.pairs[1][i] = data.get_stretch_weighted_bigram_u([a, b]);
+                self.pairs[2][i] = data.get_bigram_u([a, b]) + data.get_bigram_u([b, a]);
+            }
+        }
 
         let pair_index = |a: u8, b: u8| (a.min(b) as usize * len + a.max(b) as usize) as u16;
-        let mut distinct = Vec::new();
-        let mut repeated = Vec::new();
-        let mut single = Vec::new();
+        self.distinct.clear();
+        self.repeated.clear();
+        self.single.clear();
 
-        // Trigrams with keys that aren't on the layout never count
-        let trigrams = data.gen_trigrams().iter().take(analyzer.trigram_precision);
-        for &(trigram, count) in trigrams {
-            let [Some(a), Some(b), Some(c)] = trigram.map(|c| key_of[c as usize]) else {
+        for (trigram, count) in trigrams {
+            // Trigrams with keys that aren't on the layout never count
+            let [Some(a), Some(b), Some(c)] = trigram.map(|c| self.key_of[c as usize]) else {
                 continue;
             };
-            let mut push_repeated = |repeated_key, other, place| {
-                repeated.push(RepeatedTrigram {
-                    repeated: repeated_key,
+            let mut push_repeated = |repeated, other, place| {
+                self.repeated.push(RepeatedTrigram {
+                    repeated,
                     other,
                     place,
-                    pair: pair_index(repeated_key, other),
+                    pair: pair_index(repeated, other),
                     count,
                 })
             };
 
             match (a == b, a == c, b == c) {
-                (true, true, _) => single.push((a, count)),
+                (true, true, _) => self.single.push((a, count)),
                 (true, ..) => push_repeated(a, c, 2),
                 (_, true, _) => push_repeated(a, b, 1),
                 (.., true) => push_repeated(b, a, 0),
-                _ => distinct.push(DistinctTrigram {
+                _ => self.distinct.push(DistinctTrigram {
                     keys: [a, b, c],
                     pairs: [pair_index(b, c), pair_index(a, c), pair_index(a, b)],
                     count,
@@ -255,32 +293,8 @@ impl SwapTable {
             }
         }
 
-        let mut table = Self {
-            len,
-            chars: layout.keys.clone(),
-            is_used,
-            fingers: layout.fingers.iter().map(|f| *f as u8).collect(),
-            distances,
-            pairs,
-            patterns: Arc::new(PatternScores::new(analyzer)),
-            distinct: distinct.into(),
-            repeated: repeated.into(),
-            single: single.into(),
-            constant: 0,
-        };
-
-        let keys = (0..len as u8).collect::<Box<[_]>>();
-        let mut arrangement = Arrangement {
-            fingers: table.fingers.clone(),
-            costs: table.costs(&keys),
-            keys,
-            score: 0,
-        };
-        table.constant =
-            analyzer.initialize_cache(layout).total_score() - table.score(&arrangement);
-        arrangement.score = table.score(&arrangement);
-
-        Some((table, arrangement))
+        self.update_costs(arrangement);
+        self.update_score(arrangement);
     }
 
     pub fn scratch(&self) -> Scratch {
@@ -299,9 +313,10 @@ impl SwapTable {
         }
     }
 
-    fn costs(&self, keys: &[u8]) -> Box<[i64]> {
+    fn update_costs(&self, arrangement: &mut Arrangement) {
         let len = self.len;
-        let mut costs = vec![0; len * len].into_boxed_slice();
+        let Arrangement { keys, costs, .. } = arrangement;
+        costs.fill(0);
 
         for (position, costs) in costs.chunks_exact_mut(len).enumerate() {
             for (distances, pairs) in self.distances.iter().zip(&self.pairs) {
@@ -316,8 +331,6 @@ impl SwapTable {
                 }
             }
         }
-
-        costs
     }
 
     /// The score of the whole arrangement.
@@ -464,7 +477,7 @@ impl SwapTable {
     /// of keys that is swapped.
     fn score_trigram_moves(&self, fingers: &[u8], scratch: &mut Scratch) {
         let Scratch { moved, swapped } = scratch;
-        let patterns = &*self.patterns;
+        let patterns = &self.patterns;
         let finger = |key: u8| fingers[key as usize] as usize;
 
         moved.fill([0; FINGERS]);

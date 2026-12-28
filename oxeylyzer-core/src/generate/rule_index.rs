@@ -1,0 +1,217 @@
+//! Counts that are needed to find out what changing a magic rule does. These are the same for every
+//! search, so they are made once for a layout and then only read.
+
+use crate::{OxeylyzerError, Result, magic::ContextCounts};
+use std::sync::Arc;
+
+/// Two characters in a row. A rule `a -> b` is about the pair `(a, b)`.
+pub(crate) type Pair = (u8, u8);
+
+/// Counts for two pairs being 1 to 4 characters apart. First with the pair in question as the first
+/// one, and then as the second one.
+pub(crate) type BothWays = [i32; 8];
+
+const NOT_ON_LAYOUT: u8 = u8::MAX;
+
+/// N-grams grouped by one of the pairs in them.
+pub(crate) struct Groups<const N: usize> {
+    len: usize,
+    starts: Box<[u32]>,
+    ngrams: Box<[([u8; N], i64)]>,
+}
+
+impl<const N: usize> Groups<N> {
+    fn new(mut ngrams: Vec<([u8; N], i64)>, len: usize, pair: impl Fn(&[u8; N]) -> Pair) -> Self {
+        let index = |ngram: &[u8; N]| {
+            let (a, b) = pair(ngram);
+            a as usize * len + b as usize
+        };
+
+        // Most frequent first, so it's possible to stop early
+        ngrams.sort_by_key(|(ngram, count)| (index(ngram), std::cmp::Reverse(*count)));
+
+        let mut starts = vec![0; len * len + 1];
+        for (ngram, _) in &ngrams {
+            starts[index(ngram) + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+
+        Self {
+            len,
+            starts: starts.into(),
+            ngrams: ngrams.into(),
+        }
+    }
+
+    pub fn get(&self, (a, b): Pair) -> &[([u8; N], i64)] {
+        let i = a as usize * self.len + b as usize;
+        &self.ngrams[self.starts[i] as usize..self.starts[i + 1] as usize]
+    }
+}
+
+/// N-grams are written as `[p, a, q, c]`, where `p` and `q` come directly before `a` and `c`.
+pub(crate) struct RuleIndex {
+    pub context_counts: Arc<ContextCounts>,
+    /// `[p, a, b]` by `(p, a)` and by `(a, b)`.
+    pub bigrams: [Groups<3>; 2],
+    /// `[p, a, q, c]` by `(p, a)` and by `(q, c)`, for each distance between `a` and `c`.
+    pub skipgrams: [[Groups<4>; 2]; 3],
+    /// `[p, a, b, c]` by `(a, b)`.
+    pub trigram_middles: Groups<4>,
+    /// Trigrams `[a, b, c]` by `(a, b)` and by `(b, c)`.
+    pub trigrams: [Groups<3>; 2],
+
+    /// The amount of characters in the corpus, without magic keys.
+    len: usize,
+    /// How often each trigram occurs, by its three characters.
+    trigram_counts: Box<[u32]>,
+    /// Characters are numbered by where they are in here, for tables that only have those that are
+    /// on the layout.
+    pub layout_chars: Box<[u8]>,
+    numbers: [u8; 256],
+    /// How often `[p, a, b, c]` occurs, by the pair `(p, a)` and then `b` and `c`.
+    windows: Box<[u32]>,
+    /// How often two pairs occur together, by the one that is not in question and then the one that
+    /// is.
+    pub pairs_together: Box<[BothWays]>,
+    /// How often a pair occurs together with each character, by the pair and then the character.
+    pub pairs_with_char: Box<[BothWays]>,
+}
+
+impl RuleIndex {
+    /// `layout_chars` are all characters on the layout including magic keys, without duplicates.
+    pub fn new(context_counts: &Arc<ContextCounts>, layout_chars: Box<[u8]>) -> Result<Self> {
+        let len = context_counts.mapping.len();
+        let bigrams = context_counts.context_bigrams.to_vec();
+        let contexts = [0, 1, 2].map(|i| context_counts.contexts[i].to_vec());
+        let middles = contexts[0].iter().filter(|([_, _, b, _], _)| *b != 0);
+
+        // No other count can be higher than that of the most frequent bigram
+        let highest = bigrams.iter().map(|(_, count)| *count).max().unwrap_or(0);
+        if highest > (i32::MAX / 2) as i64 {
+            return Err(OxeylyzerError::CorpusTooLarge);
+        }
+
+        let mut trigram_counts = vec![0u32; len.pow(3)];
+        for &([_, a, b, c], count) in middles.clone() {
+            trigram_counts[(a as usize * len + b as usize) * len + c as usize] += count as u32;
+        }
+        let trigrams = trigram_counts
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count != 0)
+            .map(|(i, count)| {
+                let trigram = [i / (len * len), i / len % len, i % len].map(|u| u as u8);
+                (trigram, *count as i64)
+            })
+            .collect::<Vec<_>>();
+
+        let mut numbers = [NOT_ON_LAYOUT; 256];
+        for (&c, i) in layout_chars.iter().zip(0..) {
+            numbers[c as usize] = i;
+        }
+        let size = layout_chars.len();
+        let number = |c: u8| match numbers[c as usize] {
+            NOT_ON_LAYOUT => None,
+            i => Some(i as usize),
+        };
+        let pair_number = |a, b| Some(number(a)? * size + number(b)?);
+
+        let mut windows = vec![0; (size * len).pow(2)];
+        for &([p, a, b, c], count) in middles.clone() {
+            if let Some(pair) = pair_number(p, a) {
+                windows[(pair * len + b as usize) * len + c as usize] = count as u32;
+            }
+        }
+
+        let pair_amount = size * size;
+        let mut pairs_together = vec![[0; 8]; pair_amount * pair_amount];
+        let mut pairs_with_char = vec![[0; 8]; pair_amount * size];
+        let mut add = |distance: usize, [p, a, q, c]: [u8; 4], count: i64| {
+            let first = pair_number(p, a);
+            let second = pair_number(q, c);
+
+            if let (Some(pair), Some(c)) = (first, number(c)) {
+                pairs_with_char[pair * size + c][distance] += count as i32;
+            }
+            if let (Some(pair), Some(a)) = (second, number(a)) {
+                pairs_with_char[pair * size + a][4 + distance] += count as i32;
+            }
+            if let (Some(first), Some(second)) = (first, second) {
+                pairs_together[second * pair_amount + first][distance] += count as i32;
+                pairs_together[first * pair_amount + second][4 + distance] += count as i32;
+            }
+        };
+        for &([p, a, b], count) in &bigrams {
+            add(0, [p, a, a, b], count);
+        }
+        for (ngrams, distance) in contexts.iter().zip(1..) {
+            for &(ngram, count) in ngrams {
+                add(distance, ngram, count);
+            }
+        }
+
+        Ok(Self {
+            context_counts: context_counts.clone(),
+            trigram_middles: Groups::new(middles.copied().collect(), len, |&[_, a, b, _]| (a, b)),
+            bigrams: [
+                Groups::new(bigrams.clone(), len, |&[p, a, _]| (p, a)),
+                Groups::new(bigrams, len, |&[_, a, b]| (a, b)),
+            ],
+            skipgrams: contexts.map(|ngrams| {
+                [
+                    Groups::new(ngrams.clone(), len, |&[p, a, _, _]| (p, a)),
+                    Groups::new(ngrams, len, |&[_, _, q, c]| (q, c)),
+                ]
+            }),
+            trigrams: [
+                Groups::new(trigrams.clone(), len, |&[a, b, _]| (a, b)),
+                Groups::new(trigrams, len, |&[_, b, c]| (b, c)),
+            ],
+            len,
+            trigram_counts: trigram_counts.into(),
+            layout_chars,
+            numbers,
+            windows: windows.into(),
+            pairs_together: pairs_together.into(),
+            pairs_with_char: pairs_with_char.into(),
+        })
+    }
+
+    /// The amount of characters on the layout.
+    pub fn size(&self) -> usize {
+        self.layout_chars.len()
+    }
+
+    /// The amount of characters in the corpus, without magic keys.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The number of a character that is on the layout.
+    #[inline]
+    pub fn number(&self, c: u8) -> usize {
+        self.numbers[c as usize] as usize
+    }
+
+    /// The number of a pair of which both characters are on the layout.
+    #[inline]
+    pub fn pair_number(&self, (a, b): Pair) -> usize {
+        self.number(a) * self.size() + self.number(b)
+    }
+
+    /// How often `[p, a, b, c]` occurs. `p` and `a` must be on the layout.
+    #[inline]
+    pub fn window(&self, pair: Pair, b: u8, c: u8) -> i64 {
+        let i = (self.pair_number(pair) * self.len + b as usize) * self.len + c as usize;
+        self.windows[i] as i64
+    }
+
+    #[inline]
+    pub fn trigram(&self, [a, b, c]: [u8; 3]) -> i64 {
+        let i = (a as usize * self.len + b as usize) * self.len + c as usize;
+        self.trigram_counts[i] as i64
+    }
+}

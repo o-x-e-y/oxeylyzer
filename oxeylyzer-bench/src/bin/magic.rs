@@ -97,7 +97,7 @@ fn main() -> anyhow::Result<()> {
         ),
         "rules" => {
             let max_rules = flags.max_rules.unwrap_or(10);
-            let mut search = MagicSearch::new(&base, &layout.magic, max_rules)?;
+            let mut search = MagicSearch::new(&base, &layout, max_rules)?;
             search.swaps_per_update = flags.swaps_per_update.unwrap_or(search.swaps_per_update);
             search.perturb_swaps = flags.perturb_swaps.unwrap_or(search.perturb_swaps);
             search.rounds = flags.rounds.unwrap_or(search.rounds);

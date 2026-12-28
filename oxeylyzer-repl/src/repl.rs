@@ -458,7 +458,7 @@ impl Repl {
             }
             Some(_) if layout.magic.is_empty() => return Err(ReplError::NoMagicKeys),
             Some(max_rules) => {
-                let search = MagicSearch::new(&self.layout_gen, &layout.magic, max_rules)?;
+                let search = MagicSearch::new(&self.layout_gen, &layout.clone().into(), max_rules)?;
                 let analyzer_for =
                     |l: &FastLayout| Ok(Arc::new(self.layout_gen.with_magic(&l.magic)?));
 
