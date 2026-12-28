@@ -211,6 +211,7 @@ type PerCharTrigrams = HashMap<[u8; 2], TrigramData>;
 /// let oxeylyzer = Oxeylyzer::new(data, config);
 /// assert_eq!(oxeylyzer.language, "");
 /// ```
+#[derive(Clone)]
 pub struct Oxeylyzer {
     /// The language or corpus name being used.
     pub language: String,
@@ -278,7 +279,7 @@ where {
             language: data.name().to_string(),
             per_char_trigrams: Self::per_char_trigrams(
                 data.gen_trigrams(),
-                data.len() as u8,
+                0..data.len() as u8,
                 trigram_precision,
             ),
             mapping: data.mapping.clone(),
@@ -641,37 +642,44 @@ where {
         trigram_score + stretch_score + fspeed_usage + pinky_ring
     }
 
+    /// Groups trigrams by pairs of these characters, so a swap only has to look at the trigrams
+    /// that contain either of its keys.
     fn per_char_trigrams(
         trigrams: &[([u8; 3], i64)],
-        highest: u8,
+        chars: impl Iterator<Item = u8> + Clone,
         trigram_precision: usize,
-    ) -> HashMap<[u8; 2], TrigramData> {
-        let mut n_trigrams = trigrams.to_vec();
-        n_trigrams.truncate(trigram_precision);
+    ) -> PerCharTrigrams {
+        let mut per_char = vec![vec![]; 256];
 
-        (0..highest)
-            .cartesian_product(0..highest)
+        for (i, (trigram, _)) in trigrams.iter().take(trigram_precision).enumerate() {
+            for c in trigram.iter().unique() {
+                per_char[*c as usize].push(trigrams[i]);
+            }
+        }
+
+        chars
+            .clone()
+            .cartesian_product(chars)
             .map(|(c1, c2)| {
-                let v1 = n_trigrams
+                let only_c2 = per_char[c2 as usize]
                     .iter()
-                    .map(|(t, f)| (*t, *f))
-                    .filter(|(t, _)| t.contains(&c1))
-                    .collect::<Vec<_>>();
+                    .filter(|(t, _)| !t.contains(&c1));
+                let pair = per_char[c1 as usize].iter().chain(only_c2).copied();
 
-                let v2 = n_trigrams
-                    .iter()
-                    .map(|(t, f)| (*t, *f))
-                    .filter(|(t, _)| t.contains(&c2))
-                    .collect::<Vec<_>>();
-
-                let per_char = v1
-                    .into_iter()
-                    .chain(v2.into_iter().filter(|(t, _)| !t.contains(&c1)))
-                    .collect::<Box<_>>();
-
-                ([c1, c2], per_char)
+                ([c1, c2], pair.collect())
             })
             .collect()
+    }
+
+    /// Updates the trigrams used for swaps after `data` has changed, for the keys on this layout.
+    fn group_trigrams(&mut self, layout: &FastLayout) {
+        let chars = layout.keys.iter().copied().sorted_unstable().dedup();
+
+        self.per_char_trigrams = Self::per_char_trigrams(
+            self.data.gen_trigrams(),
+            chars.collect::<Vec<_>>().into_iter(),
+            self.trigram_precision,
+        );
     }
 
     #[inline]
@@ -1201,6 +1209,9 @@ pub mod lahc;
 
 /// Depth-2 swap search algorithm.
 pub mod depth;
+
+/// Searches for magic rules and key positions at the same time.
+pub mod magic_search;
 
 mod obsolete;
 

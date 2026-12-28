@@ -11,8 +11,8 @@ use std::sync::Arc;
 use libdof::magic::{Magic, MagicKey as DofMagicKey};
 
 use crate::{
-    OxeylyzerError, Result, SPACE_CHAR, analyzer_data::Counts, char_mapping::CharMapping,
-    data::Data,
+    OxeylyzerError, REPLACEMENT_CHAR, Result, SHIFT_CHAR, SPACE_CHAR, analyzer_data::Counts,
+    char_mapping::CharMapping, data::Data,
 };
 
 /// Characters that stand for the magic keys of a layout, in order.
@@ -133,9 +133,17 @@ impl KeyTable {
         Self { len, keys }
     }
 
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
     #[inline]
     pub fn get(&self, previous: u8, c: u8) -> u8 {
         self.keys[previous as usize * self.len + c as usize]
+    }
+
+    pub fn set(&mut self, (previous, c): (u8, u8), key: u8) {
+        self.keys[previous as usize * self.len + c as usize] = key;
     }
 }
 
@@ -149,9 +157,9 @@ pub(crate) struct ContextCounts {
     chars: Box<[i64]>,
     bigrams: Box<[i64]>,
     /// Bigrams with the character before them, or 0 when there is none.
-    context_bigrams: NgramCounts<3>,
+    pub context_bigrams: NgramCounts<3>,
     /// See [`ContextNgrams`](crate::context_ngrams::ContextNgrams).
-    contexts: [NgramCounts<4>; 3],
+    pub contexts: [NgramCounts<4>; 3],
 }
 
 impl ContextCounts {
@@ -219,8 +227,12 @@ impl ContextCounts {
     pub fn bigram(&self, previous: char, c: char) -> i64 {
         match (self.mapping.get_u(previous), self.mapping.get_u(c)) {
             (0, _) | (_, 0) => 0,
-            (u1, u2) => self.bigrams[u1 as usize * self.mapping.len() + u2 as usize],
+            pair => self.pair(pair),
         }
+    }
+
+    pub fn pair(&self, (previous, c): (u8, u8)) -> i64 {
+        self.bigrams[previous as usize * self.mapping.len() + c as usize]
     }
 
     /// Counts the n-grams of the keys that are pressed to type the corpus.
@@ -277,6 +289,11 @@ impl ContextCounts {
     }
 }
 
+/// Whether a rule that is searched for can use this character. Shift is a key press, but not output.
+pub(crate) fn can_be_in_rule(c: char) -> bool {
+    c != REPLACEMENT_CHAR && c != SHIFT_CHAR && !MAGIC_CHARS.contains(&c)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -286,7 +303,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        REPLACEMENT_CHAR,
         corpus_cleaner::{CleanCorpus, CorpusCleaner},
         generate::Oxeylyzer,
         layout::Layout,

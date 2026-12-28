@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cmp::Reverse, sync::Arc};
 
 use crate::{char_mapping::CharMapping, data::Data, weights::Weights};
 
@@ -6,13 +6,13 @@ use crate::{char_mapping::CharMapping, data::Data, weights::Weights};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnalyzerData {
     name: String,
-    chars: Box<[i64]>,
+    pub(crate) chars: Box<[i64]>,
     bigrams: Box<[i64]>,
     skipgrams: Box<[i64]>,
     skipgrams2: Box<[i64]>,
     skipgrams3: Box<[i64]>,
-    trigrams: Box<[i64]>,
-    gen_trigrams: Box<[([u8; 3], i64)]>,
+    pub(crate) trigrams: Box<[i64]>,
+    pub(crate) gen_trigrams: Vec<([u8; 3], i64)>,
     same_finger_weighted_bigrams: Box<[i64]>,
     stretch_weighted_bigrams: Box<[i64]>,
     /// Total number of characters in the corpus.
@@ -56,7 +56,7 @@ impl Counts {
 
     /// All trigrams that occur, most frequent first. Ties are broken by the trigram itself, so the
     /// first n are always the same ones.
-    fn sorted_trigrams(&self) -> Box<[([u8; 3], i64)]> {
+    fn sorted_trigrams(&self) -> Vec<([u8; 3], i64)> {
         let len = self.chars.len();
 
         let mut trigrams = self
@@ -68,11 +68,27 @@ impl Counts {
                 let trigram = [i / (len * len), i / len % len, i % len].map(|u| u as u8);
                 (trigram, count)
             })
-            .collect::<Box<[_]>>();
+            .collect::<Vec<_>>();
 
-        trigrams.sort_unstable_by_key(|&(trigram, count)| (std::cmp::Reverse(count), trigram));
+        trigrams.sort_unstable_by_key(trigram_order);
         trigrams
     }
+}
+
+/// Sorts trigrams from most to least frequent.
+pub(crate) fn trigram_order(&(trigram, count): &([u8; 3], i64)) -> (Reverse<i64>, [u8; 3]) {
+    (Reverse(count), trigram)
+}
+
+/// Weighs the counts of a bigram and the skipgrams with the same characters.
+pub(crate) fn weigh([b, s, s2, s3]: [i64; 4], weights: &Weights, weight: f64) -> i64 {
+    let dsfb_ratio = weights.sfs / weights.sfbs;
+
+    let sfb = b as f64;
+    let sfs = (s as f64) * dsfb_ratio;
+    let sfs2 = (s2 as f64) * dsfb_ratio.powi(2);
+    let sfs3 = (s3 as f64) * dsfb_ratio.powi(3);
+    ((sfb + sfs + sfs2 + sfs3) * weight) as i64
 }
 
 impl AnalyzerData {
@@ -181,7 +197,7 @@ impl AnalyzerData {
                 let u3 = mapping.get_u(c3);
                 ([u1, u2, u3], (convert_f(f) * trigram_total as f64) as i64)
             })
-            .collect::<Box<_>>();
+            .collect::<Vec<_>>();
 
         let counts = Counts {
             chars,
@@ -231,7 +247,7 @@ impl AnalyzerData {
 
     fn from_counts(
         counts: Counts,
-        gen_trigrams: Box<[([u8; 3], i64)]>,
+        gen_trigrams: Vec<([u8; 3], i64)>,
         mapping: CharMapping,
         weights: &Weights,
     ) -> Self {
@@ -245,35 +261,16 @@ impl AnalyzerData {
         } = counts;
         let len = chars.len();
 
-        let dsfb_ratio = weights.sfs / weights.sfbs;
-
-        let sfwb = bigrams
-            .iter()
-            .zip(&skipgrams)
-            .zip(&skipgrams2)
-            .zip(&skipgrams3)
-            .map(|(((&b, &s), &s2), &s3)| {
-                let sfb = b as f64;
-                let sfs = (s as f64) * dsfb_ratio;
-                let sfs2 = (s2 as f64) * dsfb_ratio.powi(2);
-                let sfs3 = (s3 as f64) * dsfb_ratio.powi(3);
-                ((sfb + sfs + sfs2 + sfs3) * weights.sfbs) as i64
-            })
-            .collect::<Vec<_>>();
-
-        let swb = bigrams
-            .iter()
-            .zip(&skipgrams)
-            .zip(&skipgrams2)
-            .zip(&skipgrams3)
-            .map(|(((&b, &s), &s2), &s3)| {
-                let sfb = b as f64;
-                let sfs = (s as f64) * dsfb_ratio;
-                let sfs2 = (s2 as f64) * dsfb_ratio.powi(2);
-                let sfs3 = (s3 as f64) * dsfb_ratio.powi(3);
-                ((sfb + sfs + sfs2 + sfs3) * weights.stretches) as i64
-            })
-            .collect::<Vec<_>>();
+        let weigh_all = |weight| {
+            (0..bigrams.len())
+                .map(|i| {
+                    let counts = [bigrams[i], skipgrams[i], skipgrams2[i], skipgrams3[i]];
+                    weigh(counts, weights, weight)
+                })
+                .collect::<Vec<_>>()
+        };
+        let sfwb = weigh_all(weights.sfbs);
+        let swb = weigh_all(weights.stretches);
 
         let same_finger_weighted_bigrams = (0..sfwb.len())
             .map(|i| {
@@ -305,6 +302,33 @@ impl AnalyzerData {
             stretch_weighted_bigrams,
             mapping: Arc::new(mapping),
             ..Self::default()
+        }
+    }
+
+    /// The counts of the bigram at `index`, and of the skipgrams with the same characters.
+    pub(crate) fn pair_counts(&self, index: usize) -> [i64; 4] {
+        [
+            self.bigrams[index],
+            self.skipgrams[index],
+            self.skipgrams2[index],
+            self.skipgrams3[index],
+        ]
+    }
+
+    pub(crate) fn change_pair_counts(&mut self, index: usize, change: [i64; 4], weights: &Weights) {
+        self.bigrams[index] += change[0];
+        self.skipgrams[index] += change[1];
+        self.skipgrams2[index] += change[2];
+        self.skipgrams3[index] += change[3];
+
+        let mirrored = index % self.len() * self.len() + index / self.len();
+        let [counts, other] = [index, mirrored].map(|i| self.pair_counts(i));
+
+        for i in [index, mirrored] {
+            self.same_finger_weighted_bigrams[i] =
+                weigh(counts, weights, weights.sfbs) + weigh(other, weights, weights.sfbs);
+            self.stretch_weighted_bigrams[i] = weigh(counts, weights, weights.stretches)
+                + weigh(other, weights, weights.stretches);
         }
     }
 
