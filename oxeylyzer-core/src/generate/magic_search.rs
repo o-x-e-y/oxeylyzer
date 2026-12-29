@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use libdof::prelude::Hand;
 use nanorand::{Rng, WyRand};
 
 use crate::{
@@ -19,7 +20,7 @@ use crate::{
     generate::{
         Oxeylyzer,
         engine::{Engine, filtered_swaps},
-        ils::TUNED_PERTURB_SWAPS,
+        ils::{TUNED_PERTURB_SWAPS, TUNED_ROUNDS},
         rule_index::{BothWays, Pair, RuleIndex},
         swap_table::{Arrangement, Scratch, SwapTable},
     },
@@ -62,6 +63,7 @@ pub struct MagicSearch {
     key_pairs: Box<[BothWays]>,
     /// The score of a trigram by the fingers it's typed with, including [`NO_FINGER`].
     trigram_scores: Box<[i64]>,
+    chiral: ChiralKeys,
     /// The magic rules and swaps that are not searched for.
     fixed_rules: Rules,
     fixed_moves: Vec<Move>,
@@ -102,8 +104,11 @@ impl MagicSearch {
             })
             .collect::<Arc<[_]>>();
         let context_counts = analyzer.context_counts()?.clone();
-        let mapping = context_counts.key_mapping(&layout.magic, &layout.adaptive, &[])?;
-        let chiral = ChiralKeys::new(&mapping, &[]);
+        let mapping =
+            context_counts.key_mapping(&layout.magic, &layout.adaptive, &layout.chiral)?;
+        // Which one is used depends on the key positions, so those are updated while searching
+        let no_chiral = ChiralKeys::new(&mapping, &[]);
+        let chiral = ChiralKeys::new(&mapping, &layout.chiral);
         let len = context_counts.mapping.len();
 
         let fixed_magic = match max_rules {
@@ -130,12 +135,16 @@ impl MagicSearch {
                     outputs.into()
                 })
                 .collect(),
-            swapped: KeyTable::new(&mapping, &[], &fixed_swaps, &chiral),
+            swapped: KeyTable::new(&mapping, &[], &fixed_swaps, &no_chiral),
             swaps: Vec::new(),
         };
         let unchanged = KeyTable::unchanged(mapping.len());
-        let mut fixed_moves =
-            unchanged.moves_to(&KeyTable::new(&mapping, fixed_magic, &fixed_swaps, &chiral));
+        let mut fixed_moves = unchanged.moves_to(&KeyTable::new(
+            &mapping,
+            fixed_magic,
+            &fixed_swaps,
+            &no_chiral,
+        ));
         // Others aren't in the corpus
         fixed_moves.retain(|m| (m.pair.0 as usize) < len && (m.pair.1 as usize) < len);
 
@@ -179,7 +188,7 @@ impl MagicSearch {
 
         let mut data = analyzer.data.clone();
         data.gen_trigrams = Vec::new();
-        let index = RuleIndex::new(&context_counts, chars.into())?;
+        let index = RuleIndex::new(&context_counts, chars.into(), &chiral.letters())?;
         let counts = |a: u8, b: u8| data.pair_counts(a as usize * data.len() + b as usize);
         let key_pairs = index
             .chars
@@ -198,6 +207,7 @@ impl MagicSearch {
             analyzer,
             trigram_scores,
             layout_chars: layout_chars.into(),
+            chiral,
             fixed_rules,
             fixed_moves,
             max_rules,
@@ -206,9 +216,10 @@ impl MagicSearch {
             min_rule_usage: DEFAULT_MIN_RULE_USAGE,
             min_swap_usage: DEFAULT_MIN_SWAP_USAGE,
             perturb_swaps: TUNED_PERTURB_SWAPS,
-            rounds: match max_swaps {
-                Some(_) => DEFAULT_ROUNDS_WITH_SWAPS,
-                None => DEFAULT_ROUNDS,
+            rounds: match (max_rules, max_swaps) {
+                (None, None) => TUNED_ROUNDS,
+                (Some(_), None) => DEFAULT_ROUNDS,
+                (_, Some(_)) => DEFAULT_ROUNDS_WITH_SWAPS,
             },
         })
     }
@@ -217,20 +228,46 @@ impl MagicSearch {
     pub fn analyzer(&self) -> &Oxeylyzer {
         &self.analyzer
     }
+
+    /// Swaps chiral keys that ended up on the wrong hand with a random key on the other one.
+    fn put_on_right_hands(&self, layout: &mut FastLayout, pins: &[usize], rng: &mut WyRand) {
+        let chiral = self.chiral.keys.iter().flatten().collect::<Vec<_>>();
+
+        for (i, key) in chiral.iter().enumerate() {
+            let hand = match i % 2 {
+                0 => Hand::Left,
+                _ => Hand::Right,
+            };
+            let position = layout.keys.iter().position(|k| k == *key);
+            let position = position.expect("chiral keys are on the layout");
+            if layout.fingers[position].hand() == hand {
+                continue;
+            }
+
+            let options = (0..layout.keys.len())
+                .filter(|p| layout.fingers[*p].hand() == hand && !pins.contains(p))
+                .filter(|p| !chiral.contains(&&layout.keys[*p]))
+                .collect::<Vec<_>>();
+            if !options.is_empty() {
+                let other = options[rng.generate_range(0..options.len())];
+                layout.swap(position as u8, other as u8);
+            }
+        }
+    }
 }
 
 impl Engine for MagicSearch {
     fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let swaps = filtered_swaps(based_on, pins);
         let mut rng = WyRand::new_seed(seed);
-        let layout = based_on.random_with_pins_from(pins, &mut rng);
+        let mut layout = based_on.random_with_pins_from(pins, &mut rng);
+        self.put_on_right_hands(&mut layout, pins, &mut rng);
 
         let mut state = State::new(self, layout);
         state.climb(&swaps);
 
         if swaps.is_empty() {
-            state.try_all_rules();
-            state.climb(&swaps);
+            state.finish(&swaps);
             return state.into_layout();
         }
 
@@ -246,8 +283,7 @@ impl Engine for MagicSearch {
             }
         }
 
-        state.try_all_rules();
-        state.climb(&swaps);
+        state.finish(&swaps);
         state.into_layout()
     }
 }
@@ -408,7 +444,8 @@ enum Change {
 struct Rules {
     /// The output of each magic key after each character.
     magic: Box<[Box<[Option<u8>]>]>,
-    /// The key that types each character after each other one if there were no magic keys.
+    /// The key that types each character after each other one if there were no magic keys. This also
+    /// has the keys for chiral letters.
     swapped: KeyTable,
     /// The swaps that were found by searching.
     swaps: Vec<Swap>,
@@ -497,6 +534,7 @@ struct Saved {
     arrangement: Arrangement,
     rules: Rules,
     keys: KeyTable,
+    chiral: ChiralKeys,
 }
 
 /// Memory to reuse between calls of [`State::trigram_gain`].
@@ -524,6 +562,7 @@ struct State<'a> {
     /// How often each pair of keys occurs together, by [`RuleIndex::number`].
     key_pairs: Box<[BothWays]>,
     rules: Rules,
+    chiral: ChiralKeys,
     /// The key that types each character after each other one, because of `rules`.
     keys: KeyTable,
     /// The character that each key types after each other one, or [`UNUSED`].
@@ -579,6 +618,7 @@ impl<'a> State<'a> {
             pairs_with_key: search.index.pairs_with_char.clone(),
             key_pairs: search.key_pairs.clone(),
             rules: search.fixed_rules.clone(),
+            chiral: search.chiral.clone(),
             keys: KeyTable::unchanged(len),
             key_outputs: KeyTable::unchanged(len),
             moved_from: vec![Vec::new(); len].into(),
@@ -607,6 +647,12 @@ impl<'a> State<'a> {
             state.apply_moves(&search.fixed_moves);
             state.update_table();
         }
+        if !search.chiral.keys.is_empty() {
+            let one_handed = search.chiral.keys.iter().flatten().copied();
+            state.table.keep_on_hand(one_handed);
+            state.update_chiral_keys();
+            state.improve_defaults();
+        }
         state
     }
 
@@ -623,6 +669,14 @@ impl<'a> State<'a> {
             for &after in from.iter() {
                 for (i, &b) in to.iter().enumerate() {
                     for &a in &to[..i] {
+                        if self
+                            .chiral
+                            .keys
+                            .iter()
+                            .any(|[letter, _]| [a, b].contains(letter))
+                        {
+                            continue;
+                        }
                         if context_counts.pair((after, a)) + context_counts.pair((after, b))
                             >= needed
                         {
@@ -661,6 +715,7 @@ impl<'a> State<'a> {
             arrangement: self.arrangement.clone(),
             rules: self.rules.clone(),
             keys: self.keys.clone(),
+            chiral: self.chiral.clone(),
         }
     }
 
@@ -669,6 +724,7 @@ impl<'a> State<'a> {
 
         self.arrangement.clone_from(&saved.arrangement);
         self.rules.clone_from(&saved.rules);
+        self.chiral.clone_from(&saved.chiral);
         // Climbing always ends with rules that can't be improved
         self.settled = Some(self.arrangement.keys().into());
         if !moves.is_empty() {
@@ -727,6 +783,153 @@ impl<'a> State<'a> {
             applied += self.table.swap(&mut self.arrangement, swap) as usize;
         }
         self.table.update_score(&mut self.arrangement);
+        self.update_chiral_keys();
+    }
+
+    /// Updates which key of each chiral letter is used after keys have moved to the other hand or the
+    /// default has changed.
+    fn update_chiral_keys(&mut self) {
+        if self.chiral.keys.is_empty() {
+            return;
+        }
+
+        let chars = self.table.chars_of(&self.arrangement);
+        let fingers = self.layout.fingers.iter().copied();
+        self.chiral.set_hands(chars.zip(fingers));
+
+        let mut moves = Vec::new();
+        for (i, [letter, _]) in self.chiral.keys.iter().enumerate() {
+            for previous in 0..self.search.index.len() as u8 {
+                let pair = (previous, *letter);
+                let new_key = self.chiral.key(i, previous);
+                if self.rules.swapped.get(previous, *letter) == new_key {
+                    continue;
+                }
+
+                self.rules.swapped.set(pair, new_key);
+                let mut rules = self.rules.magic.iter();
+                if rules.all(|rules| rules[previous as usize] != Some(*letter)) {
+                    moves.push(Move {
+                        pair,
+                        old_key: self.keys.get(previous, *letter),
+                        new_key,
+                    });
+                }
+            }
+        }
+
+        if !moves.is_empty() {
+            self.apply_moves(&moves);
+            self.update_table();
+        }
+    }
+
+    /// Tries the other keys for chiral letters after characters that aren't on either hand. Returns
+    /// whether that improved the score.
+    fn improve_defaults(&mut self) -> bool {
+        let score = self.score();
+        let current = self.chiral.defaults.clone();
+
+        for defaults in self.chiral.possible_defaults() {
+            if defaults == current {
+                continue;
+            }
+            self.chiral.defaults = defaults;
+            self.update_chiral_keys();
+            if self.score() > score {
+                self.settled = None;
+                return true;
+            }
+        }
+
+        self.chiral.defaults = current;
+        self.update_chiral_keys();
+        false
+    }
+
+    /// Climbs once more while trying everything, also what is unlikely to be an improvement.
+    fn finish(&mut self, swaps: &[PosPair]) {
+        self.try_all_rules();
+        self.climb(swaps);
+
+        while self.improve_with_any_swap(swaps) {
+            self.climb(swaps);
+        }
+    }
+
+    /// With chiral keys, tries every swap with every default. Without those `climb_swaps` already
+    /// does. Returns whether that improved the score.
+    fn improve_with_any_swap(&mut self, swaps: &[PosPair]) -> bool {
+        if self.chiral.keys.is_empty() {
+            return false;
+        }
+        let score = self.score();
+        let current = self.chiral.defaults.clone();
+
+        for defaults in self.chiral.possible_defaults() {
+            self.chiral.defaults = defaults;
+            self.update_chiral_keys();
+
+            for &swap in swaps {
+                if self.try_swap(swap, score) {
+                    self.settled = None;
+                    return true;
+                }
+            }
+        }
+
+        self.chiral.defaults = current;
+        self.update_chiral_keys();
+        false
+    }
+
+    /// Swaps two keys if that gives a higher score than `score`, including the effect on chiral keys.
+    fn try_swap(&mut self, swap: PosPair, score: i64) -> bool {
+        if !self.table.swap(&mut self.arrangement, swap) {
+            return false;
+        }
+        self.table.update_score(&mut self.arrangement);
+        self.update_chiral_keys();
+
+        let is_better = self.score() > score;
+        if !is_better {
+            self.table.swap(&mut self.arrangement, swap);
+            self.table.update_score(&mut self.arrangement);
+            self.update_chiral_keys();
+        }
+        is_better
+    }
+
+    /// [`Self::climb_swaps`] for layouts with chiral keys. Swaps between hands change how often the
+    /// keys are used, so their scores are only an estimate until they have been tried.
+    fn climb_swaps_with_chiral(&mut self, swaps: &[PosPair]) -> bool {
+        let mut accepted = 0;
+
+        loop {
+            let score = self.score();
+            let mut better_swaps = Vec::new();
+            self.table.score_swaps(
+                &self.arrangement,
+                &mut self.scratch,
+                swaps,
+                |swap, new_score| {
+                    if new_score > score {
+                        better_swaps.push((new_score, swap));
+                    }
+                },
+            );
+            better_swaps.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+
+            let mut better_swaps = better_swaps.into_iter();
+            if !better_swaps.any(|(_, swap)| self.try_swap(swap, score)) {
+                return true;
+            }
+
+            accepted += 1;
+            if accepted == self.search.swaps_per_update {
+                return false;
+            }
+        }
     }
 
     /// Improves the layout until no single swap and no single rule change improves it further.
@@ -734,8 +937,9 @@ impl<'a> State<'a> {
         loop {
             let no_better_swap = self.climb_swaps(swaps);
             let no_better_rule = !self.update_rules();
+            let no_better_default = self.chiral.keys.is_empty() || !self.improve_defaults();
 
-            if no_better_swap && no_better_rule {
+            if no_better_swap && no_better_rule && no_better_default {
                 break;
             }
         }
@@ -744,6 +948,9 @@ impl<'a> State<'a> {
     /// Accepts swaps until the rules should be updated. Returns whether no swaps are left that
     /// improve the score.
     fn climb_swaps(&mut self, swaps: &[PosPair]) -> bool {
+        if !self.chiral.keys.is_empty() {
+            return self.climb_swaps_with_chiral(swaps);
+        }
         let mut accepted = 0;
 
         while let Some((swap, score)) = self.table.best_swap(
@@ -767,6 +974,9 @@ impl<'a> State<'a> {
     /// Changes rules and swaps until none can be improved by changing a single one. Returns whether
     /// anything changed.
     fn update_rules(&mut self) -> bool {
+        if self.search.max_rules.is_none() && self.search.max_swaps.is_none() {
+            return false;
+        }
         if self.settled.as_deref() == Some(self.arrangement.keys()) {
             return false;
         }
@@ -1141,7 +1351,7 @@ impl<'a> State<'a> {
         let index = &self.search.index;
         let weights = &self.search.analyzer.config_weights;
         let size = index.size();
-        let pair_amount = size * size;
+        let pair_amount = index.pair_amount();
         let mut gain = 0;
 
         let mut affected = [0; 8];
@@ -1636,7 +1846,7 @@ impl<'a> State<'a> {
         let index = &self.search.index;
         let size = index.size();
         for m in moves {
-            let together = &index.pairs_together[index.pair_number(m.pair) * size * size..];
+            let together = &index.pairs_together[index.pair_number(m.pair) * index.pair_amount()..];
             let (old, new) = (index.number(m.old_key), index.number(m.new_key));
 
             for (with_key, counts) in self.pairs_with_key.chunks_exact_mut(size).zip(together) {
@@ -1993,13 +2203,39 @@ mod tests {
         serde_json::from_value(layout).unwrap()
     }
 
+    /// Neon with a magic key, which also types one of the chiral letters after an `a`.
+    fn neon_with_magic() -> Layout {
+        let mut layout = serde_json::to_value(test_util::neon()).unwrap();
+        layout["layers"]["main"][2] = "p m b e &mgc  ' l , . ;".into();
+        layout["magic"] = serde_json::json!({ "mgc": { "a": "y", "y": "e", "l": "l" } });
+        layout["adaptive"] = serde_json::json!({ "n": ["t h"] });
+        let layout = serde_json::from_value::<Layout>(layout).unwrap();
+        assert_eq!(*layout.chiral, ['e', 'y']);
+        layout
+    }
+
     fn assert_matches_fresh_analysis(state: &mut State) {
         state.update_layout();
         let analyzer = test_util::monkeyracer_analyzer();
         let layout = Layout::from(state.layout.clone());
-        let mut fresh = analyzer
-            .with_rules(&layout.magic, &layout.adaptive)
+        assert_eq!(layout.chiral, state.layout.chiral);
+
+        let context_counts = analyzer.context_counts().unwrap();
+        let mapping = context_counts
+            .key_mapping(&layout.magic, &layout.adaptive, &layout.chiral)
             .unwrap();
+        let mut chiral = ChiralKeys::new(&mapping, &layout.chiral);
+        let keys = layout.keys.iter().map(|&c| mapping.get_u(c));
+        chiral.set_hands(keys.zip(layout.fingers.iter().copied()));
+        chiral.defaults = state.chiral.defaults.clone();
+        let keys = KeyTable::new(&mapping, &layout.magic, &layout.adaptive, &chiral);
+        let mut fresh = analyzer.with_key_table(
+            context_counts,
+            mapping,
+            &keys,
+            &layout.magic,
+            &layout.adaptive,
+        );
         fresh.trigram_precision = state.search.analyzer.trigram_precision;
         let len = fresh.data.len();
 
@@ -2039,7 +2275,11 @@ mod tests {
                         after: pick(from),
                         keys: [pick(to), pick(to)],
                     };
-                    if swap.keys[0] != swap.keys[1] && state.can_add(&swap) {
+                    let letters = state.chiral.letters();
+                    if swap.keys[0] != swap.keys[1]
+                        && state.can_add(&swap)
+                        && !swap.keys.iter().any(|key| letters.contains(key))
+                    {
                         return Change::AddSwap(swap);
                     }
                 }
@@ -2129,6 +2369,134 @@ mod tests {
         check_random_changes(search(&opal, Some(10), None), &opal);
 
         check_random_changes(search(&opal, Some(10), Some(4)), &opal);
+    }
+
+    #[test]
+    fn changes_are_exact_with_chiral_keys() {
+        let neon = test_util::neon();
+        check_random_changes(search(&neon, None, Some(4)), &neon);
+
+        let neon = neon_with_magic();
+        check_random_changes(search(&neon, Some(10), None), &neon);
+        check_random_changes(search(&neon, Some(10), Some(4)), &neon);
+    }
+
+    #[test]
+    fn chiral_keys_stay_up_to_date() {
+        for layout in [test_util::neon(), neon_with_magic()] {
+            let search = search(&layout, None, None);
+            let basis = search.analyzer.fast_layout(&layout, &[]);
+            let swaps = basis.possible_swaps.clone();
+            let mut state = State::new(&search, basis);
+            let mut rng = WyRand::new_seed(1);
+            assert_matches_fresh_analysis(&mut state);
+
+            for _ in 0..40 {
+                let saved = state.save();
+                let score = state.score();
+                let swap = swaps[rng.generate_range(0..swaps.len())];
+                // Always accepted
+                state.try_swap(swap, i64::MIN);
+                assert_matches_fresh_analysis(&mut state);
+                state.improve_defaults();
+                assert_matches_fresh_analysis(&mut state);
+
+                // Never accepted
+                let score_before = state.score();
+                let swap = swaps[rng.generate_range(0..swaps.len())];
+                assert!(!state.try_swap(swap, i64::MAX));
+                assert_eq!(state.score(), score_before);
+                assert_matches_fresh_analysis(&mut state);
+
+                if rng.generate_range(0..2u32) == 0 {
+                    state.restore(&saved);
+                    assert_eq!(state.score(), score);
+                    assert_matches_fresh_analysis(&mut state);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chiral_layouts_end_where_no_swap_improves_the_score() {
+        let analyzer = test_util::monkeyracer_analyzer();
+        let score = |layout: &FastLayout| {
+            let layout = Layout::from(layout.clone());
+            let analyzer = analyzer.for_layout(&layout).unwrap();
+            let layout = analyzer.fast_layout(&layout, &[]);
+            analyzer.initialize_cache(&layout).total_score()
+        };
+
+        for (layout, max_rules, max_swaps) in [
+            (test_util::neon(), None, None),
+            (neon_with_magic(), None, None),
+            (neon_with_magic(), Some(3), Some(2)),
+        ] {
+            let search = MagicSearch {
+                min_rule_usage: 0.002,
+                min_swap_usage: 0.002,
+                rounds: if cfg!(debug_assertions) { 0 } else { 2 },
+                ..search(&layout, max_rules, max_swaps)
+            };
+            let basis = search.analyzer().fast_layout(&layout, &[]);
+            let generated = search.generate_seeded(&basis, &[], 1);
+            assert_eq!(generated, search.generate_seeded(&basis, &[], 1));
+            test_util::assert_valid(&basis, &generated);
+            assert_eq!(Layout::from(generated.clone()).chiral, layout.chiral);
+            if max_rules.is_none() {
+                assert_eq!(generated.magic, layout.magic);
+                assert_eq!(generated.adaptive, layout.adaptive);
+            }
+
+            let best_score = score(&generated);
+            let step = if cfg!(debug_assertions) { 23 } else { 1 };
+            for swap in generated.possible_swaps.iter().step_by(step) {
+                let mut swapped = generated.clone();
+                swapped.swap_pair(swap).unwrap();
+
+                // Otherwise it was one of the chiral keys that moved to the other hand
+                if Layout::from(swapped.clone()).chiral == layout.chiral
+                    && swapped.keys != generated.keys
+                {
+                    let right_hand = |key: &u8| {
+                        let position = swapped.keys.iter().position(|k| k == key).unwrap();
+                        swapped.fingers[position].hand() == Hand::Right
+                    };
+                    if search
+                        .chiral
+                        .keys
+                        .iter()
+                        .all(|[left, right]| !right_hand(left) && right_hand(right))
+                    {
+                        assert!(score(&swapped) <= best_score, "{swap}");
+                    }
+                }
+            }
+
+            // The score of the search is the same as that of a fresh analysis
+            let mut state = State::new(&search, generated.clone());
+            if max_rules.is_none() {
+                assert_eq!(state.score(), best_score);
+                assert!(!state.improve_with_any_swap(&generated.possible_swaps));
+            }
+        }
+    }
+
+    #[test]
+    fn chiral_keys_can_be_pinned() {
+        let neon = test_util::neon();
+        let search = search(&neon, None, None);
+        let basis = search.analyzer().fast_layout(&neon, &[]);
+
+        for seed in 0..5 {
+            let generated = search.generate_seeded(&basis, &[0, 9, 33, 34], seed);
+            for pin in [0, 9, 33, 34] {
+                assert_eq!(generated.keys[pin], basis.keys[pin]);
+            }
+            let generated = search.generate_seeded(&basis, &[9], seed);
+            assert_eq!(generated.keys[9], basis.keys[9]);
+            assert_eq!(*Layout::from(generated).chiral, ['y']);
+        }
     }
 
     #[test]

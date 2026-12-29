@@ -143,6 +143,8 @@ pub(crate) struct SwapTable {
     /// Whether the corpus has each key at all.
     is_used: Box<[bool]>,
     fingers: Box<[u8]>,
+    /// Keys that have to stay on the hand they are on.
+    one_handed: Vec<u8>,
     /// How much a pair of positions costs, by both positions.
     distances: [Box<[i64]>; COSTS],
     /// How often a pair of keys is used, weighted, by both keys.
@@ -222,6 +224,7 @@ impl SwapTable {
             key_of,
             is_used,
             fingers: layout.fingers.iter().map(|f| *f as u8).collect(),
+            one_handed: Vec::new(),
             distances,
             pairs: [(); COSTS].map(|_| vec![0; len * len].into()),
             patterns: PatternScores::new(analyzer),
@@ -386,18 +389,41 @@ impl SwapTable {
 
     /// Whether swapping these positions can change anything.
     #[inline]
-    fn can_swap(&self, a: u8, b: u8) -> bool {
-        self.chars[a as usize] != self.chars[b as usize]
+    fn can_swap(&self, PosPair(p1, p2): PosPair, a: u8, b: u8) -> bool {
+        p1 != p2
+            && self.chars[a as usize] != self.chars[b as usize]
             && (self.is_used[a as usize] || self.is_used[b as usize])
+            && (self.one_handed.is_empty() || self.keeps_hands(PosPair(p1, p2), a, b))
+    }
+
+    fn keeps_hands(&self, swap: PosPair, a: u8, b: u8) -> bool {
+        !self.is_between_hands(swap)
+            || !(self.one_handed.contains(&a) || self.one_handed.contains(&b))
+    }
+
+    /// Whether this swap moves both keys to the other hand.
+    pub fn is_between_hands(&self, PosPair(p1, p2): PosPair) -> bool {
+        let is_left = |position: u8| (self.fingers[position as usize] as usize) < FINGERS / 2;
+        is_left(p1) != is_left(p2)
+    }
+
+    /// Never swaps the keys for these characters with one on the other hand.
+    pub fn keep_on_hand(&mut self, chars: impl Iterator<Item = u8>) {
+        self.one_handed = chars.filter_map(|c| self.key_of[c as usize]).collect();
+    }
+
+    /// The character at each position.
+    pub fn chars_of<'a>(&'a self, arrangement: &'a Arrangement) -> impl Iterator<Item = u8> + 'a {
+        arrangement.keys.iter().map(|&key| self.chars[key as usize])
     }
 
     /// Swaps two keys without updating the score. Returns whether the swap could change anything.
-    pub fn swap(&self, arrangement: &mut Arrangement, PosPair(p1, p2): PosPair) -> bool {
+    pub fn swap(&self, arrangement: &mut Arrangement, swap: PosPair) -> bool {
         let len = self.len;
-        let (p1, p2) = (p1 as usize, p2 as usize);
+        let (p1, p2) = (swap.0 as usize, swap.1 as usize);
         let (a, b) = (arrangement.keys[p1], arrangement.keys[p2]);
 
-        if p1 == p2 || !self.can_swap(a, b) {
+        if !self.can_swap(swap, a, b) {
             return false;
         }
 
@@ -433,6 +459,27 @@ impl SwapTable {
         swaps: &[PosPair],
         mut best_score: i64,
     ) -> Option<(PosPair, i64)> {
+        let mut best = None;
+
+        self.score_swaps(arrangement, scratch, swaps, |swap, score| {
+            if score > best_score {
+                best_score = score;
+                best = Some((swap, score));
+            }
+        });
+
+        best
+    }
+
+    /// Calls the function with the score after each swap that could change anything.
+    #[inline]
+    pub fn score_swaps(
+        &self,
+        arrangement: &Arrangement,
+        scratch: &mut Scratch,
+        swaps: &[PosPair],
+        mut f: impl FnMut(PosPair, i64),
+    ) {
         self.score_trigram_moves(&arrangement.fingers, scratch);
 
         let len = self.len;
@@ -442,13 +489,12 @@ impl SwapTable {
             score: current,
             ..
         } = arrangement;
-        let mut best = None;
 
         for &swap in swaps {
             let (p1, p2) = (swap.0 as usize, swap.1 as usize);
             let (a, b) = (keys[p1] as usize, keys[p2] as usize);
 
-            if p1 == p2 || !self.can_swap(a as u8, b as u8) {
+            if !self.can_swap(swap, a as u8, b as u8) {
                 continue;
             }
 
@@ -471,13 +517,8 @@ impl SwapTable {
                 score += scratch.swapped[a.min(b) * len + a.max(b)];
             }
 
-            if score > best_score {
-                best_score = score;
-                best = Some((swap, score));
-            }
+            f(swap, score);
         }
-
-        best
     }
 
     /// Calculates the trigram score for each key on each finger, and the correction for each pair

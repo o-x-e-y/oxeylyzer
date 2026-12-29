@@ -23,7 +23,8 @@ use oxeylyzer_core::{
 xflags::xflags! {
     cmd magic {
         /// `ils` or `hill` to keep the rules of the layout, `rules` to search for magic rules,
-        /// `swaps` to search for adaptive swaps or `both`
+        /// `swaps` to search for adaptive swaps or `both`. `fixed` keeps them too, but uses the
+        /// search that supports chiral keys
         required mode: String
         /// Language data file
         required data: PathBuf
@@ -90,7 +91,12 @@ fn main() -> anyhow::Result<()> {
         time: Duration::from_secs(flags.time.unwrap_or(30)),
     };
 
-    match flags.mode.as_str() {
+    let mode = flags.mode.as_str();
+    if matches!(mode, "ils" | "hill") && !layout.chiral.is_empty() {
+        bail!("{mode} doesn't support layouts with a letter on both hands, use fixed");
+    }
+
+    match mode {
         "ils" => {
             let mut engine = IteratedLocalSearch::tuned(fixed);
             engine.perturb_swaps = flags.perturb_swaps.unwrap_or(engine.perturb_swaps);
@@ -102,14 +108,14 @@ fn main() -> anyhow::Result<()> {
             fixed,
             &fixed.fast_layout(&layout, &[]),
         ),
-        mode @ ("rules" | "swaps" | "both") => {
+        mode @ ("fixed" | "rules" | "swaps" | "both") => {
             let max_rules = flags.max_rules.unwrap_or(10);
             let max_swaps = flags.max_swaps.unwrap_or(4);
             let mut search = MagicSearch::new(
                 &base,
                 &layout,
-                (mode != "swaps").then_some(max_rules),
-                (mode != "rules").then_some(max_swaps),
+                matches!(mode, "rules" | "both").then_some(max_rules),
+                matches!(mode, "swaps" | "both").then_some(max_swaps),
             )?;
             // Not the defaults of the search, so results stay comparable with older versions
             search.swaps_per_update = flags.swaps_per_update.unwrap_or(0);
@@ -120,7 +126,7 @@ fn main() -> anyhow::Result<()> {
             let basis = search.analyzer().fast_layout(&layout, &[]);
             run.start(&search, search.analyzer(), &basis)
         }
-        mode => bail!("unknown mode '{mode}', use ils, hill, rules, swaps or both"),
+        mode => bail!("unknown mode '{mode}', use ils, hill, fixed, rules, swaps or both"),
     }
 }
 
@@ -169,11 +175,12 @@ impl Run {
 
         // Scored from scratch, so a mistake in the search can't hide itself
         let score = |layout: &FastLayout| -> anyhow::Result<[i64; 2]> {
-            let is_same =
-                layout.magic == *analyzer.magic() && layout.adaptive == *analyzer.adaptive();
+            let is_same = layout.magic == *analyzer.magic()
+                && layout.adaptive == *analyzer.adaptive()
+                && layout.chiral.is_empty();
             let own = match is_same {
                 true => None,
-                false => Some(analyzer.with_rules(&layout.magic, &layout.adaptive)?),
+                false => Some(analyzer.for_layout(&Layout::from(layout.clone()))?),
             };
             let analyzer = own.as_ref().unwrap_or(analyzer);
 

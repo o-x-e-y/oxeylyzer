@@ -8,6 +8,7 @@
 //! There isn't always such a key, for example at the start of a word. For all of those, the same one is
 //! used: the one that gives the layout the best score, or the left one if it doesn't matter.
 
+use itertools::Itertools;
 use libdof::prelude::{Finger, Hand};
 
 use crate::{REPEAT_KEY, REPLACEMENT_CHAR, SHIFT_CHAR, SPACE_CHAR, char_mapping::CharMapping};
@@ -32,33 +33,28 @@ pub fn typed_char(key: char, chiral: &[char]) -> char {
 }
 
 /// Finds the letters that are on the layout exactly twice with one on each hand, and marks the right
-/// one of each.
+/// one of each. The letters are sorted, so moving keys doesn't change their order.
 pub(crate) fn mark_right_keys(keys: &mut [char], fingers: &[Finger]) -> Vec<char> {
+    let is_letter =
+        |c: &char| !matches!(*c, REPLACEMENT_CHAR | SPACE_CHAR | SHIFT_CHAR | REPEAT_KEY);
+    let on_right_hand = |i: usize| fingers[i].hand() == Hand::Right;
+
     let mut chiral = Vec::new();
+    for c in keys.iter().copied().filter(is_letter).sorted().dedup() {
+        let positions = keys.iter().positions(|key| *key == c).collect::<Vec<_>>();
 
-    for i in 0..keys.len() {
-        let c = keys[i];
-        if matches!(c, REPLACEMENT_CHAR | SPACE_CHAR | SHIFT_CHAR | REPEAT_KEY) {
-            continue;
-        }
-
-        let same = (0..keys.len())
-            .filter(|&j| keys[j] == c)
-            .collect::<Vec<_>>();
-        let [a, b] = same[..] else {
-            continue;
-        };
-        if a == i && fingers[a].hand() != fingers[b].hand() && chiral.len() < MAX_CHIRAL {
-            let right = match fingers[a].hand() {
-                Hand::Right => a,
-                Hand::Left => b,
-            };
-            keys[right] = right_key(chiral.len());
-            chiral.push(c);
+        if let [a, b] = positions[..]
+            && on_right_hand(a) != on_right_hand(b)
+            && chiral.len() < MAX_CHIRAL
+        {
+            chiral.push((c, if on_right_hand(a) { a } else { b }));
         }
     }
 
-    chiral
+    for (i, &(_, right)) in chiral.iter().enumerate() {
+        keys[right] = right_key(i);
+    }
+    chiral.into_iter().map(|(c, _)| c).collect()
 }
 
 /// Decides which key of each chiral letter is used.
@@ -85,6 +81,10 @@ impl ChiralKeys {
             defaults: vec![Hand::Left; chiral.len()],
             hands: [None; 256],
         }
+    }
+
+    pub fn letters(&self) -> Vec<u8> {
+        self.keys.iter().map(|[letter, _]| *letter).collect()
     }
 
     /// Characters that don't have exactly one key aren't on either hand, which includes the chiral
@@ -218,7 +218,7 @@ mod tests {
             dof["magic"] = serde_json::json!({ "mgc": { "a": "y", "y": "e", "l": "l" } });
             dof["adaptive"] = serde_json::json!({ "n": ["t h"], "y": ["o s i"] });
         });
-        assert_eq!(*layout.chiral, ['y', 'e']);
+        assert_eq!(*layout.chiral, ['e', 'y']);
 
         assert_matches_pressed_keys(text, &layout);
     }

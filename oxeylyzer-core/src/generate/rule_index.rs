@@ -2,6 +2,7 @@
 //! search, so they are made once for a layout and then only read.
 
 use crate::{OxeylyzerError, Result, magic::ContextCounts};
+use itertools::Itertools;
 use std::sync::Arc;
 
 /// Two characters in a row. A rule `a -> b` is about the pair `(a, b)`.
@@ -12,6 +13,7 @@ pub(crate) type Pair = (u8, u8);
 pub(crate) type BothWays = [i32; 8];
 
 const NOT_ON_LAYOUT: u8 = u8::MAX;
+const NO_PAIR: u16 = u16::MAX;
 
 /// N-grams grouped by one of the pairs in them.
 pub(crate) struct Groups<const N: usize> {
@@ -71,6 +73,9 @@ pub(crate) struct RuleIndex {
     /// on the layout.
     pub chars: Box<[u8]>,
     numbers: [u8; 256],
+    /// Pairs that a rule, swap or chiral key can be about are numbered too, by both characters.
+    pair_numbers: Box<[u16]>,
+    pair_amount: usize,
     /// How often `[p, a, b, c]` occurs, by the pair `(p, a)` and then `b` and `c`.
     windows: Box<[u32]>,
     /// How often two pairs occur together, by the one that is not in question and then the one that
@@ -83,7 +88,13 @@ pub(crate) struct RuleIndex {
 impl RuleIndex {
     /// `chars` are all characters that keys, rules or swaps on the layout are about including magic
     /// keys, without duplicates.
-    pub fn new(context_counts: &Arc<ContextCounts>, chars: Box<[u8]>) -> Result<Self> {
+    ///
+    /// `chiral` are the letters of which the key can change after every other character.
+    pub fn new(
+        context_counts: &Arc<ContextCounts>,
+        chars: Box<[u8]>,
+        chiral: &[u8],
+    ) -> Result<Self> {
         let len = context_counts.mapping.len();
         let bigrams = context_counts.context_bigrams.to_vec();
         let contexts = [0, 1, 2].map(|i| context_counts.contexts[i].to_vec());
@@ -117,16 +128,31 @@ impl RuleIndex {
             NOT_ON_LAYOUT => None,
             i => Some(i as usize),
         };
-        let pair_number = |a, b| Some(number(a)? * size + number(b)?);
 
-        let mut windows = vec![0; (size * len).pow(2)];
+        let in_corpus = chars.iter().copied().filter(|c| (*c as usize) < len);
+        let between_chars = in_corpus.clone().cartesian_product(in_corpus);
+        let to_chiral = (0..len as u8).cartesian_product(chiral.iter().copied());
+        let mut pair_numbers = vec![NO_PAIR; len * len];
+        let mut pair_amount = 0;
+        for (a, b) in between_chars.chain(to_chiral) {
+            let pair_number = &mut pair_numbers[a as usize * len + b as usize];
+            if *pair_number == NO_PAIR {
+                *pair_number = pair_amount as u16;
+                pair_amount += 1;
+            }
+        }
+        let pair_number = |a: u8, b: u8| match pair_numbers[a as usize * len + b as usize] {
+            NO_PAIR => None,
+            i => Some(i as usize),
+        };
+
+        let mut windows = vec![0; pair_amount * len * len];
         for &([p, a, b, c], count) in middles.clone() {
             if let Some(pair) = pair_number(p, a) {
                 windows[(pair * len + b as usize) * len + c as usize] = count as u32;
             }
         }
 
-        let pair_amount = size * size;
         let mut pairs_together = vec![[0; 8]; pair_amount * pair_amount];
         let mut pairs_with_char = vec![[0; 8]; pair_amount * size];
         let mut add = |distance: usize, [p, a, q, c]: [u8; 4], count: i64| {
@@ -174,6 +200,8 @@ impl RuleIndex {
             trigram_counts: trigram_counts.into(),
             chars,
             numbers,
+            pair_numbers: pair_numbers.into(),
+            pair_amount,
             windows: windows.into(),
             pairs_together: pairs_together.into(),
             pairs_with_char: pairs_with_char.into(),
@@ -200,13 +228,18 @@ impl RuleIndex {
         self.numbers[c as usize] != NOT_ON_LAYOUT
     }
 
-    /// The number of a pair of which both characters are on the layout.
-    #[inline]
-    pub fn pair_number(&self, (a, b): Pair) -> usize {
-        self.number(a) * self.size() + self.number(b)
+    /// How many pairs have a number.
+    pub fn pair_amount(&self) -> usize {
+        self.pair_amount
     }
 
-    /// How often `[p, a, b, c]` occurs. `p` and `a` must be on the layout.
+    /// The number of a pair that a rule, swap or chiral key can be about.
+    #[inline]
+    pub fn pair_number(&self, (a, b): Pair) -> usize {
+        self.pair_numbers[a as usize * self.len + b as usize] as usize
+    }
+
+    /// How often `[p, a, b, c]` occurs. `(p, a)` must have a number.
     #[inline]
     pub fn window(&self, pair: Pair, b: u8, c: u8) -> i64 {
         let i = (self.pair_number(pair) * self.len + b as usize) * self.len + c as usize;
