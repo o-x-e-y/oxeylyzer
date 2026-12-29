@@ -78,7 +78,7 @@ fn main() -> anyhow::Result<()> {
 
     let fixed = match layout.has_rules() {
         false => None,
-        true => Some(base.with_rules(&layout.magic, &layout.adaptive)?),
+        true => Some(base.for_layout(&layout)?),
     };
     let fixed = fixed.as_ref().unwrap_or(&base);
 

@@ -42,7 +42,7 @@ fn main() -> anyhow::Result<()> {
     };
     let analyzer = match basis_layout.has_rules() {
         false => analyzer,
-        true => analyzer.with_rules(&basis_layout.magic, &basis_layout.adaptive)?,
+        true => analyzer.for_layout(basis_layout)?,
     };
     let basis = analyzer.fast_layout(basis_layout, &[]);
 

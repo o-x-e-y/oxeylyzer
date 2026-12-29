@@ -4,7 +4,9 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use itertools::{EitherOrBoth, Itertools};
+use libdof::prelude::Hand;
 use oxeylyzer_core::adaptive::swapped_keys;
+use oxeylyzer_core::chiral::{right_key, typed_char};
 use oxeylyzer_core::fast_layout::*;
 use oxeylyzer_core::generate::LayoutStats;
 use oxeylyzer_core::generate::engine::Engine;
@@ -15,29 +17,22 @@ use oxeylyzer_core::{analyzer_data::AnalyzerData, generate::Oxeylyzer};
 use ansi_rgb::{Colorable, rgb};
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 
-pub fn heatmap_heat(c: char, data: &AnalyzerData) -> String {
-    let complement = 215.0 - (data.get_char(c) as f64 / data.char_total as f64) * 1720.0;
+/// Shows `shown`, colored by how often `key` is pressed.
+fn heatmap_heat(key: char, shown: char, data: &AnalyzerData) -> String {
+    let complement = 215.0 - (data.get_char(key) as f64 / data.char_total as f64) * 1720.0;
     let complement = complement.max(0.0) as u8;
     let heat = rgb(215, complement, complement);
 
-    format!("{}", c.to_string().fg(heat))
+    format!("{}", shown.to_string().fg(heat))
 }
 
 pub fn heatmap_string(layout: &FastLayout, data: &AnalyzerData) -> String {
-    layout
-        .formatted_string()
-        .chars()
-        .map(|c| match c {
-            ' ' => ' '.to_string(),
-            '\n' => '\n'.to_string(),
-            c => heatmap_heat(c, data),
-        })
-        .collect()
+    layout.formatted_with(|key| heatmap_heat(key, typed_char(key, &layout.chiral), data))
 }
 
 /// Shows the rules of each magic key and the adaptive swaps, and how much they are used. Empty for
 /// layouts that have neither.
-pub fn rules_string(analyzer: &Oxeylyzer) -> Result<String> {
+pub fn rules_string(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<String> {
     let mut buf = magic_string(analyzer)?;
 
     if !analyzer.adaptive().is_empty() {
@@ -66,6 +61,21 @@ pub fn rules_string(analyzer: &Oxeylyzer) -> Result<String> {
             })
             .collect::<Result<Vec<_>>>()?;
         writeln!(&mut buf, "  after {after}: {}", swaps.join("   "))?;
+    }
+
+    let defaults = analyzer.chiral_defaults();
+    for (i, (&letter, default)) in layout.chiral.iter().zip(defaults).enumerate() {
+        let usage = |key| analyzer.data.get_char(key) as f64 / analyzer.data.char_total as f64;
+        writeln!(
+            &mut buf,
+            "Chiral key {letter}: left {:.3}%, right {:.3}%, {} without a previous hand",
+            usage(letter) * 100.0,
+            usage(right_key(i)) * 100.0,
+            match default {
+                Hand::Left => "left",
+                Hand::Right => "right",
+            }
+        )?;
     }
 
     Ok(buf)
@@ -117,7 +127,7 @@ pub fn analyze_layout(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<Strin
     let stats = analyzer.get_layout_stats(layout);
 
     writeln!(&mut buf, "{}\n", heatmap_string(layout, &analyzer.data))?;
-    let rules = rules_string(analyzer)?;
+    let rules = rules_string(analyzer, layout)?;
     if !rules.is_empty() {
         writeln!(&mut buf, "{rules}")?;
     }
@@ -177,7 +187,7 @@ pub fn generate_layouts<E: Engine>(
             heatmap_string(layout, &analyzer.data),
         )?;
         if layout.magic != based_on.magic || layout.adaptive != based_on.adaptive {
-            writeln!(&mut buf, "{}", rules_string(&analyzer)?)?;
+            writeln!(&mut buf, "{}", rules_string(&analyzer, layout)?)?;
         }
     }
 

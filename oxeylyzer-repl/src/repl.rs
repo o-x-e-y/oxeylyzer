@@ -11,6 +11,7 @@ use oxeylyzer_core::corpus_cleaner::CorpusCleaner;
 use oxeylyzer_core::data::Data;
 use oxeylyzer_core::{OxeylyzerError, OxeylyzerResultExt};
 use oxeylyzer_core::{
+    chiral::typed_char,
     fast_layout::*,
     generate::{Oxeylyzer, ils::IteratedLocalSearch, magic_search::MagicSearch},
     layout::{Layout, PosPair},
@@ -303,16 +304,17 @@ impl Repl {
     fn analyzer_for(&self, layout: &Layout) -> Result<Arc<Oxeylyzer>> {
         match layout.has_rules() {
             false => Ok(self.layout_gen.clone()),
-            true => {
-                let analyzer = self
-                    .layout_gen
-                    .with_rules(&layout.magic, &layout.adaptive)?;
-                Ok(Arc::new(analyzer))
-            }
+            true => Ok(Arc::new(self.layout_gen.for_layout(layout)?)),
         }
     }
 
     fn prepare(&self, layout: &Layout) -> Result<(Arc<Oxeylyzer>, FastLayout)> {
+        // Layouts with a letter on both hands also have to work with language data from before
+        // chiral keys were supported
+        if !layout.chiral.is_empty() && !self.layout_gen.supports_rules() {
+            return self.prepare(&layout.without_chiral());
+        }
+
         let analyzer = self.analyzer_for(layout)?;
         let fast_layout = analyzer.fast_layout(layout, &[]);
 
@@ -408,6 +410,7 @@ impl Repl {
             .filter_map(|(i, k)| {
                 let is_magic = MAGIC_CHARS[..layout.magic.len()].contains(&k);
 
+                let k = typed_char(k, &layout.chiral);
                 (m.contains(&k) || is_magic && m.contains(&'*')).then_some(i)
             })
             .collect()
@@ -457,7 +460,9 @@ impl Repl {
         if max_rules.is_some() && layout.magic.is_empty() {
             return Err(ReplError::NoMagicKeys);
         }
-        let response = if max_rules.is_none() && max_swaps.is_none() {
+        // The other searches need the same key presses for every layout
+        let is_fixed = layout.chiral.is_empty();
+        let response = if max_rules.is_none() && max_swaps.is_none() && is_fixed {
             let ils = IteratedLocalSearch::tuned(&analyzer);
             let analyzer_for = |_: &FastLayout| Ok(analyzer.clone());
 
@@ -466,10 +471,8 @@ impl Repl {
         } else {
             let basis = layout.clone().into();
             let search = MagicSearch::new(&self.layout_gen, &basis, max_rules, max_swaps)?;
-            let analyzer_for = |l: &FastLayout| {
-                let analyzer = self.layout_gen.with_rules(&l.magic, &l.adaptive)?;
-                Ok(Arc::new(analyzer))
-            };
+            let analyzer_for =
+                |l: &FastLayout| Ok(Arc::new(self.layout_gen.for_layout(&l.clone().into())?));
 
             self.thread_pool
                 .install(|| generate_layouts(&search, analyzer_for, count, &layout, &pins))?
@@ -598,8 +601,8 @@ impl Repl {
             get_print_compare_stats(&s1, &s2, &self.layout_gen.data)?
         )?;
 
-        for (name, analyzer) in [(name1, a1), (name2, a2)] {
-            let rules = rules_string(&analyzer)?;
+        for (name, analyzer, layout) in [(name1, a1, &l1), (name2, a2, &l2)] {
+            let rules = rules_string(&analyzer, layout)?;
             if !rules.is_empty() {
                 write!(&mut buf, "\n{name}\n{rules}")?;
             }
@@ -609,7 +612,7 @@ impl Repl {
     }
 
     pub fn swap(&self, name: &str, swaps: &[String]) -> Result<ReplResponse> {
-        let (analyzer, mut layout) = self.layout(name)?;
+        let (_, mut layout) = self.layout(name)?;
         let position = |layout: &FastLayout, c| {
             let mut keys = layout.keys.iter().map(|u| layout.mapping.get_c(*u));
             keys.position(|k| k == c || (c == '*' && k == MAGIC_CHARS[0]))
@@ -637,6 +640,8 @@ impl Repl {
                 }
             });
 
+        // Moving keys to the other hand changes when chiral keys are used
+        let (analyzer, layout) = self.prepare(&layout.into())?;
         let printable = analyze_layout(&analyzer, &layout)?;
 
         Ok(ReplResponse::single_layout(layout, printable))
@@ -1349,7 +1354,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oxeylyzer-magic-{}", std::process::id()));
         let layouts = root.join("static/layouts/magic");
         std::fs::create_dir_all(&layouts).unwrap();
-        for name in ["opal.dof", "opal_adaptive.dof"] {
+        for name in ["opal.dof", "opal_adaptive.dof", "neon.dof"] {
             let from = repo.join("oxeylyzer-core/static/layouts").join(name);
             std::fs::copy(from, layouts.join(name)).unwrap();
         }
@@ -1402,6 +1407,20 @@ mod tests {
         }
 
         reloaded.swap("opal", &["b*".into()]).unwrap();
+
+        let ReplResponse::SingleLayout { printable, .. } = repl.analyze("neon").unwrap() else {
+            panic!("analyze returns a layout")
+        };
+        assert!(printable.contains("Chiral key y"), "{printable}");
+        repl.compare("neon", "opal").unwrap();
+        repl.save("neon", Some("neon2".into())).unwrap();
+        let (_, neon) = repl.layout("neon").unwrap();
+        let (_, saved) = Repl::new(reloaded.dirs.clone())
+            .unwrap()
+            .layout("neon2")
+            .unwrap();
+        assert_eq!(saved.keys, neon.keys);
+        assert_eq!(repl.pin_positions(&neon, "y".into()), [0, 9]);
 
         let ReplResponse::SingleLayout { printable, .. } = repl.analyze("opal-adaptive").unwrap()
         else {

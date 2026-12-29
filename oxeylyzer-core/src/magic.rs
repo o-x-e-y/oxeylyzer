@@ -15,6 +15,7 @@ use crate::{
     adaptive::{AdaptiveSwaps, swapped_keys},
     analyzer_data::Counts,
     char_mapping::CharMapping,
+    chiral::{ChiralKeys, right_key},
     data::Data,
 };
 
@@ -119,8 +120,19 @@ pub(crate) struct KeyTable {
 
 impl KeyTable {
     /// When both a magic rule and a swap could type a character, the magic rule is used.
-    pub fn new(mapping: &CharMapping, magic: &[MagicKey], adaptive: &AdaptiveSwaps) -> Self {
+    pub fn new(
+        mapping: &CharMapping,
+        magic: &[MagicKey],
+        adaptive: &AdaptiveSwaps,
+        chiral: &ChiralKeys,
+    ) -> Self {
         let Self { len, mut keys } = Self::unchanged(mapping.len());
+
+        for (i, [letter, _]) in chiral.keys.iter().enumerate() {
+            for previous in 0..len {
+                keys[previous * len + *letter as usize] = chiral.key(i, previous as u8);
+            }
+        }
 
         for (&after, swaps) in adaptive {
             let after = mapping.get_u(after);
@@ -180,6 +192,7 @@ pub(crate) struct ContextCounts {
     /// The characters in the corpus, without any magic keys.
     pub mapping: Arc<CharMapping>,
     chars: Box<[i64]>,
+    /// The first character is 0 if there is none.
     bigrams: Box<[i64]>,
     /// Bigrams with the character before them, or 0 when there is none.
     pub context_bigrams: NgramCounts<3>,
@@ -218,10 +231,14 @@ impl ContextCounts {
                 .collect::<Box<[_]>>()
         });
 
-        let mut context_bigrams = vec![0; len.pow(3)];
-        for (i, &count) in bigrams.iter().enumerate() {
-            context_bigrams[i] = count;
+        // How often there isn't a known character before each one
+        for c in 0..len {
+            let known = (1..len).map(|previous| bigrams[previous * len + c]);
+            bigrams[c] = chars[c] - known.sum::<i64>();
         }
+
+        let mut context_bigrams = vec![0; len.pow(3)];
+        context_bigrams[len..len * len].copy_from_slice(&bigrams[len..]);
         for &([_, a, b, c], count) in &contexts[0] {
             if b != 0 {
                 let bigram = b as usize * len + c as usize;
@@ -303,18 +320,24 @@ impl ContextCounts {
         counts
     }
 
-    /// The characters of the corpus followed by the magic keys, and then by the keys in adaptive
-    /// swaps that aren't in the corpus.
-    pub fn key_mapping(&self, magic: &[MagicKey], adaptive: &AdaptiveSwaps) -> Result<CharMapping> {
+    /// The characters of the corpus followed by the magic keys and the right keys of chiral letters,
+    /// and then by the keys in adaptive swaps that aren't in the corpus.
+    pub fn key_mapping(
+        &self,
+        magic: &[MagicKey],
+        adaptive: &AdaptiveSwaps,
+        chiral: &[char],
+    ) -> Result<CharMapping> {
         let mut mapping = self.mapping.as_ref().clone();
+        let magic_keys = MAGIC_CHARS[..magic.len()].iter().copied();
 
-        for &c in &MAGIC_CHARS[..magic.len()] {
+        for c in magic_keys.chain((0..chiral.len()).map(right_key)) {
             if mapping.get_u(c) != 0 {
                 return Err(OxeylyzerError::ReservedCharacter(c));
             }
             mapping.push(c);
         }
-        for &c in adaptive.values().flatten().flatten() {
+        for &c in adaptive.values().flatten().flatten().chain(chiral) {
             mapping.push(c);
         }
 
@@ -339,6 +362,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
+        analyzer_data::AnalyzerData,
         corpus_cleaner::{CleanCorpus, CorpusCleaner},
         generate::Oxeylyzer,
         layout::Layout,
@@ -431,6 +455,12 @@ pub(crate) mod tests {
             .with_rules(&magic.into(), &adaptive.into())
             .unwrap()
             .data;
+
+        assert_matches_counts(&data, &pressed);
+    }
+
+    /// Asserts that the data has exactly the n-grams of these keys.
+    pub(crate) fn assert_matches_counts(data: &AnalyzerData, pressed: &[char]) {
         let len = data.len();
 
         let count = |offsets: &[usize]| {

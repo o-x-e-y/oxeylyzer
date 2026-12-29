@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use ahash::AHashMap as HashMap;
 use itertools::Itertools;
-use libdof::prelude::Finger;
+use libdof::prelude::{Finger, Hand};
 use nanorand::WyRand;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use crate::adaptive::AdaptiveSwaps;
 use crate::analyzer_data::AnalyzerData;
 use crate::char_mapping::CharMapping;
+use crate::chiral::{ChiralKeys, right_key};
 use crate::data::Data;
 use crate::fast_layout::*;
 use crate::generate::climber::Climber;
@@ -235,6 +236,7 @@ pub struct Oxeylyzer {
     /// The magic keys and swaps that `data` is typed with.
     magic: Arc<[MagicKey]>,
     adaptive: Arc<AdaptiveSwaps>,
+    chiral_defaults: Vec<Hand>,
     context_counts: Option<Arc<ContextCounts>>,
 }
 
@@ -297,6 +299,7 @@ where {
 
             magic,
             adaptive,
+            chiral_defaults: Vec::new(),
             context_counts,
         }
     }
@@ -311,13 +314,58 @@ where {
         adaptive: &Arc<AdaptiveSwaps>,
     ) -> Result<Self> {
         let context_counts = self.context_counts()?;
-        let mapping = context_counts.key_mapping(magic, adaptive)?;
-        let keys = KeyTable::new(&mapping, magic, adaptive);
+        let mapping = context_counts.key_mapping(magic, adaptive, &[])?;
+        let chiral = ChiralKeys::new(&mapping, &[]);
+        let keys = KeyTable::new(&mapping, magic, adaptive, &chiral);
 
         Ok(self.with_key_table(context_counts, mapping, &keys, magic, adaptive))
     }
 
-    fn with_key_table(
+    /// Creates an `Oxeylyzer` for this layout, by rewriting the corpus into the keys that are pressed
+    /// to type it.
+    ///
+    /// When the layout has chiral letters, this also depends on which hand every other key is on. For
+    /// characters that don't come after a key on either hand, it uses the key that gives the layout
+    /// the best score.
+    pub fn for_layout(&self, layout: &Layout) -> Result<Self> {
+        if layout.chiral.is_empty() {
+            return self.with_rules(&layout.magic, &layout.adaptive);
+        }
+
+        let context_counts = self.context_counts()?;
+        let Layout {
+            magic,
+            adaptive,
+            chiral,
+            ..
+        } = layout;
+        let mapping = context_counts.key_mapping(magic, adaptive, chiral)?;
+        let mut chiral = ChiralKeys::new(&mapping, chiral);
+        let keys = layout.keys.iter().map(|&c| mapping.get_u(c));
+        chiral.set_hands(keys.zip(layout.fingers.iter().copied()));
+
+        let mut best = None;
+        for defaults in chiral.possible_defaults() {
+            chiral.defaults = defaults;
+            let keys = KeyTable::new(&mapping, magic, adaptive, &chiral);
+            let mut analyzer =
+                self.with_key_table(context_counts, mapping.clone(), &keys, magic, adaptive);
+            analyzer.chiral_defaults = chiral.defaults.clone();
+
+            let fast_layout = analyzer.fast_layout(layout, &[]);
+            let score = analyzer.score_with_precision(&fast_layout, analyzer.trigram_precision);
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((score, analyzer));
+            }
+        }
+
+        Ok(best.expect("there is always at least one combination").1)
+    }
+
+    pub(crate) fn with_key_table(
         &self,
         context_counts: &ContextCounts,
         mapping: CharMapping,
@@ -343,7 +391,12 @@ where {
         self.with_rules(magic, &Default::default())
     }
 
-    fn context_counts(&self) -> Result<&Arc<ContextCounts>> {
+    /// Whether the language data has what is needed for magic keys, adaptive swaps and chiral keys.
+    pub fn supports_rules(&self) -> bool {
+        self.context_counts.is_some()
+    }
+
+    pub(crate) fn context_counts(&self) -> Result<&Arc<ContextCounts>> {
         self.context_counts
             .as_ref()
             .ok_or_else(|| OxeylyzerError::MissingContextNgrams(self.language.clone()))
@@ -357,6 +410,12 @@ where {
     /// The adaptive swaps this analyzer was made for.
     pub fn adaptive(&self) -> &Arc<AdaptiveSwaps> {
         &self.adaptive
+    }
+
+    /// For each chiral letter of the layout this analyzer was made for, the hand that types it when
+    /// the previous character isn't on either hand.
+    pub fn chiral_defaults(&self) -> &[Hand] {
+        &self.chiral_defaults
     }
 
     /// How often the magic key at `index` is pressed, as a fraction of all key presses.
@@ -444,17 +503,20 @@ where {
             shape,
             magic: layout.magic.clone(),
             adaptive: layout.adaptive.clone(),
+            chiral: layout.chiral.clone(),
         }
     }
 
-    /// The mapping with the magic keys and swapped keys of the layout. If this analyzer wasn't made
+    /// The mapping with the magic, swapped and chiral keys of the layout. If this analyzer wasn't made
     /// for them, they would be lost when turning the layout back into a [`Layout`] otherwise.
     fn mapping_for(&self, layout: &Layout) -> Arc<CharMapping> {
-        let magic_chars = MAGIC_CHARS[..layout.magic.len()].iter();
-        let swapped = layout.adaptive.values().flatten().flatten();
+        let magic_chars = MAGIC_CHARS[..layout.magic.len()].iter().copied();
+        let right_keys = (0..layout.chiral.len()).map(right_key);
+        let swapped = layout.adaptive.values().flatten().flatten().copied();
         let missing = magic_chars
+            .chain(right_keys)
             .chain(swapped)
-            .filter(|c| self.mapping.get_u(**c) == 0)
+            .filter(|c| self.mapping.get_u(*c) == 0)
             .collect::<Vec<_>>();
 
         if missing.is_empty() {
@@ -462,7 +524,7 @@ where {
         }
 
         let mut mapping = self.mapping.as_ref().clone();
-        missing.into_iter().for_each(|c| mapping.push(*c));
+        missing.into_iter().for_each(|c| mapping.push(c));
         Arc::new(mapping)
     }
 

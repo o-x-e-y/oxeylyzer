@@ -92,6 +92,12 @@ pub(crate) fn opal_adaptive() -> Layout {
     Layout::load(format!("{}{path}", std::env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
+/// Has a y on both hands.
+pub(crate) fn neon() -> Layout {
+    let path = "/static/layouts/neon.dof";
+    Layout::load(format!("{}{path}", std::env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
 /// Scores the given layout using the analyzer's cache-based scoring method.
 pub(crate) fn score(layout: &FastLayout) -> i64 {
     analyzer().initialize_cache(layout).total_score()

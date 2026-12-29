@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::{
     adaptive::AdaptiveSwaps,
     char_mapping::CharMapping,
+    chiral::typed_char,
     layout::{LayoutMetadata, Pos, PosPair},
     magic::MagicKey,
     utility::*,
@@ -70,6 +71,8 @@ pub struct FastLayout {
     pub magic: Arc<[MagicKey]>,
     /// Which keys trade places after certain characters.
     pub adaptive: Arc<AdaptiveSwaps>,
+    /// The letters with a key on both hands, see [`Layout::chiral`](crate::layout::Layout::chiral).
+    pub chiral: Arc<[char]>,
 }
 
 impl FastLayout {
@@ -265,7 +268,10 @@ impl FastLayout {
     /// assert_eq!(fast_layout.layout_str(), ";uofjqklrveiacydhtns-,.pg'bmwxz");
     /// ```
     pub fn layout_str(&self) -> String {
-        self.mapping.map_us(&self.keys).collect()
+        self.mapping
+            .map_us(&self.keys)
+            .map(|c| typed_char(c, &self.chiral))
+            .collect()
     }
 
     /// Returns a human-readable, formatted string representation of the layout.
@@ -290,6 +296,12 @@ impl FastLayout {
     /// );
     /// ```
     pub fn formatted_string(&self) -> String {
+        self.formatted_with(|key| typed_char(key, &self.chiral).to_string())
+    }
+
+    /// [`Self::formatted_string`] with a custom way to show each key. Magic keys and the right keys of
+    /// chiral letters have a character of their own.
+    pub fn formatted_with(&self, show: impl Fn(char) -> String) -> String {
         let mut res = String::new();
 
         let mut iter = self.keys.iter();
@@ -298,7 +310,8 @@ impl FastLayout {
             let mut i = 0;
             for u in iter.by_ref() {
                 let c = self.mapping.get_c(*u);
-                res.push_str(&format!("{c} "));
+                res.push_str(&show(c));
+                res.push(' ');
 
                 i += 1;
 

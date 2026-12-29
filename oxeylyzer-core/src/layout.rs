@@ -91,12 +91,26 @@ pub struct Layout {
     pub magic: Arc<[MagicKey]>,
     /// Which keys trade places after certain characters.
     pub adaptive: Arc<AdaptiveSwaps>,
+    /// The letters with a key on both hands. In [`Self::keys`], the right key of each one is
+    /// represented by a character of its own, see [`typed_char`](chiral::typed_char).
+    pub chiral: Arc<[char]>,
 }
 
 impl Layout {
+    /// The same layout, but with chiral letters being like any other repeated key.
+    pub fn without_chiral(&self) -> Self {
+        let keys = self.keys.iter();
+
+        Self {
+            keys: keys.map(|&c| chiral::typed_char(c, &self.chiral)).collect(),
+            chiral: Arc::new([]),
+            ..self.clone()
+        }
+    }
+
     /// Whether some characters are typed with a different key after certain other ones.
     pub fn has_rules(&self) -> bool {
-        !self.magic.is_empty() || !self.adaptive.is_empty()
+        !self.magic.is_empty() || !self.adaptive.is_empty() || !self.chiral.is_empty()
     }
 
     /// Loads a layout from a JSON file. This JSON file should use the [`Dof`](libdof::Dof) format,
@@ -152,7 +166,7 @@ impl TryFrom<Dof> for Layout {
         let magic = magic::from_dof(labels, dof.magic())?;
         let adaptive = adaptive::from_dof(dof.adaptive())?;
 
-        let keys = dof
+        let mut keys = dof
             .main_layer()
             .keys()
             .map(|k| match k {
@@ -170,7 +184,7 @@ impl TryFrom<Dof> for Layout {
                     .map_or(REPLACEMENT_CHAR, |(_, c)| c),
                 _ => REPLACEMENT_CHAR,
             })
-            .collect();
+            .collect::<Vec<_>>();
 
         if let Some(c) = dof
             .main_layer()
@@ -195,7 +209,8 @@ impl TryFrom<Dof> for Layout {
             ..
         } = dof.into_inner();
 
-        let fingers = fingering.keys().copied().collect();
+        let fingers = fingering.keys().copied().collect::<Arc<[_]>>();
+        let chiral = chiral::mark_right_keys(&mut keys, &fingers).into();
         let keyboard = board.keys().cloned().collect();
         let shape = board.shape();
 
@@ -211,13 +226,14 @@ impl TryFrom<Dof> for Layout {
 
         Ok(Layout {
             name,
-            keys,
+            keys: keys.into(),
             fingers,
             keyboard,
             shape,
             metadata,
             magic,
             adaptive,
+            chiral,
         })
     }
 }
@@ -249,7 +265,7 @@ impl From<Layout> for Dof {
                 key_iter
                     .by_ref()
                     .take(len)
-                    .map(|c| match *c {
+                    .map(|c| match chiral::typed_char(*c, &layout.chiral) {
                         REPLACEMENT_CHAR => Key::Empty,
                         REPEAT_KEY => Key::Special(SpecialKey::Repeat),
                         SPACE_CHAR => Key::Special(SpecialKey::Space),
@@ -318,19 +334,24 @@ impl From<FastLayout> for Layout {
                 .collect::<String>(),
         };
 
+        // Swapping keys can have put both keys of a letter on the same hand, or the other way around
+        let mut keys = layout
+            .keys
+            .iter()
+            .map(|&u| chiral::typed_char(layout.mapping.get_c(u), &layout.chiral))
+            .collect::<Vec<_>>();
+        let chiral = chiral::mark_right_keys(&mut keys, &layout.fingers).into();
+
         Self {
             name,
-            keys: layout
-                .keys
-                .iter()
-                .map(|&u| layout.mapping.get_c(u))
-                .collect(),
+            keys: keys.into(),
             fingers: layout.fingers,
             keyboard: layout.keyboard,
             shape: layout.shape,
             metadata: layout.metadata.clone(),
             magic: layout.magic,
             adaptive: layout.adaptive,
+            chiral,
         }
     }
 }
@@ -344,7 +365,7 @@ impl std::fmt::Display for Layout {
         for l in self.shape.inner().iter() {
             let mut i = 0;
             for c in iter.by_ref() {
-                write!(f, "{c} ")?;
+                write!(f, "{} ", chiral::typed_char(*c, &self.chiral))?;
                 i += 1;
 
                 if *l == i {

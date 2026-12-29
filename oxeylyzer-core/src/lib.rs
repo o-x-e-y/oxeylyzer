@@ -10,6 +10,7 @@ pub mod adaptive;
 pub mod analyzer_data;
 /// Mapping between characters and internal byte representations.
 pub mod char_mapping;
+pub mod chiral;
 pub mod context_ngrams;
 /// Tools for cleaning and processing corpus data.
 pub mod corpus_cleaner;

@@ -14,6 +14,7 @@ use crate::{
     OxeylyzerError, Result, SPACE_CHAR,
     adaptive::AdaptiveSwaps,
     analyzer_data::{AnalyzerData, PairWeights},
+    chiral::ChiralKeys,
     fast_layout::{BigramPair, FastLayout},
     generate::{
         Oxeylyzer,
@@ -101,7 +102,8 @@ impl MagicSearch {
             })
             .collect::<Arc<[_]>>();
         let context_counts = analyzer.context_counts()?.clone();
-        let mapping = context_counts.key_mapping(&layout.magic, &layout.adaptive)?;
+        let mapping = context_counts.key_mapping(&layout.magic, &layout.adaptive, &[])?;
+        let chiral = ChiralKeys::new(&mapping, &[]);
         let len = context_counts.mapping.len();
 
         let fixed_magic = match max_rules {
@@ -128,12 +130,12 @@ impl MagicSearch {
                     outputs.into()
                 })
                 .collect(),
-            swapped: KeyTable::new(&mapping, &[], &fixed_swaps),
+            swapped: KeyTable::new(&mapping, &[], &fixed_swaps, &chiral),
             swaps: Vec::new(),
         };
         let unchanged = KeyTable::unchanged(mapping.len());
         let mut fixed_moves =
-            unchanged.moves_to(&KeyTable::new(&mapping, fixed_magic, &fixed_swaps));
+            unchanged.moves_to(&KeyTable::new(&mapping, fixed_magic, &fixed_swaps, &chiral));
         // Others aren't in the corpus
         fixed_moves.retain(|m| (m.pair.0 as usize) < len && (m.pair.1 as usize) < len);
 
