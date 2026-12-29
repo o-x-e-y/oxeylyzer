@@ -313,17 +313,29 @@ where {
         let context_counts = self.context_counts()?;
         let mapping = context_counts.key_mapping(magic, adaptive)?;
         let keys = KeyTable::new(&mapping, magic, adaptive);
-        let counts = context_counts.key_presses(&keys);
+
+        Ok(self.with_key_table(context_counts, mapping, &keys, magic, adaptive))
+    }
+
+    fn with_key_table(
+        &self,
+        context_counts: &ContextCounts,
+        mapping: CharMapping,
+        keys: &KeyTable,
+        magic: &Arc<[MagicKey]>,
+        adaptive: &Arc<AdaptiveSwaps>,
+    ) -> Self {
+        let counts = context_counts.key_presses(keys);
         let data = self.data.with_counts(counts, mapping, &self.config_weights);
 
-        Ok(Self::from_analyzer_data(
+        Self::from_analyzer_data(
             data,
             self.config_weights.clone(),
             self.trigram_precision,
             magic.clone(),
             adaptive.clone(),
             self.context_counts.clone(),
-        ))
+        )
     }
 
     /// [`Self::with_rules`] for layouts without adaptive swaps.

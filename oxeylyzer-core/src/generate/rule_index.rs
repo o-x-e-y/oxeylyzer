@@ -69,7 +69,7 @@ pub(crate) struct RuleIndex {
     trigram_counts: Box<[u32]>,
     /// Characters are numbered by where they are in here, for tables that only have those that are
     /// on the layout.
-    pub layout_chars: Box<[u8]>,
+    pub chars: Box<[u8]>,
     numbers: [u8; 256],
     /// How often `[p, a, b, c]` occurs, by the pair `(p, a)` and then `b` and `c`.
     windows: Box<[u32]>,
@@ -81,8 +81,9 @@ pub(crate) struct RuleIndex {
 }
 
 impl RuleIndex {
-    /// `layout_chars` are all characters on the layout including magic keys, without duplicates.
-    pub fn new(context_counts: &Arc<ContextCounts>, layout_chars: Box<[u8]>) -> Result<Self> {
+    /// `chars` are all characters that keys, rules or swaps on the layout are about including magic
+    /// keys, without duplicates.
+    pub fn new(context_counts: &Arc<ContextCounts>, chars: Box<[u8]>) -> Result<Self> {
         let len = context_counts.mapping.len();
         let bigrams = context_counts.context_bigrams.to_vec();
         let contexts = [0, 1, 2].map(|i| context_counts.contexts[i].to_vec());
@@ -108,10 +109,10 @@ impl RuleIndex {
             .collect::<Vec<_>>();
 
         let mut numbers = [NOT_ON_LAYOUT; 256];
-        for (&c, i) in layout_chars.iter().zip(0..) {
+        for (&c, i) in chars.iter().zip(0..) {
             numbers[c as usize] = i;
         }
-        let size = layout_chars.len();
+        let size = chars.len();
         let number = |c: u8| match numbers[c as usize] {
             NOT_ON_LAYOUT => None,
             i => Some(i as usize),
@@ -171,7 +172,7 @@ impl RuleIndex {
             ],
             len,
             trigram_counts: trigram_counts.into(),
-            layout_chars,
+            chars,
             numbers,
             windows: windows.into(),
             pairs_together: pairs_together.into(),
@@ -181,7 +182,7 @@ impl RuleIndex {
 
     /// The amount of characters on the layout.
     pub fn size(&self) -> usize {
-        self.layout_chars.len()
+        self.chars.len()
     }
 
     /// The amount of characters in the corpus, without magic keys.

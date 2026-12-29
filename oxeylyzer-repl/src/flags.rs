@@ -36,6 +36,11 @@ xflags::xflags! {
             optional -r, --search-rules
             /// The most magic rules to use with --search-rules, not counting repeats. 10 by default.
             optional -m, --max-rules max_rules: usize
+            /// Also search for the best adaptive swaps of two keys. Without this, generated layouts
+            /// keep the swaps of the base layout. Can be combined with --search-rules.
+            optional -s, --search-swaps
+            /// The most adaptive swaps to use with --search-swaps. 4 by default.
+            optional --max-swaps max_swaps: usize
         }
         /// Saves a layout by index or name. Optionally, you can provide a save name as a second argument.
         cmd save s {

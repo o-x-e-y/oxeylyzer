@@ -22,7 +22,8 @@ use oxeylyzer_core::{
 
 xflags::xflags! {
     cmd magic {
-        /// `ils` or `hill` to keep the rules of the layout, or `rules` to search for them
+        /// `ils` or `hill` to keep the rules of the layout, `rules` to search for magic rules,
+        /// `swaps` to search for adaptive swaps or `both`
         required mode: String
         /// Language data file
         required data: PathBuf
@@ -42,6 +43,10 @@ xflags::xflags! {
         optional --pins pins: String
         /// The most rules to use
         optional --max-rules max_rules: usize
+        /// The most adaptive swaps to use
+        optional --max-swaps max_swaps: usize
+        /// How often a swap has to be used to be tried before the end of the search
+        optional --min-swap-usage min_swap_usage: f64
         /// Accepted swaps between rule updates, 0 updates them at each local optimum
         optional --swaps-per-update swaps_per_update: usize
         /// How often a rule has to be used to be tried before the end of the search
@@ -97,18 +102,25 @@ fn main() -> anyhow::Result<()> {
             fixed,
             &fixed.fast_layout(&layout, &[]),
         ),
-        "rules" => {
+        mode @ ("rules" | "swaps" | "both") => {
             let max_rules = flags.max_rules.unwrap_or(10);
-            let mut search = MagicSearch::new(&base, &layout, max_rules)?;
+            let max_swaps = flags.max_swaps.unwrap_or(4);
+            let mut search = MagicSearch::new(
+                &base,
+                &layout,
+                (mode != "swaps").then_some(max_rules),
+                (mode != "rules").then_some(max_swaps),
+            )?;
             // Not the defaults of the search, so results stay comparable with older versions
             search.swaps_per_update = flags.swaps_per_update.unwrap_or(0);
             search.min_rule_usage = flags.min_rule_usage.unwrap_or(0.0);
+            search.min_swap_usage = flags.min_swap_usage.unwrap_or(search.min_swap_usage);
             search.perturb_swaps = flags.perturb_swaps.unwrap_or(5);
             search.rounds = flags.rounds.unwrap_or(25);
             let basis = search.analyzer().fast_layout(&layout, &[]);
             run.start(&search, search.analyzer(), &basis)
         }
-        mode => bail!("unknown mode '{mode}', use ils, hill or rules"),
+        mode => bail!("unknown mode '{mode}', use ils, hill, rules, swaps or both"),
     }
 }
 

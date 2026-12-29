@@ -428,6 +428,7 @@ impl Repl {
         count: Option<usize>,
         pin_chars: Option<String>,
         max_rules: Option<usize>,
+        max_swaps: Option<usize>,
     ) -> Result<ReplResponse> {
         // `generate 500` means a count, unless a layout is actually called "500".
         let (name, count) = match (name, count) {
@@ -453,24 +454,25 @@ impl Repl {
             None => vec![],
         };
 
-        let response = match max_rules {
-            None => {
-                let ils = IteratedLocalSearch::tuned(&analyzer);
-                let analyzer_for = |_: &FastLayout| Ok(analyzer.clone());
+        if max_rules.is_some() && layout.magic.is_empty() {
+            return Err(ReplError::NoMagicKeys);
+        }
+        let response = if max_rules.is_none() && max_swaps.is_none() {
+            let ils = IteratedLocalSearch::tuned(&analyzer);
+            let analyzer_for = |_: &FastLayout| Ok(analyzer.clone());
 
-                self.thread_pool
-                    .install(|| generate_layouts(&ils, analyzer_for, count, &layout, &pins))?
-            }
-            Some(_) if layout.magic.is_empty() => return Err(ReplError::NoMagicKeys),
-            Some(max_rules) => {
-                let search = MagicSearch::new(&self.layout_gen, &layout.clone().into(), max_rules)?;
-                let analyzer_for = |l: &FastLayout| {
-                    Ok(Arc::new(self.layout_gen.with_rules(&l.magic, &l.adaptive)?))
-                };
+            self.thread_pool
+                .install(|| generate_layouts(&ils, analyzer_for, count, &layout, &pins))?
+        } else {
+            let basis = layout.clone().into();
+            let search = MagicSearch::new(&self.layout_gen, &basis, max_rules, max_swaps)?;
+            let analyzer_for = |l: &FastLayout| {
+                let analyzer = self.layout_gen.with_rules(&l.magic, &l.adaptive)?;
+                Ok(Arc::new(analyzer))
+            };
 
-                self.thread_pool
-                    .install(|| generate_layouts(&search, analyzer_for, count, &layout, &pins))?
-            }
+            self.thread_pool
+                .install(|| generate_layouts(&search, analyzer_for, count, &layout, &pins))?
         };
 
         use ReplResponse as RR;
@@ -1318,7 +1320,7 @@ mod tests {
         let mut repl = Repl::new(OxeylyzerDirs::with_override(root.clone())).unwrap();
         let best = repl.best_layout().unwrap();
 
-        repl.generate(Some("2"), None, None, None).unwrap();
+        repl.generate(Some("2"), None, None, None, None).unwrap();
         assert_eq!(repl.temp_generated.len(), 2);
 
         let sorted_keys = |l: &FastLayout| {
@@ -1330,11 +1332,11 @@ mod tests {
         assert_eq!(sorted_keys(&generated), sorted_keys(&best));
 
         assert!(matches!(
-            repl.generate(Some("no-such-layout"), Some(1), None, None),
+            repl.generate(Some("no-such-layout"), Some(1), None, None, None),
             Err(ReplError::UnknownLayout(_))
         ));
         assert!(matches!(
-            repl.generate(Some("gust"), Some(1), None, Some(10)),
+            repl.generate(Some("gust"), Some(1), None, Some(10), None),
             Err(ReplError::NoMagicKeys)
         ));
 
@@ -1385,7 +1387,7 @@ mod tests {
         repl.compare("opal", "opal").unwrap();
         repl.rank().unwrap();
 
-        repl.generate(Some("opal"), Some(2), Some("*nstd".into()), None)
+        repl.generate(Some("opal"), Some(2), Some("*nstd".into()), None, None)
             .unwrap();
         repl.save("0", Some("generated".into())).unwrap();
         let before = score(&repl, "generated");
@@ -1407,7 +1409,7 @@ mod tests {
         };
         assert!(printable.contains("after u: e <-> o"), "{printable}");
         repl.compare("opal", "opal-adaptive").unwrap();
-        repl.generate(Some("opal-adaptive"), Some(1), None, None)
+        repl.generate(Some("opal-adaptive"), Some(1), None, None, None)
             .unwrap();
         repl.save("0", Some("with-swaps".into())).unwrap();
         let (_, opal_adaptive) = repl.layout("opal-adaptive").unwrap();
@@ -1418,12 +1420,26 @@ mod tests {
         assert_eq!(saved.adaptive, opal_adaptive.adaptive);
         assert_ne!(saved.keys, opal_adaptive.keys);
 
-        repl.generate(Some("opal"), Some(1), Some("*nstdkreai".into()), Some(3))
-            .unwrap();
+        repl.generate(
+            Some("opal"),
+            Some(1),
+            Some("*nstdkreai".into()),
+            Some(3),
+            None,
+        )
+        .unwrap();
         repl.save("0", Some("searched".into())).unwrap();
         let (_, searched) = repl.layout("searched").unwrap();
         assert_ne!(searched.magic, opal.magic);
         assert_eq!(searched.magic[0].non_repeat_rules(), 3);
+
+        let pins = "*nstdkreaibfpw'.uoyqvcmx".to_string();
+        repl.generate(Some("opal-adaptive"), Some(1), Some(pins), None, Some(2))
+            .unwrap();
+        repl.save("0", Some("searched-swaps".into())).unwrap();
+        let (_, searched) = repl.layout("searched-swaps").unwrap();
+        assert_eq!(searched.magic, opal_adaptive.magic);
+        assert_eq!(searched.adaptive.values().flatten().count(), 2);
 
         std::fs::remove_dir_all(root).unwrap();
     }

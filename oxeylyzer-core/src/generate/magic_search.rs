@@ -1,4 +1,4 @@
-//! Iterated local search over key positions and magic rules at the same time.
+//! Iterated local search over key positions, magic rules and adaptive swaps at the same time.
 //!
 //! Good rules depend on where the keys are and the other way around. Positions are improved one
 //! swap at a time, and after a number of swaps the rules are updated to fit the new positions.
@@ -12,6 +12,7 @@ use nanorand::{Rng, WyRand};
 
 use crate::{
     OxeylyzerError, Result, SPACE_CHAR,
+    adaptive::AdaptiveSwaps,
     analyzer_data::{AnalyzerData, PairWeights},
     fast_layout::{BigramPair, FastLayout},
     generate::{
@@ -25,39 +26,57 @@ use crate::{
     magic::{KeyTable, MagicKey, can_be_in_rule},
 };
 
-/// The default for [`MagicSearch::max_rules`].
+/// The default limit for magic rules.
 pub const DEFAULT_MAX_RULES: usize = 10;
+/// The default limit for adaptive swaps.
+pub const DEFAULT_MAX_SWAPS: usize = 4;
 /// The default for [`MagicSearch::swaps_per_update`].
 pub const DEFAULT_SWAPS_PER_UPDATE: usize = 0;
 /// The default for [`MagicSearch::min_rule_usage`].
 pub const DEFAULT_MIN_RULE_USAGE: f64 = 0.0003;
+/// The default for [`MagicSearch::min_swap_usage`].
+pub const DEFAULT_MIN_SWAP_USAGE: f64 = 0.001;
 /// The default for [`MagicSearch::rounds`].
 pub const DEFAULT_ROUNDS: usize = 400;
+/// The default for [`MagicSearch::rounds`] when searching for swaps, which takes a lot longer.
+pub const DEFAULT_ROUNDS_WITH_SWAPS: usize = 25;
+
+/// Stands for the output of keys that aren't used after a certain character.
+const UNUSED: u8 = u8::MAX;
 
 /// Stands for the finger of keys that aren't on the layout.
 const NO_FINGER: usize = 10;
 
-/// Searches for key positions and magic rules at the same time.
+/// Searches for key positions, magic rules and adaptive swaps at the same time.
 ///
-/// Layouts to generate from must be made with [`Self::analyzer`]. Their own magic rules are not
-/// used, and the generated layouts have the rules that were found for them.
+/// Layouts to generate from must be made with [`Self::analyzer`]. The generated layouts have the rules
+/// and swaps that were found for them.
 pub struct MagicSearch {
     analyzer: Oxeylyzer,
     /// The counts without any rules.
     data: AnalyzerData,
     index: RuleIndex,
+    layout_chars: Box<[u8]>,
     /// See [`State::key_pairs`].
     key_pairs: Box<[BothWays]>,
     /// The score of a trigram by the fingers it's typed with, including [`NO_FINGER`].
     trigram_scores: Box<[i64]>,
-    /// The most rules a layout can have, over all of its magic keys. Repeats are not counted.
-    pub max_rules: usize,
+    /// The magic rules and swaps that are not searched for.
+    fixed_rules: Rules,
+    fixed_moves: Vec<Move>,
+    /// The most rules a layout can have, over all of its magic keys. Repeats are not counted. With
+    /// `None`, the rules of the layout are kept.
+    max_rules: Option<usize>,
+    /// The most adaptive swaps a layout can have. With `None`, the swaps of the layout are kept.
+    max_swaps: Option<usize>,
     /// How many swaps to accept before updating the rules. With 0, rules are only updated once no
     /// swap improves the layout.
     pub swaps_per_update: usize,
     /// Only looks for rules that would be used for at least this fraction of all characters until
     /// the end of the search, where every rule is tried.
     pub min_rule_usage: f64,
+    /// The same as `min_rule_usage`, but for the two characters that a swap is about together.
+    pub min_swap_usage: f64,
     /// The amount of random swaps between each climb.
     pub perturb_swaps: usize,
     /// The amount of times to perturb and climb again.
@@ -65,8 +84,14 @@ pub struct MagicSearch {
 }
 
 impl MagicSearch {
-    /// Prepares a search for layouts with the same keys as `layout`.
-    pub fn new(analyzer: &Oxeylyzer, layout: &Layout, max_rules: usize) -> Result<Self> {
+    /// Prepares a search for layouts with the same keys as `layout`. The limits are for magic rules
+    /// that aren't repeats and for adaptive swaps. Those without a limit are kept as they are.
+    pub fn new(
+        analyzer: &Oxeylyzer,
+        layout: &Layout,
+        max_rules: Option<usize>,
+        max_swaps: Option<usize>,
+    ) -> Result<Self> {
         let without_rules = layout
             .magic
             .iter()
@@ -74,22 +99,67 @@ impl MagicSearch {
                 label: key.label.clone(),
                 ..Default::default()
             })
-            .collect();
+            .collect::<Arc<[_]>>();
         let context_counts = analyzer.context_counts()?.clone();
-        let analyzer = analyzer.with_magic(&without_rules)?;
+        let mapping = context_counts.key_mapping(&layout.magic, &layout.adaptive)?;
+        let len = context_counts.mapping.len();
 
-        let mut chars = analyzer
+        let fixed_magic = match max_rules {
+            Some(_) => &without_rules,
+            None => &layout.magic,
+        };
+        let fixed_swaps = match max_swaps {
+            Some(_) => AdaptiveSwaps::new(),
+            None => layout.adaptive.as_ref().clone(),
+        };
+        let fixed_rules = Rules {
+            magic: fixed_magic
+                .iter()
+                .map(|key| {
+                    let mut outputs = vec![None; len];
+                    for (&from, &to) in &key.rules {
+                        if let (from @ 1.., to @ 1..) = (mapping.get_u(from), mapping.get_u(to)) {
+                            outputs[from as usize] = Some(to);
+                        }
+                    }
+                    outputs.into()
+                })
+                .collect(),
+            swapped: KeyTable::new(&mapping, &[], &fixed_swaps),
+            swaps: Vec::new(),
+        };
+        let unchanged = KeyTable::unchanged(mapping.len());
+        let mut fixed_moves =
+            unchanged.moves_to(&KeyTable::new(&mapping, fixed_magic, &fixed_swaps));
+        // Others aren't in the corpus
+        fixed_moves.retain(|m| (m.pair.0 as usize) < len && (m.pair.1 as usize) < len);
+
+        let analyzer = analyzer.with_key_table(
+            &context_counts,
+            mapping,
+            &unchanged,
+            &without_rules,
+            &Default::default(),
+        );
+
+        let mut layout_chars = analyzer
             .fast_layout(layout, &[])
             .keys
             .iter()
             .copied()
             .filter(|c| *c != 0)
             .collect::<Vec<_>>();
-        chars.sort_unstable();
-        if let Some(repeated) = chars.windows(2).find(|c| c[0] == c[1]) {
+        layout_chars.sort_unstable();
+        if let Some(repeated) = layout_chars.windows(2).find(|c| c[0] == c[1]) {
             let c = analyzer.mapping.get_c(repeated[0]);
             return Err(OxeylyzerError::RepeatedKey(c));
         }
+
+        // Fixed rules can be about characters that aren't on the layout
+        let mut chars = layout_chars.clone();
+        chars.extend(fixed_moves.iter().flat_map(|m| [m.pair.0, m.pair.1]));
+        chars.sort_unstable();
+        chars.dedup();
 
         let fingers = NO_FINGER + 1;
         let trigram_scores = (0..fingers.pow(3))
@@ -107,9 +177,9 @@ impl MagicSearch {
         let index = RuleIndex::new(&context_counts, chars.into())?;
         let counts = |a: u8, b: u8| data.pair_counts(a as usize * data.len() + b as usize);
         let key_pairs = index
-            .layout_chars
+            .chars
             .iter()
-            .flat_map(|&a| index.layout_chars.iter().map(move |&b| (a, b)))
+            .flat_map(|&a| index.chars.iter().map(move |&b| (a, b)))
             .map(|(a, b)| {
                 let (after, before) = (counts(a, b), counts(b, a));
                 std::array::from_fn(|i| if i < 4 { after[i] } else { before[i - 4] } as i32)
@@ -122,11 +192,19 @@ impl MagicSearch {
             data,
             analyzer,
             trigram_scores,
+            layout_chars: layout_chars.into(),
+            fixed_rules,
+            fixed_moves,
             max_rules,
+            max_swaps,
             swaps_per_update: DEFAULT_SWAPS_PER_UPDATE,
             min_rule_usage: DEFAULT_MIN_RULE_USAGE,
+            min_swap_usage: DEFAULT_MIN_SWAP_USAGE,
             perturb_swaps: TUNED_PERTURB_SWAPS,
-            rounds: DEFAULT_ROUNDS,
+            rounds: match max_swaps {
+                Some(_) => DEFAULT_ROUNDS_WITH_SWAPS,
+                None => DEFAULT_ROUNDS,
+            },
         })
     }
 
@@ -300,6 +378,68 @@ struct RuleChange {
     to: Option<u8>,
 }
 
+/// Two keys that trade places after a character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Swap {
+    after: u8,
+    keys: [u8; 2],
+}
+
+impl Swap {
+    fn overlaps(&self, other: &Self) -> bool {
+        self.after == other.after && self.keys.iter().any(|key| other.keys.contains(key))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Change {
+    Rule(RuleChange),
+    AddSwap(Swap),
+    RemoveSwap(Swap),
+}
+
+/// The magic rules and adaptive swaps of a layout.
+#[derive(Clone)]
+struct Rules {
+    /// The output of each magic key after each character.
+    magic: Box<[Box<[Option<u8>]>]>,
+    /// The key that types each character after each other one if there were no magic keys.
+    swapped: KeyTable,
+    /// The swaps that were found by searching.
+    swaps: Vec<Swap>,
+}
+
+impl Rules {
+    fn apply(&mut self, change: Change) {
+        match change {
+            Change::Rule(RuleChange { key, from, to }) => self.magic[key][from as usize] = to,
+            Change::AddSwap(swap) => {
+                let Swap {
+                    after,
+                    keys: [a, b],
+                } = swap;
+                self.swapped.set((after, a), b);
+                self.swapped.set((after, b), a);
+                self.swaps.push(swap);
+            }
+            Change::RemoveSwap(swap) => {
+                for key in swap.keys {
+                    self.swapped.set((swap.after, key), key);
+                }
+                self.swaps.retain(|other| *other != swap);
+            }
+        }
+    }
+
+    fn non_repeat_rules(&self) -> usize {
+        let rules = self.magic.iter().flat_map(|rules| (0u8..).zip(rules));
+
+        rules
+            .filter(|(from, to)| to.is_some_and(|to| to != *from))
+            .count()
+    }
+}
+
 /// A pair of characters of which the second will be typed with a different key.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Move {
@@ -316,7 +456,7 @@ impl Move {
     }
 }
 
-/// Up to two changes, with up to two moves each.
+/// The moves of up to two changes, with up to two moves each.
 #[derive(Default)]
 struct Moves {
     moves: [Move; 4],
@@ -350,7 +490,8 @@ struct Neighbor {
 /// The arrangement and rules of a [`State`] at some point.
 struct Saved {
     arrangement: Arrangement,
-    rules: Box<[Box<[Option<u8>]>]>,
+    rules: Rules,
+    keys: KeyTable,
 }
 
 /// Memory to reuse between calls of [`State::trigram_gain`].
@@ -359,6 +500,7 @@ struct GainScratch {
     changed: Vec<u32>,
     selected: Vec<TrigramCount>,
     not_selected: Vec<TrigramCount>,
+    previous_keys: Vec<u8>,
 }
 
 /// A layout and its rules, with everything that depends on them.
@@ -376,15 +518,21 @@ struct State<'a> {
     pairs_with_key: Box<[BothWays]>,
     /// How often each pair of keys occurs together, by [`RuleIndex::number`].
     key_pairs: Box<[BothWays]>,
+    rules: Rules,
+    /// The key that types each character after each other one, because of `rules`.
     keys: KeyTable,
-    /// The output of each magic key after each character.
-    rules: Box<[Box<[Option<u8>]>]>,
-    /// The rules that type each character, as what they come after and the magic key.
-    rules_to: Box<[Vec<(u8, u8)>]>,
+    /// The character that each key types after each other one, or [`UNUSED`].
+    key_outputs: KeyTable,
+    /// When each character is not typed with its own key, as what it comes after and the key.
+    moved_from: Box<[Vec<(u8, u8)>]>,
+    /// The pairs of which the second character is typed with each key that isn't its own.
+    moved_to: Box<[Vec<Pair>]>,
     /// The characters that rules can start with, and the ones they can type.
     rule_chars: [Arc<[u8]>; 2],
     /// The characters worth trying after each character, a subset of `rule_chars`.
     outputs: Box<[Arc<[u8]>]>,
+    /// The swaps worth trying.
+    possible_swaps: Arc<[Swap]>,
 
     /// The key positions for which no rule change improves the score, with the current rules.
     settled: Option<Box<[u8]>>,
@@ -402,10 +550,10 @@ impl<'a> State<'a> {
         let analyzer = &search.analyzer;
         let len = analyzer.data.len();
         let from = search
-            .index
             .layout_chars
             .iter()
             .copied()
+            .filter(|&u| (u as usize) < search.index.len())
             .filter(|&u| can_be_in_rule(analyzer.mapping.get_c(u)))
             .collect::<Arc<[_]>>();
         let to = from
@@ -425,9 +573,12 @@ impl<'a> State<'a> {
             frequent: Frequent::default(),
             pairs_with_key: search.index.pairs_with_char.clone(),
             key_pairs: search.key_pairs.clone(),
-            keys: KeyTable::new(&analyzer.mapping, &[], &Default::default()),
-            rules: vec![vec![None; search.index.len()].into(); analyzer.magic().len()].into(),
-            rules_to: vec![Vec::new(); len].into(),
+            rules: search.fixed_rules.clone(),
+            keys: KeyTable::unchanged(len),
+            key_outputs: KeyTable::unchanged(len),
+            moved_from: vec![Vec::new(); len].into(),
+            moved_to: vec![Vec::new(); len].into(),
+            possible_swaps: Arc::new([]),
             outputs: vec![Arc::new([]) as Arc<[u8]>; len].into(),
             rule_chars: [from, to],
             settled: None,
@@ -438,15 +589,48 @@ impl<'a> State<'a> {
             fingers: vec![NO_FINGER as u8; len].into(),
             layout,
         };
+        // Magic keys don't type anything without rules
+        for previous in 0..len as u8 {
+            for key in search.index.len()..len {
+                state.key_outputs.set((previous, key as u8), UNUSED);
+            }
+        }
         state.find_frequent_trigrams();
-        state.set_min_rule_usage(search.min_rule_usage);
+        state.set_min_usage(search.min_rule_usage, search.min_swap_usage);
+
+        if !search.fixed_moves.is_empty() {
+            state.apply_moves(&search.fixed_moves);
+            state.update_table();
+        }
         state
     }
 
-    fn set_min_rule_usage(&mut self, min_usage: f64) {
-        let needed = (min_usage * self.data.char_total as f64) as i64;
+    fn set_min_usage(&mut self, min_rule_usage: f64, min_swap_usage: f64) {
+        let needed = |usage: f64| (usage * self.data.char_total as f64) as i64;
         let context_counts = &self.search.index.context_counts;
 
+        if self.search.max_swaps.is_some() {
+            // Swapping keys that are never used there doesn't do anything
+            let needed = needed(min_swap_usage).max(1);
+            let [from, to] = &self.rule_chars;
+            let mut possible_swaps = Vec::new();
+
+            for &after in from.iter() {
+                for (i, &b) in to.iter().enumerate() {
+                    for &a in &to[..i] {
+                        if context_counts.pair((after, a)) + context_counts.pair((after, b))
+                            >= needed
+                        {
+                            let keys = [a, b];
+                            possible_swaps.push(Swap { after, keys });
+                        }
+                    }
+                }
+            }
+            self.possible_swaps = possible_swaps.into();
+        }
+
+        let needed = needed(min_rule_usage);
         for &from in self.rule_chars[0].iter() {
             let outputs = self.rule_chars[1].iter().copied();
             self.outputs[from as usize] = outputs
@@ -456,8 +640,9 @@ impl<'a> State<'a> {
     }
 
     fn try_all_rules(&mut self) {
-        if self.search.min_rule_usage > 0.0 {
-            self.set_min_rule_usage(0.0);
+        let has_swaps = self.search.max_swaps.is_some();
+        if self.search.min_rule_usage > 0.0 || (has_swaps && self.search.min_swap_usage > 0.0) {
+            self.set_min_usage(0.0, 0.0);
             self.settled = None;
         }
     }
@@ -470,33 +655,19 @@ impl<'a> State<'a> {
         Saved {
             arrangement: self.arrangement.clone(),
             rules: self.rules.clone(),
+            keys: self.keys.clone(),
         }
     }
 
     fn restore(&mut self, saved: &Saved) {
-        let mut any_changed = false;
-
-        // Two magic keys can't have the same rule, not even in between. A rule can have moved from
-        // one to the other, so first remove the ones that shouldn't be there.
-        for is_removal in [true, false] {
-            for (key, rules) in saved.rules.iter().enumerate() {
-                for (from, &to) in (0u8..).zip(rules) {
-                    let current = self.rules[key][from as usize];
-                    if current == to || current.is_some() != is_removal {
-                        continue;
-                    }
-
-                    let to = to.filter(|_| !is_removal);
-                    self.apply(&[RuleChange { key, from, to }]);
-                    any_changed = true;
-                }
-            }
-        }
+        let moves = self.keys.moves_to(&saved.keys);
 
         self.arrangement.clone_from(&saved.arrangement);
+        self.rules.clone_from(&saved.rules);
         // Climbing always ends with rules that can't be improved
         self.settled = Some(self.arrangement.keys().into());
-        if any_changed {
+        if !moves.is_empty() {
+            self.apply_moves(&moves);
             self.update_table();
         }
     }
@@ -510,20 +681,34 @@ impl<'a> State<'a> {
         let mapping = &self.search.analyzer.mapping;
 
         self.table.write_keys(&self.arrangement, &mut self.layout);
-        self.layout.magic = self
-            .search
-            .analyzer
-            .magic()
-            .iter()
-            .zip(&self.rules)
-            .map(|(key, rules)| MagicKey {
-                label: key.label.clone(),
-                rules: (0u8..)
-                    .zip(rules)
-                    .filter_map(|(from, to)| Some((mapping.get_c(from), mapping.get_c((*to)?))))
-                    .collect(),
-            })
-            .collect();
+        if self.search.max_rules.is_some() {
+            self.layout.magic = self
+                .search
+                .analyzer
+                .magic()
+                .iter()
+                .zip(&self.rules.magic)
+                .map(|(key, rules)| MagicKey {
+                    label: key.label.clone(),
+                    rules: (0u8..)
+                        .zip(rules)
+                        .filter_map(|(from, to)| Some((mapping.get_c(from), mapping.get_c((*to)?))))
+                        .collect(),
+                })
+                .collect();
+        }
+
+        if self.search.max_swaps.is_some() {
+            let mut adaptive = AdaptiveSwaps::new();
+            for Swap { after, keys } in &self.rules.swaps {
+                let mut keys = keys.map(|key| mapping.get_c(key));
+                keys.sort_unstable();
+                let swaps = adaptive.entry(mapping.get_c(*after)).or_default();
+                swaps.push(keys.to_vec());
+                swaps.sort_unstable();
+            }
+            self.layout.adaptive = Arc::new(adaptive);
+        }
     }
 
     fn perturb(&mut self, swaps: &[PosPair], amount: usize, rng: &mut WyRand) {
@@ -574,7 +759,7 @@ impl<'a> State<'a> {
         true
     }
 
-    /// Changes rules until the rules can't be improved by changing a single one. Returns whether
+    /// Changes rules and swaps until none can be improved by changing a single one. Returns whether
     /// anything changed.
     fn update_rules(&mut self) -> bool {
         if self.settled.as_deref() == Some(self.arrangement.keys()) {
@@ -584,26 +769,7 @@ impl<'a> State<'a> {
         self.measure_distances();
         let mut any_changed = false;
 
-        loop {
-            // Start with the rules that help the most, so those get the limited amount of slots.
-            let mut improvements = self
-                .rule_slots()
-                .filter_map(|(key, from)| self.best_change(key, from))
-                .collect::<Vec<_>>();
-            improvements.sort_by_key(|(gain, _)| std::cmp::Reverse(*gain));
-
-            let mut changed = false;
-            for (_, RuleChange { key, from, .. }) in improvements {
-                // The changes before this one can have made it better or worse
-                if let Some((_, change)) = self.best_change(key, from) {
-                    self.apply(&[change]);
-                    changed = true;
-                }
-            }
-
-            if !changed && !self.replace_rule() {
-                break;
-            }
+        while self.improve_rules() || self.replace_rule() || self.improve_swaps() {
             any_changed = true;
         }
 
@@ -614,29 +780,124 @@ impl<'a> State<'a> {
         any_changed
     }
 
+    /// Tries to improve what every magic key does after each character. Returns whether anything
+    /// changed.
+    fn improve_rules(&mut self) -> bool {
+        // Start with the rules that help the most, so those get the limited amount of slots.
+        let mut improvements = self
+            .rule_slots()
+            .filter_map(|(key, from)| self.best_change(key, from))
+            .collect::<Vec<_>>();
+        improvements.sort_by_key(|(gain, _)| std::cmp::Reverse(*gain));
+
+        let mut changed = false;
+        for (_, RuleChange { key, from, .. }) in improvements {
+            // The changes before this one can have made it better or worse
+            if let Some((_, change)) = self.best_change(key, from) {
+                self.apply(&[Change::Rule(change)]);
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    /// Tries to remove, add and replace adaptive swaps. Returns whether anything changed.
+    fn improve_swaps(&mut self) -> bool {
+        let Some(max_swaps) = self.search.max_swaps else {
+            return false;
+        };
+        let mut changed = false;
+
+        for swap in self.rules.swaps.clone() {
+            let removal = [Change::RemoveSwap(swap)];
+            if self.gain(&removal) > 0 {
+                self.apply(&removal);
+                changed = true;
+            }
+        }
+
+        if self.rules.swaps.len() < max_swaps {
+            let mut improvements = Vec::new();
+            for i in 0..self.possible_swaps.len() {
+                let swap = self.possible_swaps[i];
+                if self.can_add(&swap) {
+                    let gain = self.gain(&[Change::AddSwap(swap)]);
+                    if gain > 0 {
+                        improvements.push((gain, swap));
+                    }
+                }
+            }
+            improvements.sort_by_key(|(gain, _)| std::cmp::Reverse(*gain));
+
+            for (_, swap) in improvements {
+                let addition = [Change::AddSwap(swap)];
+                if self.rules.swaps.len() < max_swaps
+                    && self.can_add(&swap)
+                    && self.gain(&addition) > 0
+                {
+                    self.apply(&addition);
+                    changed = true;
+                }
+            }
+        }
+
+        changed || self.replace_swap()
+    }
+
+    /// Tries every swap in the place of each current one. Returns whether that improved the score.
+    fn replace_swap(&mut self) -> bool {
+        let mut best = (0, None);
+
+        for swap in self.rules.swaps.clone() {
+            let removal = [Change::RemoveSwap(swap)];
+            let loss = self.gain(&removal);
+
+            self.apply(&removal);
+            for i in 0..self.possible_swaps.len() {
+                let new = self.possible_swaps[i];
+                if new != swap && self.can_add(&new) {
+                    let gain = loss + self.gain(&[Change::AddSwap(new)]);
+                    if gain > best.0 {
+                        best = (gain, Some((swap, new)));
+                    }
+                }
+            }
+            self.apply(&[Change::AddSwap(swap)]);
+        }
+
+        let Some((old, new)) = best.1 else {
+            return false;
+        };
+        self.apply(&[Change::RemoveSwap(old)]);
+        self.apply(&[Change::AddSwap(new)]);
+        true
+    }
+
+    fn can_add(&self, swap: &Swap) -> bool {
+        !self.rules.swaps.iter().any(|other| other.overlaps(swap))
+    }
+
     /// Every magic key with every character that a rule can start with.
     fn rule_slots(&self) -> impl Iterator<Item = (usize, u8)> + use<> {
         let from = self.rule_chars[0].clone();
 
-        (0..self.rules.len()).flat_map(move |key| {
+        let magic_keys = match self.search.max_rules {
+            Some(_) => self.rules.magic.len(),
+            None => 0,
+        };
+        (0..magic_keys).flat_map(move |key| {
             let from = from.clone();
             (0..from.len()).map(move |i| (key, from[i]))
         })
     }
 
-    fn non_repeat_rules(&self) -> usize {
-        let rules = self.rules.iter().flat_map(|rules| (0u8..).zip(rules));
-
-        rules
-            .filter(|(from, to)| to.is_some_and(|to| to != *from))
-            .count()
-    }
-
     /// The best thing for a magic key to do after `from`, if that improves the score.
     fn best_change(&mut self, key: usize, from: u8) -> Option<(i64, RuleChange)> {
-        let current = self.rules[key][from as usize];
+        let current = self.rules.magic[key][from as usize];
         let uses_slot = current.is_some_and(|to| to != from);
-        let slot_available = uses_slot || self.non_repeat_rules() < self.search.max_rules;
+        let max_rules = self.search.max_rules.unwrap_or(0);
+        let slot_available = uses_slot || self.rules.non_repeat_rules() < max_rules;
         let mut best = None;
 
         for to in self.outputs(from).map(Some).chain([None]) {
@@ -649,7 +910,7 @@ impl<'a> State<'a> {
                 continue;
             }
 
-            let gain = self.gain(&[change]);
+            let gain = self.gain(&[Change::Rule(change)]);
             if gain > best.map_or(0, |(gain, _)| gain) {
                 best = Some((gain, change));
             }
@@ -668,6 +929,7 @@ impl<'a> State<'a> {
         to.is_none()
             || self
                 .rules
+                .magic
                 .iter()
                 .enumerate()
                 .all(|(k, rules)| k == key || rules[from as usize] != to)
@@ -676,23 +938,26 @@ impl<'a> State<'a> {
     /// Once all rules are in use, tries to replace one of them by a better one for a different
     /// character. Returns whether that improved the score.
     fn replace_rule(&mut self) -> bool {
-        if self.non_repeat_rules() < self.search.max_rules {
+        let Some(max_rules) = self.search.max_rules else {
+            return false;
+        };
+        if self.rules.non_repeat_rules() < max_rules {
             return false;
         }
 
         let slots = self.rule_slots().collect::<Vec<_>>();
         let (used, unused) = slots.into_iter().partition::<Vec<_>, _>(|&(key, from)| {
-            self.rules[key][from as usize].is_some_and(|to| to != from)
+            self.rules.magic[key][from as usize].is_some_and(|to| to != from)
         });
 
         let mut removals = used
             .into_iter()
             .map(|(key, from)| {
-                let removal = RuleChange {
+                let removal = Change::Rule(RuleChange {
                     key,
                     from,
                     to: None,
-                };
+                });
                 (self.gain(&[removal]), removal)
             })
             .collect::<Vec<_>>();
@@ -707,6 +972,7 @@ impl<'a> State<'a> {
             for to in self.outputs(from).filter(|to| *to != from).map(Some) {
                 let addition = RuleChange { key, from, to };
                 if self.is_unambiguous(addition) {
+                    let addition = Change::Rule(addition);
                     let gain = self.gain(&[addition]);
                     if gain + best_removal > 0 {
                         additions.push((gain, addition));
@@ -779,29 +1045,67 @@ impl<'a> State<'a> {
         self.group_frequent_trigrams();
     }
 
-    /// Lists the pairs that these changes affect.
-    fn moves(&self, changes: &[RuleChange]) -> Moves {
+    /// Lists the pairs that are typed with a different key after these changes.
+    fn moves(&self, changes: &[Change]) -> Moves {
         let mut moves = Moves::default();
 
-        for &RuleChange { key, from, to } in changes {
-            let magic_key = self.magic_key(key);
-            if let Some(previous) = self.rules[key][from as usize] {
-                moves.push(Move {
-                    pair: (from, previous),
-                    old_key: magic_key,
-                    new_key: previous,
-                });
-            }
-            if let Some(to) = to {
-                moves.push(Move {
-                    pair: (from, to),
-                    old_key: to,
-                    new_key: magic_key,
-                });
+        for change in changes {
+            let pairs = match *change {
+                Change::Rule(RuleChange { key, from, to }) => {
+                    [self.rules.magic[key][from as usize], to].map(|to| Some((from, to?)))
+                }
+                Change::AddSwap(Swap { after, keys })
+                | Change::RemoveSwap(Swap { after, keys }) => keys.map(|key| Some((after, key))),
+            };
+
+            for pair in pairs.into_iter().flatten() {
+                let old_key = self.keys.get(pair.0, pair.1);
+                let new_key = self.key_after(pair, changes);
+                if old_key != new_key && !moves.iter().any(|m| m.pair == pair) {
+                    moves.push(Move {
+                        pair,
+                        old_key,
+                        new_key,
+                    });
+                }
             }
         }
 
         moves
+    }
+
+    /// The key for a pair of characters after applying these changes.
+    fn key_after(&self, (from, to): Pair, changes: &[Change]) -> u8 {
+        for (key, rules) in self.rules.magic.iter().enumerate() {
+            let changed = changes.iter().rev().find_map(|change| match change {
+                Change::Rule(rule) if (rule.key, rule.from) == (key, from) => Some(rule.to),
+                _ => None,
+            });
+            if changed.unwrap_or(rules[from as usize]) == Some(to) {
+                return self.magic_key(key);
+            }
+        }
+
+        let mut key = self.rules.swapped.get(from, to);
+        for change in changes {
+            match *change {
+                Change::AddSwap(Swap {
+                    after,
+                    keys: [a, b],
+                }) if after == from => {
+                    key = match to {
+                        to if to == a => b,
+                        to if to == b => a,
+                        _ => key,
+                    }
+                }
+                Change::RemoveSwap(swap) if swap.after == from && swap.keys.contains(&to) => {
+                    key = to
+                }
+                _ => {}
+            }
+        }
+        key
     }
 
     #[inline]
@@ -815,21 +1119,15 @@ impl<'a> State<'a> {
     /// Every pair of characters in `changes` moves from one key to another. An n-gram of keys is
     /// affected if it has one of those keys in it, and how much its count changes only depends on
     /// how often the pair occurs next to the characters that the other keys stand for there.
-    fn gain(&mut self, changes: &[RuleChange]) -> i64 {
+    fn gain(&mut self, changes: &[Change]) -> i64 {
         let moves = self.moves(changes);
-        let shares_new_key = moves
-            .iter()
-            .enumerate()
-            .any(|(i, a)| moves[..i].iter().any(|b| a.new_key == b.new_key));
+        if moves.is_empty() {
+            return 0;
+        }
 
-        let trigram_gain = match shares_new_key {
-            false => self.trigram_gain(&moves),
-            true => None,
-        };
-
-        match trigram_gain {
+        match self.trigram_gain(&moves) {
             Some(gain) => gain + self.pair_gain(&moves),
-            None => self.gain_from_counts(changes),
+            None => self.gain_from_counts(&moves),
         }
     }
 
@@ -956,6 +1254,7 @@ impl<'a> State<'a> {
             changed,
             selected: now_selected,
             not_selected,
+            previous_keys,
         } = scratch;
         // Trigrams that are less frequent than this don't matter when they only become less frequent
         let needed = sorted
@@ -991,12 +1290,9 @@ impl<'a> State<'a> {
         };
 
         // Frequent trigrams. For the second and third place, the first of the pair has to be typed
-        // by the key before it, which is either that character or a magic key.
+        // by the key before it.
         let is_moved = |key: u8| moves.iter().any(|m| m.old_key == key || m.new_key == key);
         let is_new = |key: u8| moves.iter().any(|m| m.new_key == key);
-        let magic_keys = (0..self.rules.len()).map(|i| self.magic_key(i));
-        let is_before_moved =
-            |key: u8| key as usize >= index.len() || moves.iter().any(|m| m.pair.0 == key);
 
         for_each_moved(moves, |key| {
             let key_is_new = is_new(key);
@@ -1014,15 +1310,15 @@ impl<'a> State<'a> {
             }
         });
 
-        let mut previous_keys = [0; 12];
-        let mut previous_amount = 0;
-        for key in moves.iter().map(|m| m.pair.0).chain(magic_keys.clone()) {
-            if !previous_keys[..previous_amount].contains(&key) {
-                previous_keys[previous_amount] = key;
-                previous_amount += 1;
+        previous_keys.clear();
+        for m in moves {
+            for key in self.typing_keys(m.pair.0) {
+                if !previous_keys.contains(&key) {
+                    previous_keys.push(key);
+                }
             }
         }
-        for &previous in &previous_keys[..previous_amount] {
+        for &previous in previous_keys.iter() {
             for_each_moved(moves, |key| {
                 let pair = previous as usize * len + key as usize;
 
@@ -1033,7 +1329,7 @@ impl<'a> State<'a> {
                 }
                 if !is_moved(previous) {
                     for t in self.frequent.by_start.get(pair..pair + 1) {
-                        if !(is_moved(t.keys[2]) && is_before_moved(key)) {
+                        if !(is_moved(t.keys[2]) && previous_keys.contains(&key)) {
                             visit(t, self.count_change(t.keys, moves));
                         }
                     }
@@ -1041,12 +1337,17 @@ impl<'a> State<'a> {
             });
         }
 
-        // Trigrams that aren't frequent now, but could be with one of the pairs added
+        // Trigrams that aren't frequent now, but could be with one of the pairs added. If pairs move
+        // to the same key, they can add to the same place.
+        let same_key = |m: &Move| moves.iter().filter(|n| n.new_key == m.new_key).count();
+        let bound = bound / moves.iter().map(same_key).max().unwrap_or(1) as i64;
+        let bound = bound.max(1);
+
         let mut added = Vec::new();
         let mut add = |keys: [u8; 3]| {
             let i = trigram_index(keys, len);
             let count = self.data.trigrams[i];
-            if count < bound && !added.contains(&i) {
+            if count < self.frequent.bound && !added.contains(&i) {
                 added.push(i);
                 let t = KeyTrigram {
                     keys,
@@ -1062,8 +1363,15 @@ impl<'a> State<'a> {
             let moved = moves.iter().find(|m| m.pair == pair);
             moved.map_or_else(|| self.keys.get(pair.0, pair.1), |m| m.new_key)
         };
+        let new_typing_keys = |c: u8| {
+            let moved = moves.iter().filter(move |m| m.pair.1 == c);
+            self.typing_keys(c).chain(moved.map(|m| m.new_key))
+        };
         for m in moves {
             let (p, o) = m.pair;
+            if index.context_counts.pair(m.pair) < bound {
+                continue;
+            }
 
             for &([_, _, b, c], count) in index.skipgrams[0][0].get(m.pair) {
                 if count < bound {
@@ -1077,7 +1385,7 @@ impl<'a> State<'a> {
                 if count < bound {
                     break;
                 }
-                for first in magic_keys.clone().chain([p]) {
+                for first in new_typing_keys(p) {
                     add([first, m.new_key, new_key((o, c))]);
                 }
             }
@@ -1085,13 +1393,15 @@ impl<'a> State<'a> {
                 if count < bound {
                     break;
                 }
-                for first in magic_keys.clone().chain([a]) {
+                for first in new_typing_keys(a) {
                     add([first, new_key((a, p)), m.new_key]);
                 }
             }
-            // These can come from several pairs that are all below the bound
-            for first in magic_keys.clone() {
-                for second in magic_keys.clone().chain([p]) {
+            // Keys that type multiple characters can add up while each of those is below the bound
+            let with_multiple =
+                (0..len as u8).filter(|key| !self.moved_to[*key as usize].is_empty());
+            for first in with_multiple.chain(moves.iter().map(|m| m.new_key)) {
+                for second in new_typing_keys(p) {
                     add([first, second, m.new_key]);
                 }
             }
@@ -1175,23 +1485,29 @@ impl<'a> State<'a> {
     /// The character that `key` types after `previous`, if it's used there at all.
     #[inline]
     fn output(&self, previous: u8, key: u8) -> Option<u8> {
-        match (key as usize).checked_sub(self.search.index.len()) {
-            Some(magic) => self.rules[magic][previous as usize],
-            None => (self.keys.get(previous, key) == key).then_some(key),
+        match self.key_outputs.get(previous, key) {
+            UNUSED => None,
+            c => Some(c),
         }
+    }
+
+    /// All keys that type this character after some other one.
+    fn typing_keys(&self, c: u8) -> impl Iterator<Item = u8> {
+        let moved = self.moved_from[c as usize].iter();
+        std::iter::once(c).chain(moved.map(|(_, key)| *key))
     }
 
     /// How often `[u, v, w]` occurs with `u` being typed with `key`.
     fn count_after_key(&self, key: u8, u: u8, v: u8, w: u8) -> i64 {
         let index = &self.search.index;
-        let rules = self.rules_to[u as usize].iter();
+        let moved = self.moved_from[u as usize].iter();
 
         if key == u {
-            let with_magic = rules.map(|&(p, _)| index.window((p, u), v, w)).sum::<i64>();
-            index.trigram([u, v, w]) - with_magic
+            let with_other_keys = moved.map(|&(p, _)| index.window((p, u), v, w)).sum::<i64>();
+            index.trigram([u, v, w]) - with_other_keys
         } else {
-            rules
-                .filter(|(_, magic)| *magic == key)
+            moved
+                .filter(|(_, other)| *other == key)
                 .map(|&(p, _)| index.window((p, u), v, w))
                 .sum()
         }
@@ -1287,29 +1603,34 @@ impl<'a> State<'a> {
     /// that with `x`.
     fn count_before_pair(&self, x: u8, y: u8, (p, o): Pair) -> i64 {
         let index = &self.search.index;
-        let first_magic = index.len();
-        let types_p = |a: u8| self.output(a, y) == Some(p);
+        let with_own_key = match (x as usize) < index.len() && self.keys.get(x, p) == y {
+            true => self.count_after_key(x, x, p, o),
+            false => 0,
+        };
+        let with_others = self.moved_to[x as usize]
+            .iter()
+            .filter(|(_, a)| self.keys.get(*a, p) == y)
+            .map(|&pair| index.window(pair, p, o))
+            .sum::<i64>();
 
-        if (x as usize) < first_magic {
-            return match types_p(x) {
-                true => self.count_after_key(x, x, p, o),
-                false => 0,
-            };
-        }
-
-        let rules = (0u8..).zip(&self.rules[x as usize - first_magic]);
-        rules
-            .filter_map(|(previous, a)| Some((previous, (*a)?)))
-            .filter(|(_, a)| types_p(*a))
-            .map(|pair| index.window(pair, p, o))
-            .sum()
+        with_own_key + with_others
     }
 
     /// Changes rules, and updates the counts.
-    fn apply(&mut self, changes: &[RuleChange]) {
+    fn apply(&mut self, changes: &[Change]) {
+        let moves = self.moves(changes);
+        self.apply_moves(&moves);
+
+        for &change in changes {
+            self.rules.apply(change);
+        }
+    }
+
+    /// Types pairs with different keys, and updates the counts.
+    fn apply_moves(&mut self, moves: &[Move]) {
         let index = &self.search.index;
         let size = index.size();
-        for m in self.moves(changes).iter() {
+        for m in moves {
             let together = &index.pairs_together[index.pair_number(m.pair) * size * size..];
             let (old, new) = (index.number(m.old_key), index.number(m.new_key));
 
@@ -1321,9 +1642,7 @@ impl<'a> State<'a> {
             }
         }
 
-        for &change in changes {
-            self.change_counts(change);
-        }
+        self.change_counts(moves);
 
         let len = self.data.len();
         for &(c, count) in &self.changes.chars {
@@ -1461,34 +1780,31 @@ impl<'a> State<'a> {
             .update_counts(&self.data, trigrams, &mut self.arrangement);
     }
 
-    fn set_rule(&mut self, RuleChange { key, from, to }: RuleChange) {
-        let previous = std::mem::replace(&mut self.rules[key][from as usize], to);
-        let magic_key = self.magic_key(key);
+    fn set_key(&mut self, pair: Pair, key: u8) {
+        let (previous, c) = pair;
+        let old_key = self.keys.get(previous, c);
 
-        if let Some(previous) = previous {
-            self.keys.set((from, previous), previous);
-            self.rules_to[previous as usize].retain(|rule| *rule != (from, magic_key));
+        if self.key_outputs.get(previous, old_key) == c {
+            self.key_outputs.set((previous, old_key), UNUSED);
         }
-        if let Some(to) = to {
-            self.keys.set((from, to), magic_key);
-            self.rules_to[to as usize].push((from, magic_key));
+        self.key_outputs.set((previous, key), c);
+        self.keys.set(pair, key);
+
+        if old_key != c {
+            self.moved_from[c as usize].retain(|moved| *moved != (previous, old_key));
+            self.moved_to[old_key as usize].retain(|moved| *moved != pair);
+        }
+        if key != c {
+            self.moved_from[c as usize].push((previous, key));
+            self.moved_to[key as usize].push(pair);
         }
     }
 
-    /// Changes a rule and adds the effect on the counts to [`Self::changes`].
-    fn change_counts(&mut self, change: RuleChange) {
-        let previous = self.rules[change.key][change.from as usize];
-        let pairs = [previous, change.to]
-            .into_iter()
-            .flatten()
-            .map(|to| (change.from, to));
-
-        for (i, pair) in pairs.enumerate() {
-            // When one rule replaces another, first remove the old one
-            let to = change.to.filter(|_| i == 1 || previous.is_none());
-            let before = self.keys.get(pair.0, pair.1);
-            self.set_rule(RuleChange { to, ..change });
-            self.move_pair(pair, before);
+    /// Changes keys and adds the effect on the counts to [`Self::changes`].
+    fn change_counts(&mut self, moves: &[Move]) {
+        for m in moves {
+            self.set_key(m.pair, m.new_key);
+            self.move_pair(m.pair, m.old_key);
         }
     }
 
@@ -1554,19 +1870,9 @@ impl<'a> State<'a> {
     }
 
     /// The same as [`Self::gain`], by applying the changes to the counts and scoring what's
-    /// different. Much slower, but supports any combination of changes.
-    fn gain_from_counts(&mut self, changes: &[RuleChange]) -> i64 {
-        let previous = changes
-            .iter()
-            .map(|&change| {
-                let previous = self.rules[change.key][change.from as usize];
-                self.change_counts(change);
-                RuleChange {
-                    to: previous,
-                    ..change
-                }
-            })
-            .collect::<Vec<_>>();
+    /// different. Much slower, but it doesn't matter how many trigrams change.
+    fn gain_from_counts(&mut self, moves: &[Move]) -> i64 {
+        self.change_counts(moves);
 
         let weights = &self.search.analyzer.config_weights;
         let len = self.data.len();
@@ -1606,12 +1912,27 @@ impl<'a> State<'a> {
         };
         gain += score(Some(&self.changes.trigrams)) - score(None);
 
-        for change in previous.into_iter().rev() {
-            self.set_rule(change);
+        for m in moves.iter().rev() {
+            self.set_key(m.pair, m.old_key);
         }
         self.changes.clear();
 
         gain
+    }
+}
+
+impl KeyTable {
+    /// What has to move to turn this table into the other one.
+    fn moves_to(&self, other: &Self) -> Vec<Move> {
+        let keys = self.keys().iter().zip(other.keys()).enumerate();
+
+        keys.filter(|(_, (old_key, new_key))| old_key != new_key)
+            .map(|(i, (&old_key, &new_key))| Move {
+                pair: ((i / self.len()) as u8, (i % self.len()) as u8),
+                old_key,
+                new_key,
+            })
+            .collect()
     }
 }
 
@@ -1647,14 +1968,34 @@ mod tests {
     use super::*;
     use crate::generate::test_util;
 
-    fn search(max_rules: usize) -> MagicSearch {
-        MagicSearch::new(test_util::magic_analyzer(), &test_util::opal(), max_rules).unwrap()
+    /// Only does one round, so tests don't take too long.
+    fn search(layout: &Layout, max_rules: Option<usize>, max_swaps: Option<usize>) -> MagicSearch {
+        MagicSearch {
+            rounds: 1,
+            ..MagicSearch::new(
+                test_util::monkeyracer_analyzer(),
+                layout,
+                max_rules,
+                max_swaps,
+            )
+            .unwrap()
+        }
+    }
+
+    fn opal_with_two_magic_keys() -> Layout {
+        let mut layout = serde_json::to_value(test_util::opal()).unwrap();
+        layout["layers"]["main"][2] = "q v c m x  l h &two z j".into();
+        serde_json::from_value(layout).unwrap()
     }
 
     fn assert_matches_fresh_analysis(state: &mut State) {
         state.update_layout();
-        let analyzer = &state.search.analyzer;
-        let fresh = analyzer.with_magic(&state.layout.magic).unwrap();
+        let analyzer = test_util::monkeyracer_analyzer();
+        let layout = Layout::from(state.layout.clone());
+        let mut fresh = analyzer
+            .with_rules(&layout.magic, &layout.adaptive)
+            .unwrap();
+        fresh.trigram_precision = state.search.analyzer.trigram_precision;
         let len = fresh.data.len();
 
         assert_eq!(
@@ -1674,51 +2015,79 @@ mod tests {
         assert!(state.data == data);
     }
 
-    fn random_change(state: &State, rng: &mut WyRand) -> RuleChange {
+    fn random_change(state: &State, rng: &mut WyRand) -> Change {
+        let mut pick = |chars: &[u8]| chars[rng.generate_range(0..chars.len())];
+        let [from, to] = &state.rule_chars;
+
         loop {
-            let [from, to] = &state.rule_chars;
-            let change = RuleChange {
-                key: rng.generate_range(0..state.rules.len()),
-                from: from[rng.generate_range(0..from.len())],
-                to: match rng.generate_range(0..4u32) {
-                    0 => None,
-                    _ => Some(to[rng.generate_range(0..to.len())]),
-                },
-            };
-            if state.is_unambiguous(change)
-                && state.rules[change.key][change.from as usize] != change.to
-            {
-                return change;
+            let searches_swaps = state.search.max_swaps.is_some();
+            let searches_rules = state.search.max_rules.is_some();
+
+            match pick(&[0, 1, 2, 3, 4, 5]) {
+                0 if searches_swaps && !state.rules.swaps.is_empty() => {
+                    let i = pick(&[0, 1, 2, 3, 4, 5, 6, 7]) as usize;
+                    let swaps = &state.rules.swaps;
+                    return Change::RemoveSwap(swaps[i % swaps.len()]);
+                }
+                1 | 2 if searches_swaps => {
+                    let swap = Swap {
+                        after: pick(from),
+                        keys: [pick(to), pick(to)],
+                    };
+                    if swap.keys[0] != swap.keys[1] && state.can_add(&swap) {
+                        return Change::AddSwap(swap);
+                    }
+                }
+                3.. if searches_rules => {
+                    let change = RuleChange {
+                        key: pick(&[0, 1, 2, 3]) as usize % state.rules.magic.len(),
+                        from: pick(from),
+                        to: Some(pick(to)).filter(|_| pick(&[0, 1, 2, 3]) != 0),
+                    };
+                    if state.is_unambiguous(change)
+                        && state.rules.magic[change.key][change.from as usize] != change.to
+                    {
+                        return Change::Rule(change);
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    fn check_random_changes(mut search: MagicSearch, layout: &crate::layout::Layout) {
+    /// Whether these can happen at the same time.
+    fn are_compatible(a: &Change, b: &Change) -> bool {
+        match (a, b) {
+            (Change::Rule(a), Change::Rule(b)) => a.from != b.from,
+            (Change::AddSwap(a), Change::AddSwap(b)) => !a.overlaps(b),
+            (Change::RemoveSwap(a), Change::RemoveSwap(b)) => a != b,
+            (Change::AddSwap(_), Change::RemoveSwap(_)) => false,
+            _ => true,
+        }
+    }
+
+    fn check_random_changes(mut search: MagicSearch, layout: &Layout) {
         for trigram_precision in [1000, 20, 0, usize::MAX] {
             search.analyzer.trigram_precision = trigram_precision;
             let layout = search.analyzer.fast_layout(layout, &[]);
             let swaps = layout.possible_swaps.clone();
             let mut state = State::new(&search, layout);
             let mut rng = WyRand::new_seed(trigram_precision as u64);
+            assert_matches_fresh_analysis(&mut state);
 
-            for i in 0..60 {
-                let changes = match i % 3 {
-                    0 => vec![
-                        random_change(&state, &mut rng),
-                        random_change(&state, &mut rng),
-                    ],
-                    _ => vec![random_change(&state, &mut rng)],
+            for i in 0..90 {
+                let first = random_change(&state, &mut rng);
+                let second = random_change(&state, &mut rng);
+                let changes = match i % 3 == 0 && are_compatible(&first, &second) {
+                    true => vec![first, second],
+                    false => vec![first],
                 };
-                if let [a, b] = changes[..]
-                    && (a.from == b.from)
-                {
-                    continue;
-                }
 
                 state.measure_distances();
                 let before = state.score();
                 let gain = state.gain(&changes);
-                assert_eq!(state.gain_from_counts(&changes), gain);
+                let moves = state.moves(&changes);
+                assert_eq!(state.gain_from_counts(&moves), gain, "{changes:?}");
 
                 state.apply(&changes);
                 state.update_table();
@@ -1733,132 +2102,191 @@ mod tests {
         }
     }
 
-    /// Compares every single change, and every replacement of a rule, with the slow version.
+    #[test]
+    fn rule_changes_are_exact() {
+        let opal = test_util::opal();
+        check_random_changes(search(&opal, Some(10), None), &opal);
+    }
+
+    #[test]
+    fn rule_changes_are_exact_with_two_magic_keys() {
+        let layout = opal_with_two_magic_keys();
+        check_random_changes(search(&layout, Some(10), None), &layout);
+    }
+
+    #[test]
+    fn swap_changes_are_exact() {
+        // The magic rules stay the same
+        let opal = test_util::opal_adaptive();
+        check_random_changes(search(&opal, None, Some(4)), &opal);
+
+        // The swaps stay the same
+        check_random_changes(search(&opal, Some(10), None), &opal);
+
+        check_random_changes(search(&opal, Some(10), Some(4)), &opal);
+    }
+
+    #[test]
+    fn swap_and_rule_changes_are_exact_with_two_magic_keys() {
+        let layout = opal_with_two_magic_keys();
+        check_random_changes(search(&layout, Some(10), Some(4)), &layout);
+    }
+
+    /// Compares every single change, and replacing every rule and swap, with the slow version.
     #[test]
     fn all_gains_are_exact() {
         for trigram_precision in [1000, 100] {
-            let mut search = search(6);
+            let mut search = MagicSearch {
+                min_rule_usage: 0.0,
+                min_swap_usage: 0.0,
+                ..search(&test_util::opal(), Some(6), Some(3))
+            };
             search.analyzer.trigram_precision = trigram_precision;
             let layout = search.analyzer.fast_layout(&test_util::opal(), &[]);
             let swaps = layout.possible_swaps.clone();
             let mut state = State::new(&search, layout);
             state.climb(&swaps);
             state.measure_distances();
-            assert_eq!(state.non_repeat_rules(), 6);
+            assert_eq!(state.rules.non_repeat_rules(), 6);
+            assert_eq!(state.rules.swaps.len(), 3);
 
             let slots = state.rule_slots().collect::<Vec<_>>();
-            let removals = slots
+            let removed_rules = slots
                 .iter()
-                .filter(|(key, from)| state.rules[*key][*from as usize].is_some())
+                .filter(|(key, from)| state.rules.magic[*key][*from as usize].is_some())
                 .map(|&(key, from)| RuleChange {
                     key,
                     from,
                     to: None,
                 })
                 .collect::<Vec<_>>();
-            let step = if cfg!(debug_assertions) { 37 } else { 1 };
+            let removed_swaps = state.rules.swaps.clone();
+
             let mut fast = 0;
             let mut total = 0;
-            let mut check = |changes: &[RuleChange]| {
-                total += 1;
+            let mut check = |changes: &[Change]| {
                 let moves = state.moves(changes);
+                total += 1;
                 fast += state.trigram_gain(&moves).is_some() as usize;
-                assert_eq!(state.gain(changes), state.gain_from_counts(changes));
+                let expected = state.gain_from_counts(&moves);
+                assert_eq!(state.gain(changes), expected, "{changes:?}");
             };
 
+            let step = if cfg!(debug_assertions) { 41 } else { 1 };
+            let outputs = search.layout_chars.iter().copied();
+            let outputs = outputs
+                .filter(|c| (*c as usize) < search.index.len())
+                .map(Some)
+                .chain([None])
+                .collect::<Vec<_>>();
             for (i, &(key, from)) in slots.iter().enumerate() {
-                for (j, to) in search_outputs(&search).into_iter().enumerate() {
+                for (j, &to) in outputs.iter().enumerate() {
+                    if (i * 31 + j) % step != 0 {
+                        continue;
+                    }
                     let change = RuleChange { key, from, to };
-                    if (i * 31 + j) % step == 0 {
-                        check(&[change]);
-                        let removal = removals[(i + j) % removals.len()];
-                        if removal.from != from {
-                            check(&[removal, change]);
-                        }
+                    check(&[Change::Rule(change)]);
+                    let removal = removed_rules[(i + j) % removed_rules.len()];
+                    if removal.from != from {
+                        check(&[Change::Rule(removal), Change::Rule(change)]);
                     }
                 }
             }
+
+            let possible_swaps = {
+                let state = State::new(
+                    &search,
+                    search.analyzer.fast_layout(&test_util::opal(), &[]),
+                );
+                state.possible_swaps.clone()
+            };
+            assert!(possible_swaps.len() > 5_000, "{}", possible_swaps.len());
+            for (i, &swap) in possible_swaps.iter().enumerate().step_by(step * 5) {
+                let removal = removed_swaps[i % removed_swaps.len()];
+                if !removed_swaps.iter().any(|other| other.overlaps(&swap)) {
+                    check(&[Change::AddSwap(swap)]);
+                }
+                let overlaps = |other: &&Swap| **other != removal && other.overlaps(&swap);
+                if removal != swap && removed_swaps.iter().find(overlaps).is_none() {
+                    check(&[Change::RemoveSwap(removal), Change::AddSwap(swap)]);
+                }
+            }
+
             assert!(fast * 100 > total * 98, "{fast} of {total}");
         }
     }
 
-    fn search_outputs(search: &MagicSearch) -> Vec<Option<u8>> {
-        let chars = search.index.layout_chars.iter();
-        chars
-            .filter(|c| (**c as usize) < search.index.len())
-            .map(|c| Some(*c))
-            .chain([None])
-            .collect()
-    }
-
-    #[test]
-    fn rule_changes_are_exact() {
-        check_random_changes(search(10), &test_util::opal());
-    }
-
-    #[test]
-    fn rule_changes_are_exact_with_two_magic_keys() {
-        let mut layout = serde_json::to_value(test_util::opal()).unwrap();
-        layout["layers"]["main"][2] = "q v c m x  l h &two z j".into();
-        let layout = serde_json::from_value::<crate::layout::Layout>(layout).unwrap();
-        assert_eq!(layout.magic.len(), 2);
-
-        let analyzer = test_util::magic_analyzer();
-        let search = MagicSearch::new(analyzer, &layout, 10).unwrap();
-        check_random_changes(search, &layout);
-    }
-
     #[test]
     fn restoring_undoes_every_change() {
-        let mut layout = serde_json::to_value(test_util::opal()).unwrap();
-        layout["layers"]["main"][2] = "q v c m x  l h &two z j".into();
-        let layout = serde_json::from_value::<crate::layout::Layout>(layout).unwrap();
-        let analyzer = test_util::magic_analyzer();
-        let search = MagicSearch::new(analyzer, &layout, 10).unwrap();
-        let layout = search.analyzer.fast_layout(&layout, &[]);
-        let swaps = layout.possible_swaps.clone();
-        let mut state = State::new(&search, layout);
-        let mut rng = WyRand::new_seed(1);
+        for layout in [opal_with_two_magic_keys(), test_util::opal_adaptive()] {
+            let search = search(&layout, Some(10), Some(4));
+            let layout = search.analyzer.fast_layout(&layout, &[]);
+            let swaps = layout.possible_swaps.clone();
+            let mut state = State::new(&search, layout);
+            let mut rng = WyRand::new_seed(1);
 
-        for _ in 0..20 {
-            for _ in 0..5 {
-                let change = random_change(&state, &mut rng);
-                state.apply(&[change]);
-            }
-            state.update_table();
-            let saved = state.save();
-            let score = state.score();
-
-            // Rules that move from one magic key to the other, in both directions
-            for from in state.rule_chars[0].clone().iter().copied() {
-                let [a, b] = [0, 1].map(|key| state.rules[key][from as usize]);
-                for (key, to) in [(0, None), (1, None), (0, b), (1, a)] {
-                    state.apply(&[RuleChange { key, from, to }]);
+            for _ in 0..20 {
+                for _ in 0..5 {
+                    let change = random_change(&state, &mut rng);
+                    state.apply(&[change]);
                 }
-            }
-            state.perturb(&swaps, 3, &mut rng);
-            state.restore(&saved);
+                state.update_table();
+                let saved = state.save();
+                let score = state.score();
 
-            assert_eq!(state.score(), score);
-            assert_matches_fresh_analysis(&mut state);
+                // Rules that move from one magic key to the other, in both directions
+                if let [_, _] = *state.rules.magic {
+                    for from in state.rule_chars[0].clone().iter().copied() {
+                        let [a, b] = [0, 1].map(|key| state.rules.magic[key][from as usize]);
+                        for (key, to) in [(0, None), (1, None), (0, b), (1, a)] {
+                            state.apply(&[Change::Rule(RuleChange { key, from, to })]);
+                        }
+                    }
+                }
+                for _ in 0..5 {
+                    let change = random_change(&state, &mut rng);
+                    state.apply(&[change]);
+                }
+                state.perturb(&swaps, 3, &mut rng);
+                state.restore(&saved);
+
+                assert_eq!(state.score(), score);
+                assert_eq!(state.rules.swaps, saved.rules.swaps);
+                assert_matches_fresh_analysis(&mut state);
+            }
         }
     }
 
     #[test]
     fn ends_where_no_single_change_improves_the_score() {
-        for (swaps_per_update, min_rule_usage) in [(0, 0.0), (0, 0.001), (1, 0.001), (4, 0.0)] {
+        // Limits for rules and swaps, swaps per update and the minimum usage of rules and swaps
+        for (max_rules, max_swaps, swaps_per_update, min_usage) in [
+            (Some(4), None, 0, 0.0),
+            (Some(4), None, 0, 0.001),
+            (Some(4), None, 1, 0.001),
+            (Some(4), None, 4, 0.0),
+            (None, Some(3), 0, 0.002),
+            (Some(4), Some(3), 0, 0.002),
+        ] {
+            let opal = match max_swaps {
+                Some(_) => test_util::opal_adaptive(),
+                None => test_util::opal(),
+            };
             let search = MagicSearch {
                 swaps_per_update,
-                min_rule_usage,
-                rounds: 1,
-                ..search(4)
+                min_rule_usage: min_usage,
+                min_swap_usage: min_usage,
+                rounds: if cfg!(debug_assertions) { 0 } else { 1 },
+                ..search(&opal, max_rules, max_swaps)
             };
-            let opal = search.analyzer().fast_layout(&test_util::opal(), &[]);
-            let generated = search.generate_seeded(&opal, &[], 1);
-            assert_eq!(generated, search.generate_seeded(&opal, &[], 1));
-            test_util::assert_valid(&opal, &generated);
+            let basis = search.analyzer().fast_layout(&opal, &[]);
+            let generated = search.generate_seeded(&basis, &[], 1);
+            assert_eq!(generated, search.generate_seeded(&basis, &[], 1));
+            test_util::assert_valid(&basis, &generated);
 
-            let analyzer = search.analyzer.with_magic(&generated.magic).unwrap();
+            let analyzer = test_util::monkeyracer_analyzer()
+                .with_rules(&generated.magic, &generated.adaptive)
+                .unwrap();
             let cache = analyzer.initialize_cache(&generated);
             let score = cache.total_score();
             let swaps = generated.possible_swaps.clone();
@@ -1868,41 +2296,73 @@ mod tests {
 
             let mut state = State::new(&search, generated.clone());
             state.try_all_rules();
-            let mapping = analyzer.mapping.clone();
-            for (&from, &to) in &generated.magic[0].rules {
-                let [from, to] = [from, to].map(|c| mapping.get_u(c));
-                state.apply(&[RuleChange {
-                    key: 0,
-                    from,
-                    to: Some(to),
-                }]);
+            let get_u = |c| analyzer.mapping.get_u(c);
+            if max_rules.is_some() {
+                assert_eq!(generated.magic[0].non_repeat_rules(), 4);
+                for (&from, &to) in &generated.magic[0].rules {
+                    state.apply(&[Change::Rule(RuleChange {
+                        key: 0,
+                        from: get_u(from),
+                        to: Some(get_u(to)),
+                    })]);
+                }
+            } else {
+                assert_eq!(generated.magic, opal.magic);
+            }
+            if let Some(max_swaps) = max_swaps {
+                assert_eq!(generated.adaptive.values().flatten().count(), max_swaps);
+                for (&after, swaps) in generated.adaptive.iter() {
+                    for swap in swaps {
+                        state.apply(&[Change::AddSwap(Swap {
+                            after: get_u(after),
+                            keys: [get_u(swap[0]), get_u(swap[1])],
+                        })]);
+                    }
+                }
             }
             state.update_table();
             assert_eq!(state.score(), score);
-            assert_eq!(state.non_repeat_rules(), 4);
 
             state.measure_distances();
             for (key, from) in state.rule_slots() {
                 assert_eq!(state.best_change(key, from), None);
             }
             assert!(!state.replace_rule());
+
+            for swap in state.rules.swaps.clone() {
+                assert!(state.gain(&[Change::RemoveSwap(swap)]) <= 0);
+            }
+            assert!(!state.replace_swap());
         }
     }
 
     #[test]
-    fn respects_the_rule_limit_and_pins() {
-        for max_rules in [0, 1] {
+    fn respects_limits_and_pins() {
+        for limit in [0, 1] {
+            let opal = test_util::opal();
             let search = MagicSearch {
                 rounds: 0,
-                ..search(max_rules)
+                ..search(&opal, Some(limit), Some(limit))
             };
-            let opal = search.analyzer().fast_layout(&test_util::opal(), &[]);
+            let opal = search.analyzer().fast_layout(&opal, &[]);
             let generated = search.generate_seeded(&opal, &[2, 10], 3);
 
             assert_eq!(generated.magic[0].label, "mgc");
-            assert_eq!(generated.magic[0].non_repeat_rules(), max_rules);
+            assert_eq!(generated.magic[0].non_repeat_rules(), limit);
+            assert_eq!(generated.adaptive.values().flatten().count(), limit);
             assert_eq!(generated.keys[2], opal.keys[2]);
             assert_eq!(generated.keys[10], opal.keys[10]);
         }
+    }
+
+    #[test]
+    fn searches_swaps_without_a_magic_key() {
+        let qwerty = Layout::from(test_util::qwerty().clone());
+        let search = search(&qwerty, None, Some(2));
+        let qwerty = search.analyzer().fast_layout(&qwerty, &[]);
+        let generated = search.generate_seeded(&qwerty, &[], 1);
+
+        assert!(generated.magic.is_empty());
+        assert_eq!(generated.adaptive.values().flatten().count(), 2);
     }
 }

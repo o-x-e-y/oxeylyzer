@@ -120,8 +120,7 @@ pub(crate) struct KeyTable {
 impl KeyTable {
     /// When both a magic rule and a swap could type a character, the magic rule is used.
     pub fn new(mapping: &CharMapping, magic: &[MagicKey], adaptive: &AdaptiveSwaps) -> Self {
-        let len = mapping.len();
-        let mut keys = (0..len).flat_map(|_| 0..len as u8).collect::<Box<[u8]>>();
+        let Self { len, mut keys } = Self::unchanged(mapping.len());
 
         for (&after, swaps) in adaptive {
             let after = mapping.get_u(after);
@@ -147,8 +146,20 @@ impl KeyTable {
         Self { len, keys }
     }
 
+    /// Every character is typed with its own key.
+    pub fn unchanged(len: usize) -> Self {
+        let keys = (0..len).flat_map(|_| 0..len as u8).collect();
+
+        Self { len, keys }
+    }
+
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// The keys by the previous character and then the character they type.
+    pub fn keys(&self) -> &[u8] {
+        &self.keys
     }
 
     #[inline]
