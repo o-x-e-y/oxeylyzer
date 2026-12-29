@@ -120,7 +120,7 @@ fn main() -> anyhow::Result<()> {
             // Not the defaults of the search, so results stay comparable with older versions
             search.swaps_per_update = flags.swaps_per_update.unwrap_or(0);
             search.min_rule_usage = flags.min_rule_usage.unwrap_or(0.0);
-            search.min_swap_usage = flags.min_swap_usage.unwrap_or(search.min_swap_usage);
+            search.min_swap_usage = flags.min_swap_usage.unwrap_or(0.001);
             search.perturb_swaps = flags.perturb_swaps.unwrap_or(5);
             search.rounds = flags.rounds.unwrap_or(25);
             let basis = search.analyzer().fast_layout(&layout, &[]);
