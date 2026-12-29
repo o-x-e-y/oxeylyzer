@@ -237,7 +237,10 @@ impl MagicSearch {
             fixed_moves,
             max_rules,
             max_swaps,
-            swaps_per_update: DEFAULT_SWAPS_PER_UPDATE,
+            swaps_per_update: match (max_rules, max_swaps) {
+                (None, None) => 0,
+                _ => DEFAULT_SWAPS_PER_UPDATE,
+            },
             min_rule_usage: DEFAULT_MIN_RULE_USAGE,
             min_swap_usage: DEFAULT_MIN_SWAP_USAGE,
             candidates: Some(DEFAULT_CANDIDATES),

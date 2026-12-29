@@ -57,6 +57,10 @@ counts were updated. Now they aren't updated, but the effect on the chiral keys 
 same way as that of a magic rule. For Opal it's 2576 in the same tool, since nothing about its keys
 changes with their positions.
 
+This is without pausing every few swaps to update rules, which is only useful when searching for them.
+`generate` did that anyway for a while, which made it 421 layouts per second instead of 730 and found the
+best score 14 instead of 35 times in 40 s.
+
 Searching for rules and swaps for Neon with estimates reaches 21.44e9 per tenth of 45 s, compared to
 20.71e9 when trying everything, with 3.9 and 2.8 layouts/s.
 
