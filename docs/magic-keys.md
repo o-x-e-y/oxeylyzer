@@ -189,6 +189,8 @@ swaps are tried in the place of each current one. Each of those takes 4 µs.
 
   The average layout always gets better (rules 21.09 -> 21.31e9), so it would help when generating only a few
   layouts.
+- Updating rules again when they were changed but the keys end up in the same place as before: 10% fewer
+  layouts, and the best score is found 85 instead of 92 times with rules, and 4 instead of 11 with swaps too.
 - Only using trigrams that are at least 1 in 15,000 for estimates, instead of 1 in 50,000: 7% more
   layouts per second, but not better ones in the same time.
 - Removing one or two random rules or swaps each time that keys are moved randomly: 5-10% fewer

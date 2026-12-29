@@ -1212,7 +1212,9 @@ impl<'a> State<'a> {
         let mut any_changed = false;
 
         if let Some(candidates) = self.candidates {
-            // Moving keys first can make different changes better
+            // Moving keys first can make different changes better. This leaves `settled` as it is, so
+            // if the keys end up where they were, the rules aren't updated again. Doing that anyway
+            // takes longer than it's worth, and the end of the search tries everything.
             if self.improve_by_estimate(candidates) {
                 self.update_table();
                 return true;
