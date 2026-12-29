@@ -83,8 +83,10 @@ impl ChiralKeys {
         }
     }
 
-    pub fn letters(&self) -> Vec<u8> {
-        self.keys.iter().map(|[letter, _]| *letter).collect()
+    /// The letters that are one of the first `len` characters.
+    pub fn letters(&self, len: usize) -> Vec<u8> {
+        let letters = self.keys.iter().map(|[letter, _]| *letter);
+        letters.filter(|letter| (*letter as usize) < len).collect()
     }
 
     /// Characters that don't have exactly one key aren't on either hand, which includes the chiral
@@ -336,6 +338,7 @@ mod tests {
         for analyzer in [&base, &base.for_layout(&neon).unwrap()] {
             let mut fast = analyzer.fast_layout(&neon, &[]);
             assert_eq!(fast.layout_str().matches('y').count(), 2);
+            assert_eq!(fast.chiral.len(), analyzer.chiral_defaults().len());
             assert_eq!(Layout::from(fast.clone()), neon);
 
             // Both on the right hand, so it's not chiral anymore

@@ -140,11 +140,11 @@ pub fn analyze_layout(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<Strin
     Ok(buf)
 }
 
-/// Generates layouts and shows the best ones. `analyzer_for` gives the analyzer for the magic rules
-/// of a generated layout.
+/// Generates layouts and shows the best ones. `prepare` gives the analyzer for the rules of a
+/// generated layout, and the layout for that analyzer.
 pub fn generate_layouts<E: Engine>(
     engine: &E,
-    analyzer_for: impl Fn(&FastLayout) -> Result<Arc<Oxeylyzer>> + Sync,
+    prepare: impl Fn(&FastLayout) -> Result<(Arc<Oxeylyzer>, FastLayout)> + Sync,
     amount: usize,
     based_on: &FastLayout,
     pins: &[usize],
@@ -166,7 +166,10 @@ pub fn generate_layouts<E: Engine>(
 
     let mut layouts = engine
         .generate_n_with_pins_iter(amount, based_on, pins)
-        .map(|l| Ok((analyzer_for(&l)?.score_with_precision(&l, usize::MAX), l)))
+        .map(|l| {
+            let (analyzer, layout) = prepare(&l)?;
+            Ok((analyzer.score_with_precision(&layout, usize::MAX), layout))
+        })
         .progress_with(pb)
         .collect::<Result<Vec<_>>>()?;
 
@@ -179,7 +182,7 @@ pub fn generate_layouts<E: Engine>(
     layouts.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
 
     for (i, (score, layout)) in layouts.iter().enumerate().take(10) {
-        let analyzer = analyzer_for(layout)?;
+        let (analyzer, layout) = &prepare(layout)?;
         writeln!(
             &mut buf,
             "#{i}, score: {:.5}\n{}",
@@ -187,7 +190,7 @@ pub fn generate_layouts<E: Engine>(
             heatmap_string(layout, &analyzer.data),
         )?;
         if layout.magic != based_on.magic || layout.adaptive != based_on.adaptive {
-            writeln!(&mut buf, "{}", rules_string(&analyzer, layout)?)?;
+            writeln!(&mut buf, "{}", rules_string(analyzer, layout)?)?;
         }
     }
 

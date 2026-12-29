@@ -460,22 +460,25 @@ impl Repl {
         if max_rules.is_some() && layout.magic.is_empty() {
             return Err(ReplError::NoMagicKeys);
         }
-        // The other searches need the same key presses for every layout
-        let is_fixed = layout.chiral.is_empty();
-        let response = if max_rules.is_none() && max_swaps.is_none() && is_fixed {
+        let prepare = |l: &FastLayout| self.prepare(&l.clone().into());
+        // ILS needs the same key presses for every layout
+        let response = if max_rules.is_none() && max_swaps.is_none() && layout.chiral.is_empty() {
             let ils = IteratedLocalSearch::tuned(&analyzer);
-            let analyzer_for = |_: &FastLayout| Ok(analyzer.clone());
+            // Repeated keys can end up on different hands, which makes them chiral
+            let has_repeated_key = !layout.keys.iter().filter(|key| **key != 0).all_unique();
+            let same_analyzer = |l: &FastLayout| match has_repeated_key {
+                true => prepare(l),
+                false => Ok((analyzer.clone(), l.clone())),
+            };
 
             self.thread_pool
-                .install(|| generate_layouts(&ils, analyzer_for, count, &layout, &pins))?
+                .install(|| generate_layouts(&ils, same_analyzer, count, &layout, &pins))?
         } else {
             let basis = layout.clone().into();
             let search = MagicSearch::new(&self.layout_gen, &basis, max_rules, max_swaps)?;
-            let analyzer_for =
-                |l: &FastLayout| Ok(Arc::new(self.layout_gen.for_layout(&l.clone().into())?));
 
             self.thread_pool
-                .install(|| generate_layouts(&search, analyzer_for, count, &layout, &pins))?
+                .install(|| generate_layouts(&search, prepare, count, &layout, &pins))?
         };
 
         use ReplResponse as RR;
@@ -496,7 +499,7 @@ impl Repl {
                 .iter()
                 .skip(10)
                 .take(4)
-                .map(|u| layout.mapping.get_c(*u))
+                .map(|u| typed_char(layout.mapping.get_c(*u), &layout.chiral))
                 .chain(i.to_string().chars())
                 .collect::<String>()
                 .replace('*', "-")
@@ -613,9 +616,15 @@ impl Repl {
 
     pub fn swap(&self, name: &str, swaps: &[String]) -> Result<ReplResponse> {
         let (_, mut layout) = self.layout(name)?;
-        let position = |layout: &FastLayout, c| {
+        let position = |layout: &FastLayout, c: char| {
             let mut keys = layout.keys.iter().map(|u| layout.mapping.get_c(*u));
-            keys.position(|k| k == c || (c == '*' && k == MAGIC_CHARS[0]))
+            keys.position(|k| {
+                // The right one of two keys for the same letter is written in uppercase
+                let is_right = typed_char(k, &layout.chiral) != k;
+                k == c
+                    || (c == '*' && k == MAGIC_CHARS[0])
+                    || (is_right && c.to_lowercase().eq([typed_char(k, &layout.chiral)]))
+            })
         };
 
         swaps
@@ -679,9 +688,12 @@ impl Repl {
                 let u1 = layout.char(pair.pair.0)?;
                 let u2 = layout.char(pair.pair.1)?;
 
-                let bigram = analyzer.mapping.map_us(&[u1, u2]).collect::<String>();
-
-                let bigram2 = analyzer.mapping.map_us(&[u2, u1]).collect::<String>();
+                let show = |us: [u8; 2]| {
+                    let keys = us.map(|u| analyzer.mapping.get_c(u));
+                    String::from_iter(keys.map(|key| typed_char(key, &layout.chiral)))
+                };
+                let bigram = show([u1, u2]);
+                let bigram2 = show([u2, u1]);
 
                 let fmt = format!("{bigram}/{bigram2}");
 
@@ -1272,6 +1284,7 @@ pub fn is_md5_hash(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use once_cell::sync::Lazy;
+    use oxeylyzer_core::chiral::right_key;
 
     use super::*;
 
@@ -1421,6 +1434,17 @@ mod tests {
             .unwrap();
         assert_eq!(saved.keys, neon.keys);
         assert_eq!(repl.pin_positions(&neon, "y".into()), [0, 9]);
+        let ReplResponse::SingleLayout { layout, .. } = repl.swap("neon", &["Yo".into()]).unwrap()
+        else {
+            panic!("swap returns a layout")
+        };
+        assert_eq!([layout.keys[0], layout.keys[8]], ['y', right_key(0)]);
+        let ReplResponse::NoLayout { printable } = repl.sfbs("neon", Some(50)).unwrap() else {
+            panic!("sfbs doesn't return a layout")
+        };
+        assert!(!printable.contains(right_key(0)), "{printable}");
+        repl.generate(Some("neon"), Some(1), None, None, None)
+            .unwrap();
 
         let ReplResponse::SingleLayout { printable, .. } = repl.analyze("opal-adaptive").unwrap()
         else {

@@ -15,6 +15,7 @@ xflags::xflags! {
         /// swap sturdy ab -> swaps ab
         /// swap sturdy abc -> swaps a -> b -> c
         /// swap sturdy ab abc swap -> swaps a -> b and then a -> b -> c
+        /// `*` is the magic key. For a letter on both hands, uppercase is the one on the right.
         cmd swap {
             required name: String
             repeated swaps: String

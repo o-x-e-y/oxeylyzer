@@ -448,6 +448,11 @@ where {
     /// assert_eq!(fast_layout.char(0), Some(oxeylyzer.mapping.get_u(';')));
     /// ```
     pub fn fast_layout(&self, layout: &Layout, pins: &[usize]) -> FastLayout {
+        // Only an analyzer that was made for them knows which key is used when
+        if !layout.chiral.is_empty() && self.mapping.get_u(right_key(0)) == 0 {
+            return self.fast_layout(&layout.without_chiral(), pins);
+        }
+
         let name = Some(layout.name.clone());
         let mapping = self.mapping_for(layout);
 
@@ -507,14 +512,12 @@ where {
         }
     }
 
-    /// The mapping with the magic, swapped and chiral keys of the layout. If this analyzer wasn't made
+    /// The mapping with the magic and swapped keys of the layout. If this analyzer wasn't made
     /// for them, they would be lost when turning the layout back into a [`Layout`] otherwise.
     fn mapping_for(&self, layout: &Layout) -> Arc<CharMapping> {
         let magic_chars = MAGIC_CHARS[..layout.magic.len()].iter().copied();
-        let right_keys = (0..layout.chiral.len()).map(right_key);
         let swapped = layout.adaptive.values().flatten().flatten().copied();
         let missing = magic_chars
-            .chain(right_keys)
             .chain(swapped)
             .filter(|c| self.mapping.get_u(*c) == 0)
             .collect::<Vec<_>>();

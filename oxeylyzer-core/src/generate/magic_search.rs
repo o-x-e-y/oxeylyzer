@@ -188,7 +188,7 @@ impl MagicSearch {
 
         let mut data = analyzer.data.clone();
         data.gen_trigrams = Vec::new();
-        let index = RuleIndex::new(&context_counts, chars.into(), &chiral.letters())?;
+        let index = RuleIndex::new(&context_counts, chars.into(), &chiral.letters(len))?;
         let counts = |a: u8, b: u8| data.pair_counts(a as usize * data.len() + b as usize);
         let key_pairs = index
             .chars
@@ -231,27 +231,38 @@ impl MagicSearch {
 
     /// Swaps chiral keys that ended up on the wrong hand with a random key on the other one.
     fn put_on_right_hands(&self, layout: &mut FastLayout, pins: &[usize], rng: &mut WyRand) {
-        let chiral = self.chiral.keys.iter().flatten().collect::<Vec<_>>();
+        let hand_of = |key: u8| {
+            let mut keys = self.chiral.keys.iter();
+            keys.find_map(|&[left, right]| match key {
+                _ if key == left => Some(Hand::Left),
+                _ if key == right => Some(Hand::Right),
+                _ => None,
+            })
+        };
 
-        for (i, key) in chiral.iter().enumerate() {
-            let hand = match i % 2 {
-                0 => Hand::Left,
-                _ => Hand::Right,
-            };
-            let position = layout.keys.iter().position(|k| k == *key);
+        for &key in self.chiral.keys.iter().flatten() {
+            let position = layout.keys.iter().position(|k| *k == key);
             let position = position.expect("chiral keys are on the layout");
+            let hand = hand_of(key).expect("this is a chiral key");
             if layout.fingers[position].hand() == hand {
                 continue;
             }
 
             let options = (0..layout.keys.len())
                 .filter(|p| layout.fingers[*p].hand() == hand && !pins.contains(p))
-                .filter(|p| !chiral.contains(&&layout.keys[*p]))
+                .filter(|p| hand_of(layout.keys[*p]) != Some(hand))
                 .collect::<Vec<_>>();
-            if !options.is_empty() {
-                let other = options[rng.generate_range(0..options.len())];
-                layout.swap(position as u8, other as u8);
-            }
+            // Another chiral key that is on the wrong hand is only needed with a lot of pins
+            let not_chiral = options.iter().copied();
+            let not_chiral = not_chiral
+                .filter(|p| hand_of(layout.keys[*p]).is_none())
+                .collect::<Vec<_>>();
+            let options = match not_chiral.is_empty() {
+                true => options,
+                false => not_chiral,
+            };
+            let other = options[rng.generate_range(0..options.len())];
+            layout.swap(position as u8, other as u8);
         }
     }
 }
@@ -798,8 +809,13 @@ impl<'a> State<'a> {
         self.chiral.set_hands(chars.zip(fingers));
 
         let mut moves = Vec::new();
+        let len = self.search.index.len();
         for (i, [letter, _]) in self.chiral.keys.iter().enumerate() {
-            for previous in 0..self.search.index.len() as u8 {
+            // Without data for the letter it doesn't matter which key is used
+            if *letter as usize >= len {
+                continue;
+            }
+            for previous in 0..len as u8 {
                 let pair = (previous, *letter);
                 let new_key = self.chiral.key(i, previous);
                 if self.rules.swapped.get(previous, *letter) == new_key {
@@ -852,9 +868,45 @@ impl<'a> State<'a> {
         self.try_all_rules();
         self.climb(swaps);
 
-        while self.improve_with_any_swap(swaps) {
+        while self.improve_with_any_swap(swaps) || self.improve_with_other_defaults(swaps) {
             self.climb(swaps);
         }
+    }
+
+    /// Tries changing rules and swaps with every default for chiral keys. Returns whether that
+    /// improved the score.
+    fn improve_with_other_defaults(&mut self, swaps: &[PosPair]) -> bool {
+        let searches = self.search.max_rules.is_some() || self.search.max_swaps.is_some();
+        if self.chiral.keys.is_empty() || !searches {
+            return false;
+        }
+        let saved = self.save();
+
+        for defaults in self.chiral.possible_defaults() {
+            if defaults == saved.chiral.defaults {
+                continue;
+            }
+            // Either kind of change can be the one that is an improvement by itself
+            for swaps_first in [true, false] {
+                self.chiral.defaults = defaults.clone();
+                self.update_chiral_keys();
+                self.settled = None;
+                self.measure_distances();
+                if swaps_first && self.improve_swaps() {
+                    self.update_table();
+                }
+                self.update_rules();
+                self.climb_swaps(swaps);
+
+                if self.score() > saved.arrangement.score {
+                    self.settled = None;
+                    return true;
+                }
+                self.restore(&saved);
+            }
+        }
+
+        false
     }
 
     /// With chiral keys, tries every swap with every default. Without those `climb_swaps` already
@@ -2237,7 +2289,7 @@ mod tests {
             &layout.adaptive,
         );
         fresh.trigram_precision = state.search.analyzer.trigram_precision;
-        let len = fresh.data.len();
+        let len = state.data.len();
 
         assert_eq!(
             state.score(),
@@ -2251,9 +2303,12 @@ mod tests {
         }
         assert!(expected.all(|(_, count)| *count < state.frequent.bound));
 
-        let mut data = fresh.data;
-        data.gen_trigrams = Vec::new();
-        assert!(state.data == data);
+        // Without swaps for keys that aren't in the corpus, the fresh one doesn't have those keys
+        if fresh.data.len() == len {
+            let mut data = fresh.data;
+            data.gen_trigrams = Vec::new();
+            assert!(state.data == data);
+        }
     }
 
     fn random_change(state: &State, rng: &mut WyRand) -> Change {
@@ -2275,7 +2330,7 @@ mod tests {
                         after: pick(from),
                         keys: [pick(to), pick(to)],
                     };
-                    let letters = state.chiral.letters();
+                    let letters = state.chiral.letters(256);
                     if swap.keys[0] != swap.keys[1]
                         && state.can_add(&swap)
                         && !swap.keys.iter().any(|key| letters.contains(key))
@@ -2479,6 +2534,47 @@ mod tests {
                 assert_eq!(state.score(), best_score);
                 assert!(!state.improve_with_any_swap(&generated.possible_swaps));
             }
+        }
+    }
+
+    #[test]
+    fn chiral_keys_stay_on_their_hand_with_few_free_keys() {
+        let neon = test_util::neon();
+        let search = search(&neon, None, None);
+        let basis = search.analyzer().fast_layout(&neon, &[]);
+        let amount = basis.keys.len();
+
+        // Only the y on the left and some keys on the right, and then only both y's
+        for free in [vec![0, 5, 6, 7, 8, 9], vec![0, 9]] {
+            let pins = (0..amount).filter(|i| !free.contains(i));
+            let pins = pins.collect::<Vec<_>>();
+            for seed in 0..40 {
+                let generated = search.generate_seeded(&basis, &pins, seed);
+                assert_eq!(generated.keys[0], basis.keys[0]);
+                assert_eq!(*Layout::from(generated).chiral, ['y']);
+            }
+        }
+    }
+
+    #[test]
+    fn letters_that_are_not_in_the_corpus_are_fine() {
+        let mut layout = serde_json::to_value(neon_with_magic()).unwrap();
+        layout["layers"]["main"][0] = "• w d g v  q j u o • é".into();
+        layout["magic"] = serde_json::json!({ "mgc": { "é": "é", "a": "•", "•": "a", "l": "l" } });
+        layout["adaptive"] = serde_json::json!({ "é": ["t h"], "n": ["é h"] });
+        let layout = serde_json::from_value::<Layout>(layout).unwrap();
+        assert_eq!(*layout.chiral, ['e', '•']);
+
+        for (max_rules, max_swaps) in [(None, None), (Some(2), None), (None, Some(2))] {
+            let search = MagicSearch {
+                rounds: 0,
+                ..search(&layout, max_rules, max_swaps)
+            };
+            let basis = search.analyzer().fast_layout(&layout, &[]);
+            let generated = search.generate_seeded(&basis, &[], 1);
+            assert_eq!(Layout::from(generated.clone()).chiral, layout.chiral);
+            let mut state = State::new(&search, basis);
+            assert_matches_fresh_analysis(&mut state);
         }
     }
 
