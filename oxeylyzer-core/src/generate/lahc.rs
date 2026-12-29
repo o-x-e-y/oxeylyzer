@@ -1,10 +1,11 @@
 //! Late acceptance hill climbing: accept a swap if it beats the score from
 //! `history` iterations ago. One parameter, no cooling schedule.
 
-use nanorand::{Rng, tls_rng};
+use nanorand::{Rng, WyRand};
 
 use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
+use crate::generate::climber::Climber;
 use crate::generate::engine::{Engine, filtered_swaps};
 
 /// Late acceptance hill climbing over the swap neighborhood.
@@ -18,30 +19,28 @@ pub struct LateAcceptanceHillClimbing<'a> {
 }
 
 impl Engine for LateAcceptanceHillClimbing<'_> {
-    fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
-        let analyzer = self.analyzer;
+    fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let swaps = filtered_swaps(based_on, pins);
-        let mut layout = based_on.random_with_pins(pins);
+        let mut rng = WyRand::new_seed(seed);
+        let layout = based_on.random_with_pins_from(pins, &mut rng);
 
         if swaps.is_empty() || self.history == 0 {
             return layout;
         }
 
-        let mut cache = analyzer.initialize_cache(&layout);
-        let mut rng = tls_rng();
-
-        let mut current = cache.total_score();
+        let (mut climber, mut position) = Climber::new(self.analyzer, layout);
+        let mut current = position.score();
         let mut history = vec![current; self.history];
 
         for i in 0..self.iters {
             let swap = swaps[rng.generate_range(0..swaps.len())];
-            let Some(candidate) = analyzer.score_swap_cached(&mut layout, &swap, &cache) else {
+            let Some(candidate) = climber.score_swap(&mut position, swap) else {
                 continue;
             };
 
             let v = i % self.history;
             if candidate >= history[v] || candidate >= current {
-                analyzer.accept_swap(&mut layout, &swap, &mut cache);
+                climber.accept_swap(&mut position, swap, candidate);
                 current = candidate;
             }
             if current > history[v] {
@@ -49,9 +48,9 @@ impl Engine for LateAcceptanceHillClimbing<'_> {
             }
         }
 
-        analyzer.climb(&mut layout, &mut cache, &swaps, 200);
+        climber.climb(&mut position, &swaps, 200);
 
-        layout
+        climber.into_layout(position)
     }
 }
 

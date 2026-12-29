@@ -5,10 +5,13 @@
 
 #![warn(missing_docs)]
 
+pub mod adaptive;
 /// Data structures for analyzing layout performance.
 pub mod analyzer_data;
 /// Mapping between characters and internal byte representations.
 pub mod char_mapping;
+pub mod chiral;
+pub mod context_ngrams;
 /// Tools for cleaning and processing corpus data.
 pub mod corpus_cleaner;
 /// Basic data structures for corpus information.
@@ -19,6 +22,7 @@ pub mod fast_layout;
 pub mod generate;
 /// Layout representation and evaluation.
 pub mod layout;
+pub mod magic;
 /// Trigram pattern analysis.
 pub mod trigram_patterns;
 /// Miscellaneous utility functions.
@@ -72,6 +76,58 @@ pub enum OxeylyzerError {
     /// The corpus output path is invalid (usually missing .json extension).
     #[error("Corpus path '{}' is invalid as it does not end in a (.json) file.", .0.display())]
     InvalidCorpusPath(PathBuf),
+    /// A magic rule isn't one character to one character.
+    #[error(
+        "Magic key '{label}' has the rule '{from}' -> '{to}', but only rules with exactly one \
+        leading character and one output character are supported."
+    )]
+    UnsupportedMagicRule {
+        /// The magic key.
+        label: String,
+        /// The leading characters of the rule.
+        from: String,
+        /// The output of the rule.
+        to: String,
+    },
+    /// The adaptive swaps don't come after exactly one character.
+    #[error(
+        "Adaptive swaps after '{0}' are not supported, there has to be exactly one leading \
+        character."
+    )]
+    UnsupportedAdaptiveSwap(String),
+    /// Two magic keys can type the same character in the same place.
+    #[error(
+        "Magic keys '{}' and '{}' both have the rule '{from}' -> '{to}', so it's unclear which one \
+        should be used.",
+        .labels[0], .labels[1]
+    )]
+    AmbiguousMagicRule {
+        /// The two magic keys.
+        labels: [String; 2],
+        /// The leading character of the rule.
+        from: char,
+        /// The output of the rule.
+        to: char,
+    },
+    /// A layout has more magic keys than there are characters for.
+    #[error("Layouts can have at most {max} magic keys, found {0}.", max = magic::MAGIC_CHARS.len())]
+    TooManyMagicKeys(usize),
+    /// The corpus or layout uses a character that represents a magic key.
+    #[error("'{0}' is used to represent a magic key, so it can't be a normal character as well.")]
+    ReservedCharacter(char),
+    /// The corpus is too large to search for magic rules with.
+    #[error("The corpus is too large to search for magic rules with.")]
+    CorpusTooLarge,
+    /// A layout has multiple keys for the same character, which the rule search doesn't support.
+    #[error("Searching for magic rules needs a layout with only one key for '{0}'.")]
+    RepeatedKey(char),
+    /// The language data is too old to analyze magic keys with.
+    #[error(
+        "The data for language '{0}' doesn't contain what is needed to analyze magic keys and \
+        adaptive swaps. \
+        Run `load {0}` to generate it again from the corpus."
+    )]
+    MissingContextNgrams(String),
 
     /// Wrapper for general anyhow errors.
     #[error("{0:#}")]

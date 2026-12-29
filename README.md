@@ -73,7 +73,7 @@ There are a lot of metrics that can be configured, which all happens in the `con
 Pins lock characters to their position in the base layout while everything else is optimized: `generate <layout> <amount> -p abc` keeps `a`, `b` and `c` where they are in `<layout>`. This is useful if you want certain keys to be in certain locations.
 
 ### Defaults
-`language` is the language the repl starts out in, and `trigram_precision` is the amount of trigrams that are used during generation. Note however that this does not actually work yet, it's hardcoded to be 1000 everywhere. I will fix this at some point. There is also `keyboard_type`, which sets some values for the heatmap the analyzer uses. This has a few settings:
+`language` is the language the repl starts out in, and `trigram_precision` is the amount of trigrams that are used during generation, most frequent first. There is also `keyboard_type`, which sets some values for the heatmap the analyzer uses. This has a few settings:
 
 * Ansi - Iso - JIS - Rowstag:
 

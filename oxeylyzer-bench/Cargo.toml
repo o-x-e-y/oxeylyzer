@@ -11,4 +11,5 @@ oxeylyzer-resources = { path = "../oxeylyzer-resources" }
 anyhow = { workspace = true }
 ratatui = "0.29"
 crossterm = "0.28"
+tabled = "0.17"
 xflags = { git = "https://github.com/O-X-E-Y/xflags/" }

@@ -29,7 +29,7 @@ cargo bench --bench generation -- score_swap
 # Run the search-algorithm comparison suite (ratatui TUI; q/Esc quits)
 cargo run --release -p oxeylyzer-bench -- -n 100
 
-# Headless (markdown table): -a picks algorithms, -t sets a per-algorithm time budget in seconds
+# Headless (prints a results table): -a picks algorithms, -t sets a per-algorithm time budget in seconds
 cargo run --release -p oxeylyzer-bench -- -n 50 -a hill,sa,ils --headless
 ```
 
@@ -74,6 +74,10 @@ Scoring is integer-only (`i64`). Weights are scaled by 100× at startup and bake
 - `per_char_trigrams: HashMap<[u8; 2], TrigramData>` — trigrams grouped by character pair so a swap only re-evaluates the ~1% of trigrams that could have changed.
 - `trigram_patterns: Arc<[TrigramPattern; 1000]>` — lookup table: `finger_a * 100 + finger_b * 10 + finger_c → TrigramPattern`. Zero branching.
 
+### Magic keys, adaptive swaps and chiral keys
+
+The key that types a character is a function of that character and the one before it (`KeyTable` in `magic.rs`). `Oxeylyzer::for_layout` rewrites the corpus counts into key press counts for a layout with `ContextCounts`, exactly, and scoring doesn't know about any of it. See `docs/magic-keys.md`, `docs/adaptive-swaps.md` and `docs/chiral-keys.md`. After changing anything in generation, compare with a reference checkout: `oxeylyzer-bench/verify-magic.sh` and `verify-rules.sh`.
+
 ### Generation algorithm
 
 `Oxeylyzer::generate_n_iter(n, basis)` → Rayon parallel iterator. Each task: randomly shuffle unpinned keys → greedy hill-climb via `best_swap_cached` until no improving swap exists (up to 200 swaps). All shared data is `Arc`-wrapped; no locks needed.
@@ -86,9 +90,12 @@ Implementations in `oxeylyzer-core/src/generate/`, all structs holding `&Oxeylyz
 
 - `hill_climber.rs` — `CachedHillClimber`, named wrapper over the built-in random-restart greedy climb (baseline).
 - `annealing.rs` — `SimulatedAnnealing` (self-scaling initial temperature, geometric cooling, greedy polish).
-- `ils.rs` — `IteratedLocalSearch` (climb → perturb k swaps → re-climb, keep best).
+- `ils.rs` — `IteratedLocalSearch` (climb → perturb k swaps → re-climb, keep best). Default engine in the REPL and GUI via `IteratedLocalSearch::tuned`.
 - `lahc.rs` — `LateAcceptanceHillClimbing` (ring buffer of past scores).
 - `depth.rs` — `best_double_swap` (depth-2 search; can return a degenerate no-op pair at local optima, so callers must guard with strict `score > current`), `DepthTwoHillClimber` (full quadratic search per move), `VariableNeighborhoodDescent` (depth-2 only as escape at depth-1 optima; always ends on a climb).
+- `magic_search.rs` — `MagicSearch` (positions together with magic rules and/or adaptive swaps, and everything with chiral keys). `rule_index.rs` has its lookup tables.
+
+SA, ILS, LAHC and depth-2 go through `climber.rs`, which scores all swaps at once with `swap_table.rs` and falls back to the cached path for layouts that doesn't support.
 
 The reusable greedy loop is `Oxeylyzer::climb(&mut layout, &mut cache, &swaps, max_swaps)` (`max_swaps == 0` means unlimited; cache must come from `initialize_cache`). Shared test fixtures: `generate/test_util.rs` (`analyzer()`, `qwerty()`, `score()`, `assert_valid()`).
 

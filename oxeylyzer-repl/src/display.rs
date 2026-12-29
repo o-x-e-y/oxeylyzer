@@ -1,40 +1,152 @@
 use crate::repl::{ReplResponse, Result};
 
 use std::fmt::Write;
+use std::sync::Arc;
 
 use itertools::{EitherOrBoth, Itertools};
+use libdof::prelude::Hand;
+use oxeylyzer_core::adaptive::swapped_keys;
+use oxeylyzer_core::chiral::{right_key, typed_char};
 use oxeylyzer_core::fast_layout::*;
 use oxeylyzer_core::generate::LayoutStats;
+use oxeylyzer_core::generate::engine::Engine;
+use oxeylyzer_core::magic::MAGIC_CHARS;
 use oxeylyzer_core::rayon::iter::ParallelIterator;
 use oxeylyzer_core::{analyzer_data::AnalyzerData, generate::Oxeylyzer};
 
 use ansi_rgb::{Colorable, rgb};
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 
-pub fn heatmap_heat(c: char, data: &AnalyzerData) -> String {
-    let complement = 215.0 - (data.get_char(c) as f64 / data.char_total as f64) * 1720.0;
+/// Shows `shown`, colored by how often `key` is pressed.
+fn heatmap_heat(key: char, shown: char, data: &AnalyzerData) -> String {
+    let complement = 215.0 - (data.get_char(key) as f64 / data.char_total as f64) * 1720.0;
     let complement = complement.max(0.0) as u8;
     let heat = rgb(215, complement, complement);
 
-    format!("{}", c.to_string().fg(heat))
+    format!("{}", shown.to_string().fg(heat))
 }
 
 pub fn heatmap_string(layout: &FastLayout, data: &AnalyzerData) -> String {
-    layout
-        .formatted_string()
-        .chars()
-        .map(|c| match c {
-            ' ' => ' '.to_string(),
-            '\n' => '\n'.to_string(),
-            c => heatmap_heat(c, data),
-        })
-        .collect()
+    layout.formatted_with(|key| heatmap_heat(key, typed_char(key, &layout.chiral), data))
 }
 
-pub fn generate_n_with_pins(
-    layout_gen: &Oxeylyzer,
+/// Shows the rules of each magic key and the adaptive swaps, and how much they are used. Empty for
+/// layouts that have neither.
+pub fn rules_string(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<String> {
+    let mut buf = magic_string(analyzer)?;
+
+    if !analyzer.adaptive().is_empty() {
+        writeln!(&mut buf, "Adaptive swaps:")?;
+    }
+    for (after, swaps) in analyzer.adaptive().iter() {
+        let swaps = swaps
+            .iter()
+            .map(|swap| {
+                let usage = swapped_keys(swap)
+                    .filter(|(_, to)| {
+                        // Magic rules go before swaps
+                        !analyzer
+                            .magic()
+                            .iter()
+                            .any(|key| key.rules.get(after) == Some(to))
+                    })
+                    .map(|(_, to)| analyzer.usage_after(*after, to))
+                    .sum::<oxeylyzer_core::Result<f64>>()?;
+                let keys = match swap.as_slice() {
+                    [a, b] => format!("{a} <-> {b}"),
+                    swap => swap.iter().chain(swap.first()).join(" -> "),
+                };
+
+                Ok(format!("{keys} {:.3}%", usage * 100.0))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        writeln!(&mut buf, "  after {after}: {}", swaps.join("   "))?;
+    }
+
+    let defaults = analyzer.chiral_defaults();
+    for (i, (&letter, default)) in layout.chiral.iter().zip(defaults).enumerate() {
+        let usage = |key| analyzer.data.get_char(key) as f64 / analyzer.data.char_total as f64;
+        writeln!(
+            &mut buf,
+            "Chiral key {letter}: left {:.3}%, right {:.3}%, {} without a previous hand",
+            usage(letter) * 100.0,
+            usage(right_key(i)) * 100.0,
+            match default {
+                Hand::Left => "left",
+                Hand::Right => "right",
+            }
+        )?;
+    }
+
+    Ok(buf)
+}
+
+/// Shows the rules of each magic key and how much they are used, most used first.
+fn magic_string(analyzer: &Oxeylyzer) -> Result<String> {
+    let mut buf = String::new();
+
+    for (i, (key, magic_char)) in analyzer.magic().iter().zip(MAGIC_CHARS).enumerate() {
+        let (repeats, rules) = key
+            .rules
+            .iter()
+            .map(|(&from, &to)| Ok((from, to, analyzer.usage_after(from, to)? * 100.0)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .sorted_by(|(.., a), (.., b)| b.total_cmp(a))
+            .partition::<Vec<_>, _>(|(from, to, _)| from == to);
+
+        writeln!(
+            &mut buf,
+            "Magic key {magic_char} ({}): {:.3}% of all key presses",
+            key.label,
+            analyzer.magic_usage(i) * 100.0
+        )?;
+
+        for row in rules.chunks(5) {
+            let row = row
+                .iter()
+                .map(|(from, to, usage)| format!("{from} -> {to} {usage:.3}%"))
+                .join("   ");
+            writeln!(&mut buf, "  {row}")?;
+        }
+        if !repeats.is_empty() {
+            writeln!(
+                &mut buf,
+                "  repeats {:.3}%: {}",
+                repeats.iter().map(|(.., usage)| usage).sum::<f64>(),
+                repeats.iter().map(|(from, ..)| from).join(" ")
+            )?;
+        }
+    }
+
+    Ok(buf)
+}
+
+pub fn analyze_layout(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<String> {
+    let mut buf = String::new();
+    let stats = analyzer.get_layout_stats(layout);
+
+    writeln!(&mut buf, "{}\n", heatmap_string(layout, &analyzer.data))?;
+    let rules = rules_string(analyzer, layout)?;
+    if !rules.is_empty() {
+        writeln!(&mut buf, "{rules}")?;
+    }
+    write!(
+        &mut buf,
+        "{}",
+        get_print_layout_stats(&stats, &analyzer.data)?
+    )?;
+
+    Ok(buf)
+}
+
+/// Generates layouts and shows the best ones. `prepare` gives the analyzer for the rules of a
+/// generated layout, and the layout for that analyzer.
+pub fn generate_layouts<E: Engine>(
+    engine: &E,
+    prepare: impl Fn(&FastLayout) -> Result<(Arc<Oxeylyzer>, FastLayout)> + Sync,
     amount: usize,
-    based_on: FastLayout,
+    based_on: &FastLayout,
     pins: &[usize],
 ) -> Result<ReplResponse> {
     if amount == 0 {
@@ -42,7 +154,6 @@ pub fn generate_n_with_pins(
         return Ok(ReplResponse::Nothing);
     }
 
-    let fmt_score = |base| (base as f64) / (layout_gen.data.char_total as f64) / 100.0;
     let mut buf = String::new();
 
     let start = std::time::Instant::now();
@@ -53,11 +164,14 @@ pub fn generate_n_with_pins(
         .expect("Couldn't initialize the progress bar template")
         .progress_chars("=>-"));
 
-    let mut layouts = layout_gen
-        .generate_n_with_pins_iter(amount, &based_on, pins)
-        .map(|l| (layout_gen.score(&l), l))
+    let mut layouts = engine
+        .generate_n_with_pins_iter(amount, based_on, pins)
+        .map(|l| {
+            let (analyzer, layout) = prepare(&l)?;
+            Ok((analyzer.score_with_precision(&layout, usize::MAX), layout))
+        })
         .progress_with(pb)
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     println!(
         "Optimizing {} variants took: {} seconds",
@@ -65,15 +179,24 @@ pub fn generate_n_with_pins(
         start.elapsed().as_secs()
     );
 
-    layouts.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    layouts.sort_by(|(score_a, a), (score_b, b)| {
+        score_b.cmp(score_a).then_with(|| a.keys.cmp(&b.keys))
+    });
+    layouts.dedup_by(|(_, a), (_, b)| {
+        a.keys == b.keys && a.magic == b.magic && a.adaptive == b.adaptive
+    });
 
     for (i, (score, layout)) in layouts.iter().enumerate().take(10) {
-        let printable = heatmap_string(layout, &layout_gen.data);
+        let (analyzer, layout) = &prepare(layout)?;
         writeln!(
             &mut buf,
-            "#{i}, score: {:.5}\n{printable}",
-            fmt_score(*score),
+            "#{i}, score: {:.5}\n{}",
+            (*score as f64) / (analyzer.data.char_total as f64) / 100.0,
+            heatmap_string(layout, &analyzer.data),
         )?;
+        if layout.magic != based_on.magic || layout.adaptive != based_on.adaptive {
+            writeln!(&mut buf, "{}", rules_string(analyzer, layout)?)?;
+        }
     }
 
     let layouts = layouts
@@ -166,19 +289,21 @@ pub fn get_print_layout_stats(stats: &LayoutStats, data: &AnalyzerData) -> Resul
 }
 
 pub fn get_print_compare_layouts(
+    a1: &Oxeylyzer,
     l1: &FastLayout,
+    a2: &Oxeylyzer,
     l2: &FastLayout,
-    data: &AnalyzerData,
 ) -> Result<String> {
     let mut buf = String::new();
 
-    heatmap_string(l1, data)
+    heatmap_string(l1, &a1.data)
         .split('\n')
         .zip(l1.formatted_string().split('\n'))
-        .zip_longest(heatmap_string(l2, data).split('\n'))
+        .zip_longest(heatmap_string(l2, &a2.data).split('\n'))
         .map(|z| match z {
             EitherOrBoth::Both((r1, f), r2) => {
-                let spaces = std::iter::repeat_n(' ', 32 - f.len()).collect::<String>();
+                let width = 32usize.saturating_sub(f.chars().count());
+                let spaces = std::iter::repeat_n(' ', width).collect::<String>();
                 writeln!(&mut buf, "{r1}{spaces}{r2}")
             }
             EitherOrBoth::Left((r1, _)) => writeln!(&mut buf, "{r1}",),

@@ -1,9 +1,14 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use libdof::{combos::Combos, magic::Magic, prelude::*};
+use libdof::{combos::Combos, prelude::*};
 use serde::{Deserialize, Serialize};
 
-use crate::{fast_layout::FastLayout, *};
+use crate::{
+    adaptive::{self, AdaptiveSwaps},
+    fast_layout::FastLayout,
+    magic::{self, MAGIC_CHARS, MagicKey},
+    *,
+};
 
 /// Type alias representing a position index on the layout.
 ///
@@ -67,7 +72,7 @@ pub struct LayoutMetadata {
 
 /// A keyboard layout representation containing keys, fingers, and geometry.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(from = "Dof", into = "Dof")]
+#[serde(try_from = "Dof", into = "Dof")]
 pub struct Layout {
     /// The name of the layout.
     pub name: String,
@@ -81,9 +86,33 @@ pub struct Layout {
     pub shape: Shape,
     /// Metadata associated with the layout.
     pub metadata: Arc<LayoutMetadata>,
+    /// The magic keys on the layout. In [`Self::keys`], each one is represented by the character at
+    /// the same index in [`MAGIC_CHARS`].
+    pub magic: Arc<[MagicKey]>,
+    /// Which keys trade places after certain characters.
+    pub adaptive: Arc<AdaptiveSwaps>,
+    /// The letters with a key on both hands. In [`Self::keys`], the right key of each one is
+    /// represented by a character of its own, see [`typed_char`](chiral::typed_char).
+    pub chiral: Arc<[char]>,
 }
 
 impl Layout {
+    /// The same layout, but with chiral letters being like any other repeated key.
+    pub fn without_chiral(&self) -> Self {
+        let keys = self.keys.iter();
+
+        Self {
+            keys: keys.map(|&c| chiral::typed_char(c, &self.chiral)).collect(),
+            chiral: Arc::new([]),
+            ..self.clone()
+        }
+    }
+
+    /// Whether some characters are typed with a different key after certain other ones.
+    pub fn has_rules(&self) -> bool {
+        !self.magic.is_empty() || !self.adaptive.is_empty() || !self.chiral.is_empty()
+    }
+
     /// Loads a layout from a JSON file. This JSON file should use the [`Dof`](libdof::Dof) format,
     /// signified by its `.dof` extension.
     ///
@@ -100,8 +129,8 @@ impl Layout {
         let s = std::fs::read_to_string(&path).path_context(path)?;
 
         serde_json::from_str::<Dof>(&s)
-            .map(Into::into)
-            .map_err(|e| OxeylyzerError::AnyhowError(e.into()))
+            .map_err(|e| OxeylyzerError::AnyhowError(e.into()))?
+            .try_into()
     }
 
     /// Loads a layout from a JSON file at a specific URL. This JSON file should use the
@@ -123,15 +152,21 @@ impl Layout {
             .json::<Dof>()
             .await?;
 
-        Ok(dof.into())
+        dof.try_into()
     }
 }
 
-impl From<Dof> for Layout {
-    fn from(dof: Dof) -> Self {
+impl TryFrom<Dof> for Layout {
+    type Error = OxeylyzerError;
+
+    fn try_from(dof: Dof) -> Result<Self> {
         use libdof::prelude::{Key, SpecialKey};
 
-        let keys = dof
+        let labels = dof.main_layer().keys().filter_map(Key::magic_label);
+        let magic = magic::from_dof(labels, dof.magic())?;
+        let adaptive = adaptive::from_dof(dof.adaptive())?;
+
+        let mut keys = dof
             .main_layer()
             .keys()
             .map(|k| match k {
@@ -142,9 +177,23 @@ impl From<Dof> for Layout {
                     SpecialKey::Shift => SHIFT_CHAR,
                     _ => REPLACEMENT_CHAR,
                 },
+                Key::Magic { label } => magic
+                    .iter()
+                    .zip(MAGIC_CHARS)
+                    .find(|(key, _)| key.label == *label)
+                    .map_or(REPLACEMENT_CHAR, |(_, c)| c),
                 _ => REPLACEMENT_CHAR,
             })
-            .collect();
+            .collect::<Vec<_>>();
+
+        if let Some(c) = dof
+            .main_layer()
+            .keys()
+            .filter_map(Key::char_output)
+            .find(|c| MAGIC_CHARS[..magic.len()].contains(c))
+        {
+            return Err(OxeylyzerError::ReservedCharacter(c));
+        }
 
         let DofInternal {
             name,
@@ -160,7 +209,8 @@ impl From<Dof> for Layout {
             ..
         } = dof.into_inner();
 
-        let fingers = fingering.keys().copied().collect();
+        let fingers = fingering.keys().copied().collect::<Arc<[_]>>();
+        let chiral = chiral::mark_right_keys(&mut keys, &fingers).into();
         let keyboard = board.keys().cloned().collect();
         let shape = board.shape();
 
@@ -174,14 +224,17 @@ impl From<Dof> for Layout {
             parsed_board,
         });
 
-        Layout {
+        Ok(Layout {
             name,
-            keys,
+            keys: keys.into(),
             fingers,
             keyboard,
             shape,
             metadata,
-        }
+            magic,
+            adaptive,
+            chiral,
+        })
     }
 }
 
@@ -197,6 +250,12 @@ impl From<Layout> for Dof {
             parsed_board,
         } = layout.metadata.as_ref().clone();
 
+        let magic_key = |c| {
+            let mut keys = layout.magic.iter().zip(MAGIC_CHARS);
+            keys.find(|(_, magic_char)| *magic_char == c)
+                .map(|(key, _)| key)
+        };
+
         let mut key_iter = layout.keys.iter();
         let main_layer = layout
             .shape
@@ -206,12 +265,17 @@ impl From<Layout> for Dof {
                 key_iter
                     .by_ref()
                     .take(len)
-                    .map(|c| match *c {
+                    .map(|c| match chiral::typed_char(*c, &layout.chiral) {
                         REPLACEMENT_CHAR => Key::Empty,
                         REPEAT_KEY => Key::Special(SpecialKey::Repeat),
                         SPACE_CHAR => Key::Special(SpecialKey::Space),
                         SHIFT_CHAR => Key::Special(SpecialKey::Shift),
-                        c => Key::Char(c),
+                        c => match magic_key(c) {
+                            Some(key) => Key::Magic {
+                                label: key.label.clone(),
+                            },
+                            None => Key::Char(c),
+                        },
                     })
                     .collect::<Vec<_>>()
             })
@@ -244,7 +308,8 @@ impl From<Layout> for Dof {
             board: board.into(),
             layers: BTreeMap::from_iter([("main".into(), main_layer.into())]),
             anchor,
-            magic: Magic::default(),
+            magic: magic::to_dof(&layout.magic),
+            adaptive: adaptive::to_dof(&layout.adaptive),
             combos: Combos::default(),
             fingering: fingering.into(),
             fingering_name,
@@ -269,17 +334,24 @@ impl From<FastLayout> for Layout {
                 .collect::<String>(),
         };
 
+        // Swapping keys can have put both keys of a letter on the same hand, or the other way around
+        let mut keys = layout
+            .keys
+            .iter()
+            .map(|&u| chiral::typed_char(layout.mapping.get_c(u), &layout.chiral))
+            .collect::<Vec<_>>();
+        let chiral = chiral::mark_right_keys(&mut keys, &layout.fingers).into();
+
         Self {
             name,
-            keys: layout
-                .keys
-                .iter()
-                .map(|&u| layout.mapping.get_c(u))
-                .collect(),
+            keys: keys.into(),
             fingers: layout.fingers,
             keyboard: layout.keyboard,
             shape: layout.shape,
             metadata: layout.metadata.clone(),
+            magic: layout.magic,
+            adaptive: layout.adaptive,
+            chiral,
         }
     }
 }
@@ -293,7 +365,7 @@ impl std::fmt::Display for Layout {
         for l in self.shape.inner().iter() {
             let mut i = 0;
             for c in iter.by_ref() {
-                write!(f, "{c} ")?;
+                write!(f, "{} ", chiral::typed_char(*c, &self.chiral))?;
                 i += 1;
 
                 if *l == i {

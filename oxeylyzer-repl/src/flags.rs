@@ -15,6 +15,7 @@ xflags::xflags! {
         /// swap sturdy ab -> swaps ab
         /// swap sturdy abc -> swaps a -> b -> c
         /// swap sturdy ab abc swap -> swaps a -> b and then a -> b -> c
+        /// `*` is the magic key. For a letter on both hands, uppercase is the one on the right.
         cmd swap {
             required name: String
             repeated swaps: String
@@ -28,8 +29,19 @@ xflags::xflags! {
         cmd generate gen g improve i optimize {
             optional name: String
             optional count: usize
-            /// Sets pinned characters on the layout to optimize, `-p abc` pins `abc`.
+            /// Sets pinned characters on the layout to optimize, `-p abc` pins `abc`. `*` pins the
+            /// magic key.
             optional -p, --pins pins: String
+            /// Also search for the best rules for the magic key. Without this, generated layouts
+            /// keep the magic rules of the base layout.
+            optional -r, --search-rules
+            /// The most magic rules to use with --search-rules, not counting repeats. 10 by default.
+            optional -m, --max-rules max_rules: usize
+            /// Also search for the best adaptive swaps of two keys. Without this, generated layouts
+            /// keep the swaps of the base layout. Can be combined with --search-rules.
+            optional -s, --search-swaps
+            /// The most adaptive swaps to use with --search-swaps. 4 by default.
+            optional --max-swaps max_swaps: usize
         }
         /// Saves a layout by index or name. Optionally, you can provide a save name as a second argument.
         cmd save s {

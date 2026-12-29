@@ -13,3 +13,4 @@ session.json
 .vite
 result
 tarpaulin-report.*
+oxeylyzer-core/static/text/nl/

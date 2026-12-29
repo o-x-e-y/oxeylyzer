@@ -33,7 +33,7 @@ export default function GenerateView() {
   const count = () => Math.max(1, parseInt(countStr()) || 1);
   const [visibleCount, setVisibleCount] = createSignal(10);
   const [pinnedChars, setPinnedChars] = createSignal<Set<string>>(new Set());
-  const [algorithm, setAlgorithm] = createSignal("hill");
+  const [algorithm, setAlgorithm] = createSignal("ils");
 
   const pins = createMemo(() => [...pinnedChars()].join(""));
   const baseLayout = createMemo(() => appStore.layouts.find((l) => l.name === baseName()));
