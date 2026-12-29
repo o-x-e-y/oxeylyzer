@@ -53,6 +53,9 @@ only the 8 rules and swaps with the best estimates are really tried. See
 | swaps and rules | 1000 | every 3 swaps | best 8 | 22.98e9 | 3.6 |
 | swaps and rules | 1000 | at each local optimum | best 8 | 22.62e9 | 11 |
 
+Later, with only one round of the best 8 for each update, the last bold one got to 22.98e9 with 12.8
+layouts per second.
+
 The bold ones are the defaults. 1000 rounds is a bit better in the same time, but a single layout
 takes twice as long.
 

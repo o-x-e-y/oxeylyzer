@@ -1208,8 +1208,10 @@ impl<'a> State<'a> {
         let mut any_changed = false;
 
         if let Some(candidates) = self.candidates {
-            while self.improve_by_estimate(candidates) {
-                any_changed = true;
+            // Moving keys first can make different changes better
+            if self.improve_by_estimate(candidates) {
+                self.update_table();
+                return true;
             }
         } else {
             while self.improve_rules()

@@ -97,9 +97,13 @@ of 45 s, with two sets of seeds:
 | **400** | **every 3 swaps** | **best 8** | **21.62e9** | **14** |
 | 1000 | every swap | best 8 | 21.51e9 | 1.5 |
 
-(The second and last row are from before estimating got faster, with one set of seeds.) The bold one
-is the default. 21.637e9 is the best score that any of the runs found, and with the default 17 of
-641 layouts have it, so it's probably the best there is.
+(The second and last row are from before estimating got faster, with one set of seeds.) After that,
+each update was limited to trying the best 8 once, instead of repeating that until nothing helps.
+Moving keys first often makes something else better. With the bold settings that's 21.637e9 per tenth
+with 25 layouts per second, and those settings are the default.
+
+21.637e9 is the best score that any of the runs found, and 58 of 2274 layouts have it, so it's probably
+the best there is.
 
 The last climb still calculates the effect of every rule, so the result can't be improved by any
 single one.
