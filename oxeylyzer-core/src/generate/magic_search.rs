@@ -334,10 +334,10 @@ struct Changes {
     /// Bigrams and skipgrams 1 to 3 for each pair of keys.
     pairs: Box<[[i64; 4]]>,
     changed_pairs: Vec<u32>,
-    trigrams: Box<[i64]>,
+    trigrams: Box<[i32]>,
+    /// Can have the same one multiple times.
     changed_trigrams: Vec<u32>,
     is_changed_pair: Box<[bool]>,
-    is_changed_trigram: Box<[bool]>,
     /// Which characters are typed how much more or less.
     chars: Vec<(u8, i64)>,
 }
@@ -350,7 +350,6 @@ impl Changes {
             trigrams: vec![0; len.pow(3)].into(),
             changed_trigrams: Vec::new(),
             is_changed_pair: vec![false; len.pow(2)].into(),
-            is_changed_trigram: vec![false; len.pow(3)].into(),
             chars: Vec::new(),
         }
     }
@@ -364,11 +363,12 @@ impl Changes {
     }
 
     fn add_trigram(&mut self, index: usize, count: i64) {
-        if !self.is_changed_trigram[index] {
-            self.is_changed_trigram[index] = true;
+        let change = &mut self.trigrams[index];
+        if *change == 0 {
             self.changed_trigrams.push(index as u32);
         }
-        self.trigrams[index] += count;
+        // Only the final change is sure to fit
+        *change = change.wrapping_add(count as i32);
     }
 
     fn clear(&mut self) {
@@ -379,7 +379,6 @@ impl Changes {
         }
         for i in self.changed_trigrams.drain(..) {
             self.trigrams[i as usize] = 0;
-            self.is_changed_trigram[i as usize] = false;
         }
     }
 }
@@ -2458,34 +2457,34 @@ impl<'a> State<'a> {
                 &self.pair_weights,
             );
         }
-        for &i in &self.changes.changed_trigrams {
-            self.data.trigrams[i as usize] += self.changes.trigrams[i as usize];
-        }
+        let mut changed_trigrams = std::mem::take(&mut self.changes.changed_trigrams);
+        changed_trigrams.retain(|&i| {
+            let change = std::mem::take(&mut self.changes.trigrams[i as usize]);
+            self.data.trigrams[i as usize] += change as i64;
+            change != 0
+        });
+        self.update_frequent_trigrams(&changed_trigrams);
 
-        self.update_frequent_trigrams();
+        self.changes.changed_trigrams = changed_trigrams;
         self.changes.clear();
     }
 
-    /// Updates the trigrams that are frequent after [`Self::changes`].
-    fn update_frequent_trigrams(&mut self) {
-        let Changes {
-            trigrams: changes,
-            changed_trigrams,
-            ..
-        } = &self.changes;
+    /// Updates the trigrams that are frequent after the counts of these have changed.
+    fn update_frequent_trigrams(&mut self, changed: &[u32]) {
         let bound = self.frequent.bound;
+        let counts = &self.data.trigrams;
 
-        let mut changed = changed_trigrams
+        let mut changed = changed
             .iter()
-            .map(|&i| (i, self.data.trigrams[i as usize]))
-            .filter(|&(i, count)| changes[i as usize] != 0 && count >= bound)
+            .map(|&i| (i, counts[i as usize]))
+            .filter(|(_, count)| *count >= bound)
             .collect::<Vec<_>>();
         changed.sort_unstable_by_key(|&(i, count)| (std::cmp::Reverse(count), i));
 
         let mut changed = changed.into_iter().peekable();
         let mut sorted = Vec::with_capacity(self.frequent.sorted.len() + changed.len());
         for &unchanged in &self.frequent.sorted {
-            if changes[unchanged.0 as usize] == 0 {
+            if counts[unchanged.0 as usize] == unchanged.1 {
                 while let Some(t) = changed.next_if(|t| is_before(*t, unchanged)) {
                     sorted.push(t);
                 }
@@ -2694,10 +2693,10 @@ impl<'a> State<'a> {
         }
 
         let precision = self.search.analyzer.trigram_precision;
-        let score = |changes: Option<&[i64]>| {
+        let score = |changes: Option<&[i32]>| {
             let mut trigrams = (0..)
                 .zip(&self.data.trigrams)
-                .map(|(i, count)| (i, count + changes.map_or(0, |c| c[i as usize])))
+                .map(|(i, count)| (i, count + changes.map_or(0, |c| c[i as usize] as i64)))
                 .filter(|(_, count)| *count != 0)
                 .collect::<Vec<TrigramCount>>();
             if precision < trigrams.len() {
