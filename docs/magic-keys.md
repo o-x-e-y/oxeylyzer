@@ -59,7 +59,8 @@ The existing file was made with 16.
 
 Iterated local search like the normal generator: climb with swaps, update the rules, repeat until no
 swap and no single rule change helps, then perturb and climb again. When all rules are in use it also
-tries replacing one rule by one for another character. It skips replacements for which the separate
+tries replacing one rule by one for another character. With more than one magic key it also tries to
+move each rule to the others. It skips replacements for which the separate
 effects of removing one and adding the other don't add up to an improvement, so unlike single changes
 those aren't guaranteed to be exhausted.
 
@@ -143,6 +144,13 @@ otherwise, unlike the REPL.
 All 813 normal layouts in `data-files` that load have exactly the same scores and stats as on `main`.
 
 ### Tried without a gain
+
+- Continuing from a slightly worse layout (up to 0.1-5% at first, going down to 0), instead of always
+  going back to the best one. The average layout gets better, with rules and swaps from 21.9e9 to
+  22.15e9, but the best per tenth of 45 s doesn't change by more than the noise: 22.92e9 without and
+  22.97e9 with it. This would be the first thing to look at again for generating only a few layouts.
+- Only using trigrams that are at least 1 in 15,000 for estimates, instead of 1 in 50,000: 7% more
+  layouts per second, but not better ones in the same time.
 
 - Estimating the 64 best changes, also uncommon ones, before the last climb tries everything: 1-3%
   more layouts per second for swaps, nothing for rules.

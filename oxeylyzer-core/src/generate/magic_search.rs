@@ -558,6 +558,12 @@ impl Rules {
         }
     }
 
+    /// Whether no other magic key already types this.
+    fn is_unambiguous(&self, RuleChange { key, from, to }: RuleChange) -> bool {
+        let mut rules = self.magic.iter().enumerate();
+        to.is_none() || rules.all(|(k, rules)| k == key || rules[from as usize] != to)
+    }
+
     fn non_repeat_rules(&self) -> usize {
         let rules = self.magic.iter().flat_map(|rules| (0u8..).zip(rules));
 
@@ -1147,7 +1153,11 @@ impl<'a> State<'a> {
                 any_changed = true;
             }
         } else {
-            while self.improve_rules() || self.replace_rule() || self.improve_swaps() {
+            while self.improve_rules()
+                || self.move_rule()
+                || self.replace_rule()
+                || self.improve_swaps()
+            {
                 any_changed = true;
             }
         }
@@ -1283,7 +1293,7 @@ impl<'a> State<'a> {
             let change = RuleChange { key, from, to };
 
             if to == current
-                || !self.is_unambiguous(change)
+                || !self.rules.is_unambiguous(change)
                 || (!slot_available && to.is_some_and(|to| to != from))
             {
                 continue;
@@ -1303,15 +1313,37 @@ impl<'a> State<'a> {
         (0..outputs.len()).map(move |i| outputs[i])
     }
 
-    /// Whether no other magic key already types this.
-    fn is_unambiguous(&self, RuleChange { key, from, to }: RuleChange) -> bool {
-        to.is_none()
-            || self
-                .rules
-                .magic
-                .iter()
-                .enumerate()
-                .all(|(k, rules)| k == key || rules[from as usize] != to)
+    /// The changes that move each rule to each other magic key.
+    fn rule_moves(&self) -> Vec<[Change; 2]> {
+        let mut moves = Vec::new();
+
+        for (key, from) in self.rule_slots() {
+            let Some(to) = self.rules.magic[key][from as usize] else {
+                continue;
+            };
+            for other in (0..self.rules.magic.len()).filter(|other| *other != key) {
+                moves.push(
+                    [(key, None), (other, Some(to))]
+                        .map(|(key, to)| Change::Rule(RuleChange { key, from, to })),
+                );
+            }
+        }
+
+        moves
+    }
+
+    /// Tries to move a rule to a different magic key. Returns whether that improved the score.
+    fn move_rule(&mut self) -> bool {
+        let moves = self.rule_moves().into_iter();
+        let improvement = moves
+            .map(|changes| (self.gain(&changes), changes))
+            .filter(|(gain, _)| *gain > 0)
+            .max_by_key(|(gain, _)| *gain);
+
+        if let Some((_, changes)) = &improvement {
+            self.apply(changes);
+        }
+        improvement.is_some()
     }
 
     /// Once all rules are in use, tries to replace one of them by a better one for a different
@@ -1350,7 +1382,7 @@ impl<'a> State<'a> {
         for (key, from) in unused {
             for to in self.outputs(from).filter(|to| *to != from).map(Some) {
                 let addition = RuleChange { key, from, to };
-                if self.is_unambiguous(addition) {
+                if self.rules.is_unambiguous(addition) {
                     let addition = Change::Rule(addition);
                     let gain = self.gain(&[addition]);
                     if gain + best_removal > 0 {
@@ -1609,9 +1641,9 @@ impl<'a> State<'a> {
         estimates[index.number(new_key)] - estimates[index.number(old_key)]
     }
 
-    /// Estimates the gain of a change to a rule or swap.
-    fn estimated_change(&self, change: Change) -> f32 {
-        let moves = self.moves(&[change]);
+    /// Estimates the gain of changes to rules or swaps.
+    fn estimated_change(&self, changes: &[Change]) -> f32 {
+        let moves = self.moves(changes);
         moves
             .iter()
             .map(|m| self.estimated_gain(m.pair, m.new_key))
@@ -1667,13 +1699,17 @@ impl<'a> State<'a> {
                     from,
                     to: None,
                 });
-                (self.estimated_change(removal), from, removal)
+                (self.estimated_change(&[removal]), from, removal)
             })
             .collect::<Vec<_>>();
         let best_removal = |other_than: u8| {
             let others = removals.iter().filter(|(_, from, _)| *from != other_than);
             others.max_by(|a, b| a.0.total_cmp(&b.0))
         };
+
+        for changes in self.rule_moves() {
+            candidates.push(self.estimated_change(&changes), changes.map(Some));
+        }
 
         for (key, from) in self.rule_slots() {
             let current = self.rules.magic[key][from as usize];
@@ -1693,7 +1729,7 @@ impl<'a> State<'a> {
                     from,
                     to: Some(to),
                 };
-                if !self.is_unambiguous(change) {
+                if !self.rules.is_unambiguous(change) {
                     continue;
                 }
 
@@ -1715,7 +1751,7 @@ impl<'a> State<'a> {
         let has_room = self.rules.swaps.len() < max_swaps;
         let removals = self.rules.swaps.iter().map(|&swap| {
             let removal = Change::RemoveSwap(swap);
-            (self.estimated_change(removal), swap, removal)
+            (self.estimated_change(&[removal]), swap, removal)
         });
         let removals = removals.collect::<Vec<_>>();
         let best_removal = removals.iter().max_by(|a, b| a.0.total_cmp(&b.0));
@@ -1773,36 +1809,26 @@ impl<'a> State<'a> {
 
     /// Whether these changes can still be made after others have been.
     fn are_possible(&self, changes: &[Change]) -> bool {
-        let mut rules = self.rules.non_repeat_rules();
-        let mut swaps = self.rules.swaps.clone();
+        let mut rules = self.rules.clone();
 
-        for change in changes {
-            match *change {
+        for &change in changes {
+            let is_possible = match change {
                 Change::Rule(change @ RuleChange { key, from, to }) => {
-                    let current = self.rules.magic[key][from as usize];
-                    if current == to || !self.is_unambiguous(change) {
-                        return false;
-                    }
-                    rules += to.is_some_and(|to| to != from) as usize;
-                    rules -= current.is_some_and(|to| to != from) as usize;
+                    rules.magic[key][from as usize] != to && rules.is_unambiguous(change)
                 }
-                Change::RemoveSwap(swap) => {
-                    let Some(i) = swaps.iter().position(|other| *other == swap) else {
-                        return false;
-                    };
-                    swaps.remove(i);
-                }
-                Change::AddSwap(swap) => {
-                    if swaps.iter().any(|other| other.overlaps(&swap)) {
-                        return false;
-                    }
-                    swaps.push(swap);
-                }
+                Change::RemoveSwap(swap) => rules.swaps.contains(&swap),
+                Change::AddSwap(swap) => !rules.swaps.iter().any(|other| other.overlaps(&swap)),
+            };
+            if !is_possible {
+                return false;
             }
+            rules.apply(change);
         }
 
-        self.search.max_rules.is_none_or(|max| rules <= max)
-            && self.search.max_swaps.is_none_or(|max| swaps.len() <= max)
+        let max_rules = self.search.max_rules;
+        let max_swaps = self.search.max_swaps;
+        max_rules.is_none_or(|max| rules.non_repeat_rules() <= max)
+            && max_swaps.is_none_or(|max| rules.swaps.len() <= max)
     }
 
     /// How much the score would improve. [`Self::measure_distances`] must have been called since
@@ -2817,7 +2843,7 @@ mod tests {
                         from: pick(from),
                         to: Some(pick(to)).filter(|_| pick(&[0, 1, 2, 3]) != 0),
                     };
-                    if state.is_unambiguous(change)
+                    if state.rules.is_unambiguous(change)
                         && state.rules.magic[change.key][change.from as usize] != change.to
                     {
                         return Change::Rule(change);
@@ -3214,7 +3240,7 @@ mod tests {
                     continue;
                 }
                 let gain = state.gain(&[change]) as f32;
-                error += (state.estimated_change(change) - gain).abs();
+                error += (state.estimated_change(&[change]) - gain).abs();
                 total += gain.abs();
             }
             assert!(error < total * 0.05, "{}", error / total);
@@ -3338,6 +3364,37 @@ mod tests {
                 assert!(state.gain(&[Change::RemoveSwap(swap)]) <= 0);
             }
             assert!(!state.replace_swap());
+        }
+    }
+
+    #[test]
+    fn ends_with_every_rule_on_the_best_magic_key() {
+        let layout = opal_with_two_magic_keys();
+        for candidates in [None, Some(DEFAULT_CANDIDATES)] {
+            let search = MagicSearch {
+                candidates,
+                ..search(&layout, Some(5), None)
+            };
+            let basis = search.analyzer.fast_layout(&layout, &[]);
+
+            for seed in 0..8 {
+                let layout = basis.random_with_pins_from(&[], &mut WyRand::new_seed(seed));
+                let swaps = layout.possible_swaps.clone();
+                let mut state = State::new(&search, layout);
+                state.climb(&swaps);
+                state.finish(&swaps);
+                assert_matches_fresh_analysis(&mut state);
+
+                state.measure_distances();
+                assert!(!state.rule_moves().is_empty());
+                for changes in state.rule_moves() {
+                    assert!(state.are_possible(&changes));
+                    assert!(state.gain(&changes) <= 0, "{changes:?}");
+                }
+                for (key, from) in state.rule_slots() {
+                    assert_eq!(state.best_change(key, from), None);
+                }
+            }
         }
     }
 
