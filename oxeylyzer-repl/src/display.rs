@@ -179,7 +179,12 @@ pub fn generate_layouts<E: Engine>(
         start.elapsed().as_secs()
     );
 
-    layouts.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    layouts.sort_by(|(score_a, a), (score_b, b)| {
+        score_b.cmp(score_a).then_with(|| a.keys.cmp(&b.keys))
+    });
+    layouts.dedup_by(|(_, a), (_, b)| {
+        a.keys == b.keys && a.magic == b.magic && a.adaptive == b.adaptive
+    });
 
     for (i, (score, layout)) in layouts.iter().enumerate().take(10) {
         let (analyzer, layout) = &prepare(layout)?;

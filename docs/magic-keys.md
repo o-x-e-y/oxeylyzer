@@ -39,6 +39,8 @@ The existing file was made with 16.
   ones. Sorting `gen_trigrams` fixes it, but changes what normal generation optimizes for.
 - **`rank` and `generate` show a different number than before.** They left out stretches, so they never
   matched `analyze`. All three now show the score from `analyze`.
+- `generate` shows and keeps each layout once. The search finds the best layout so often now that it could
+  fill the whole top 10. There can be fewer results than `<count>` because of that.
 - After a shift press no rule applies: the cleaned corpus has shift as a character of its own, so the
   previous character of `B` in `aB` is shift and not `a`.
 - Layouts with a rule that isn't one character to one character are refused when loading, so they
