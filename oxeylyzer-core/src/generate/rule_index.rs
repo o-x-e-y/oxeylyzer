@@ -1,7 +1,7 @@
 //! Counts that are needed to find out what changing a magic rule does. These are the same for every
 //! search, so they are made once for a layout and then only read.
 
-use crate::{OxeylyzerError, Result, magic::ContextCounts};
+use crate::{OxeylyzerError, Result, analyzer_data::AnalyzerData, magic::ContextCounts};
 use itertools::Itertools;
 use std::sync::Arc;
 
@@ -286,6 +286,19 @@ impl RuleIndex {
 
     pub fn has_number(&self, c: u8) -> bool {
         self.numbers[c as usize] != NOT_ON_LAYOUT
+    }
+
+    /// See `State::key_pairs`.
+    pub fn count_key_pairs(&self, data: &AnalyzerData) -> Box<[BothWays]> {
+        let counts = |a: u8, b: u8| data.pair_counts(a as usize * data.len() + b as usize);
+        let pairs = self.chars.iter().cartesian_product(self.chars.iter());
+
+        pairs
+            .map(|(&a, &b)| {
+                let (after, before) = (counts(a, b), counts(b, a));
+                std::array::from_fn(|i| if i < 4 { after[i] } else { before[i - 4] } as i32)
+            })
+            .collect()
     }
 
     /// All pairs that have a number, in order.

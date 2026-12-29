@@ -221,16 +221,7 @@ impl MagicSearch {
         let needed = data.char_total / RARE_PAIR_FRACTION;
         let mut common_pairs = index.numbered_pairs();
         common_pairs.retain(|pair| context_counts.pair(*pair) >= needed);
-        let counts = |a: u8, b: u8| data.pair_counts(a as usize * data.len() + b as usize);
-        let key_pairs = index
-            .chars
-            .iter()
-            .flat_map(|&a| index.chars.iter().map(move |&b| (a, b)))
-            .map(|(a, b)| {
-                let (after, before) = (counts(a, b), counts(b, a));
-                std::array::from_fn(|i| if i < 4 { after[i] } else { before[i - 4] } as i32)
-            })
-            .collect();
+        let key_pairs = index.count_key_pairs(&data);
 
         Ok(Self {
             index,
@@ -679,6 +670,12 @@ struct State<'a> {
     neighbors: Box<[Vec<Neighbor>]>,
     fingers: Box<[u8]>,
     candidates: Option<usize>,
+    /// Whether grouped trigrams have scores, which is faster for trying a lot of changes without
+    /// moving any keys.
+    groups_have_scores: bool,
+    /// Whether `pairs_with_key` and `key_pairs` are kept up to date. They are only needed for
+    /// [`Self::gain`].
+    counts_pairs: bool,
     /// How much each pair of keys costs, by the numbers of the second key and then the first.
     key_costs: Vec<f32>,
     pinky_ring_costs: Vec<f32>,
@@ -736,6 +733,8 @@ impl<'a> State<'a> {
             neighbors: vec![Vec::new(); len].into(),
             fingers: vec![NO_FINGER as u8; len].into(),
             candidates: search.candidates,
+            groups_have_scores: search.candidates.is_none(),
+            counts_pairs: search.max_rules.is_some() || search.max_swaps.is_some(),
             key_costs: Vec::new(),
             pinky_ring_costs: Vec::new(),
             weighed_pairs: vec![0.0; search.index.pair_amount() * search.key_stride()],
@@ -819,7 +818,7 @@ impl<'a> State<'a> {
 
     fn try_all_rules(&mut self) {
         if self.candidates.take().is_some() {
-            self.frequent.is_grouped = false;
+            self.use_group_scores(true);
             self.settled = None;
         }
         let has_swaps = self.search.max_swaps.is_some();
@@ -916,11 +915,25 @@ impl<'a> State<'a> {
             return;
         }
 
+        let new_keys = self.new_chiral_keys();
+        let moves = self.chiral_moves(&new_keys);
+        for &(pair, new_key) in &new_keys {
+            self.rules.swapped.set(pair, new_key);
+        }
+
+        if !moves.is_empty() {
+            self.apply_moves(&moves);
+            self.update_table();
+        }
+    }
+
+    /// Updates which hand each key is on, and lists the chiral keys that should change because of it.
+    fn new_chiral_keys(&mut self) -> Vec<(Pair, u8)> {
         let chars = self.table.chars_of(&self.arrangement);
         let fingers = self.layout.fingers.iter().copied();
         self.chiral.set_hands(chars.zip(fingers));
 
-        let mut moves = Vec::new();
+        let mut new_keys = Vec::new();
         let len = self.search.index.len();
         for (i, [letter, _]) in self.chiral.keys.iter().enumerate() {
             // Without data for the letter it doesn't matter which key is used
@@ -928,28 +941,29 @@ impl<'a> State<'a> {
                 continue;
             }
             for previous in 0..len as u8 {
-                let pair = (previous, *letter);
                 let new_key = self.chiral.key(i, previous);
-                if self.rules.swapped.get(previous, *letter) == new_key {
-                    continue;
-                }
-
-                self.rules.swapped.set(pair, new_key);
-                let mut rules = self.rules.magic.iter();
-                if rules.all(|rules| rules[previous as usize] != Some(*letter)) {
-                    moves.push(Move {
-                        pair,
-                        old_key: self.keys.get(previous, *letter),
-                        new_key,
-                    });
+                if self.rules.swapped.get(previous, *letter) != new_key {
+                    new_keys.push(((previous, *letter), new_key));
                 }
             }
         }
+        new_keys
+    }
 
-        if !moves.is_empty() {
-            self.apply_moves(&moves);
-            self.update_table();
-        }
+    /// The moves for these chiral keys, other than for letters that are typed with a magic key.
+    fn chiral_moves(&self, new_keys: &[(Pair, u8)]) -> Vec<Move> {
+        new_keys
+            .iter()
+            .filter(|((previous, letter), _)| {
+                let mut rules = self.rules.magic.iter();
+                rules.all(|rules| rules[*previous as usize] != Some(*letter))
+            })
+            .map(|&(pair, new_key)| Move {
+                pair,
+                old_key: self.keys.get(pair.0, pair.1),
+                new_key,
+            })
+            .collect()
     }
 
     /// Tries the other keys for chiral letters after characters that aren't on either hand. Returns
@@ -1029,13 +1043,18 @@ impl<'a> State<'a> {
         }
         let score = self.score();
         let current = self.chiral.defaults.clone();
+        let had_scores = self.groups_have_scores;
+        self.count_pairs();
+        self.use_group_scores(false);
 
         for defaults in self.chiral.possible_defaults() {
             self.chiral.defaults = defaults;
             self.update_chiral_keys();
 
             for &swap in swaps {
-                if self.try_swap(swap, score) {
+                let new_score = self.score_with_chiral(swap);
+                if new_score.is_some_and(|new| new > score) && self.try_swap(swap, score) {
+                    self.use_group_scores(had_scores);
                     self.settled = None;
                     return true;
                 }
@@ -1044,7 +1063,47 @@ impl<'a> State<'a> {
 
         self.chiral.defaults = current;
         self.update_chiral_keys();
+        self.use_group_scores(had_scores);
         false
+    }
+
+    /// The score after a swap, including the effect on chiral keys. Nothing if it doesn't change
+    /// anything.
+    fn score_with_chiral(&mut self, swap: PosPair) -> Option<i64> {
+        let table = &self.table;
+        let score = table.score_swap(&self.arrangement, &mut self.scratch, swap)?;
+        let finger = |position: u8| self.layout.fingers[position as usize];
+        if finger(swap.0).hand() == finger(swap.1).hand() {
+            return Some(score);
+        }
+
+        self.table.swap(&mut self.arrangement, swap);
+        let new_keys = self.new_chiral_keys();
+        let moves = self.chiral_moves(&new_keys);
+        self.measure_distances();
+        let gain = self.gain_of_moves(&moves);
+        self.table.swap(&mut self.arrangement, swap);
+
+        Some(score + gain)
+    }
+
+    fn use_group_scores(&mut self, use_scores: bool) {
+        self.groups_have_scores = use_scores;
+        self.frequent.is_grouped = false;
+    }
+
+    /// Starts keeping the counts that [`Self::gain`] needs.
+    fn count_pairs(&mut self) {
+        if self.counts_pairs {
+            return;
+        }
+        let index = &self.search.index;
+
+        self.pairs_with_key.copy_from_slice(&index.pairs_with_char);
+        let moves = KeyTable::unchanged(self.keys.len()).moves_to(&self.keys);
+        move_pairs(index, &moves, &mut self.pairs_with_key);
+        self.key_pairs = index.count_key_pairs(&self.data);
+        self.counts_pairs = true;
     }
 
     /// Swaps two keys if that gives a higher score than `score`, including the effect on chiral keys.
@@ -1454,7 +1513,7 @@ impl<'a> State<'a> {
         }
 
         // The scores of the grouped trigrams depend on the positions, if they have them
-        if self.candidates.is_none() {
+        if self.groups_have_scores {
             self.frequent.is_grouped = false;
         }
     }
@@ -1838,14 +1897,18 @@ impl<'a> State<'a> {
     /// affected if it has one of those keys in it, and how much its count changes only depends on
     /// how often the pair occurs next to the characters that the other keys stand for there.
     fn gain(&mut self, changes: &[Change]) -> i64 {
-        let moves = self.moves(changes);
+        self.gain_of_moves(&self.moves(changes))
+    }
+
+    /// See [`Self::gain`].
+    fn gain_of_moves(&mut self, moves: &[Move]) -> i64 {
         if moves.is_empty() {
             return 0;
         }
 
-        match self.trigram_gain(&moves) {
-            Some(gain) => gain + self.pair_gain(&moves),
-            None => self.gain_from_counts(&moves),
+        match self.trigram_gain(moves) {
+            Some(gain) => gain + self.pair_gain(moves),
+            None => self.gain_from_counts(moves),
         }
     }
 
@@ -1986,7 +2049,7 @@ impl<'a> State<'a> {
         let mut no_longer_selected = 0;
         let mut changed_needed = 0;
 
-        let has_scores = self.candidates.is_none();
+        let has_scores = self.groups_have_scores;
         let mut visit = |old: &KeyTrigram, change: i64| {
             if change == 0 {
                 return;
@@ -2356,21 +2419,11 @@ impl<'a> State<'a> {
     fn apply_moves(&mut self, moves: &[Move]) {
         let index = &self.search.index;
         let size = index.size();
-        // These are only needed to try other rules and swaps
-        let searches = self.search.max_rules.is_some() || self.search.max_swaps.is_some();
-        for m in moves.iter().filter(|_| searches) {
-            let together = &index.pairs_together[index.pair_number(m.pair) * index.pair_amount()..];
-            let (old, new) = (index.number(m.old_key), index.number(m.new_key));
-
-            for (with_key, counts) in self.pairs_with_key.chunks_exact_mut(size).zip(together) {
-                for (i, count) in counts.iter().enumerate() {
-                    with_key[old][i] -= count;
-                    with_key[new][i] += count;
-                }
-            }
+        if self.counts_pairs {
+            move_pairs(index, moves, &mut self.pairs_with_key);
         }
 
-        if searches && self.candidates.is_some() {
+        if self.counts_pairs && self.candidates.is_some() {
             let keys = moves.iter().flat_map(|m| [m.old_key, m.new_key]);
             let index = &self.search.index;
             let mut numbers = keys.map(|key| index.number(key)).collect::<Vec<_>>();
@@ -2389,7 +2442,7 @@ impl<'a> State<'a> {
         for &i in &self.changes.changed_pairs {
             let change = self.changes.pairs[i as usize];
             let (a, b) = (i as usize / len, i as usize % len);
-            if searches && index.has_number(a as u8) && index.has_number(b as u8) {
+            if self.counts_pairs && index.has_number(a as u8) && index.has_number(b as u8) {
                 let (a, b) = (index.number(a as u8), index.number(b as u8));
                 for (d, change) in change.into_iter().enumerate() {
                     self.key_pairs[a * size + b][d] += change as i32;
@@ -2480,9 +2533,6 @@ impl<'a> State<'a> {
         let len = self.data.len();
         let precision = self.search.analyzer.trigram_precision;
 
-        // Scoring all of them isn't worth it for the few changes that are tried with estimates
-        let needs_scores = self.candidates.is_none();
-
         let mut trigrams = std::mem::take(&mut self.frequent.with_keys);
         trigrams.clear();
         let sorted = self.frequent.sorted.iter().enumerate();
@@ -2492,7 +2542,7 @@ impl<'a> State<'a> {
                 keys,
                 is_selected: rank < precision,
                 count: count as u32,
-                score: match needs_scores {
+                score: match self.groups_have_scores {
                     true => self.trigram_score(keys) as i32,
                     false => 0,
                 },
@@ -2685,6 +2735,21 @@ impl KeyTable {
 /// frequent.
 fn spare_trigrams(trigram_precision: usize) -> usize {
     trigram_precision / 3 + 64
+}
+
+/// Updates how often pairs are next to each key after typing these pairs with a different one.
+fn move_pairs(index: &RuleIndex, moves: &[Move], pairs_with_key: &mut [BothWays]) {
+    for m in moves {
+        let together = &index.pairs_together[index.pair_number(m.pair) * index.pair_amount()..];
+        let (old, new) = (index.number(m.old_key), index.number(m.new_key));
+
+        for (with_key, counts) in pairs_with_key.chunks_exact_mut(index.size()).zip(together) {
+            for (i, count) in counts.iter().enumerate() {
+                with_key[old][i] -= count;
+                with_key[new][i] += count;
+            }
+        }
+    }
 }
 
 /// Adds each row of the table to the totals, multiplied by the factor for that row. The length of the
@@ -2949,8 +3014,11 @@ mod tests {
                 let saved = state.save();
                 let score = state.score();
                 let swap = swaps[rng.generate_range(0..swaps.len())];
+                state.count_pairs();
+                let expected = state.score_with_chiral(swap);
                 // Always accepted
                 state.try_swap(swap, i64::MIN);
+                assert_eq!(state.score(), expected.unwrap_or(score));
                 assert_matches_fresh_analysis(&mut state);
                 state.improve_defaults();
                 assert_matches_fresh_analysis(&mut state);

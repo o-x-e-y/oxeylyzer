@@ -43,11 +43,19 @@ that only helps together with the other default can be missed if other changes a
 
 Generated layouts have the same score as a fresh analysis of the saved layout.
 
-With 32 threads that is 200 layouts per second for Neon with fixed rules (170 before skipping what is only
-needed to try other rules). For Opal in the same tool it's 2576, since nothing about its keys changes
-with their positions. The rest of the time is spent on updating counts after a key goes to the other
-hand, about 1250 times per layout. A bit over half of those are for a set of hands that was seen
-before in the same search, so remembering those could make it about twice as fast.
+Layouts per second for Neon with fixed rules, 32 threads:
+
+| Version | layouts/s |
+|---|---|
+| reference | 119 |
+| after speeding up swaps and rules in general | 170 |
+| skip counts that are only needed to try rules | 200 |
+| calculate the effect on chiral keys at the end | 720 |
+
+At the end every swap is tried with both defaults, and those were nearly 90% of all the times that
+counts were updated. Now they aren't updated, but the effect on the chiral keys is calculated in the
+same way as that of a magic rule. For Opal it's 2576 in the same tool, since nothing about its keys
+changes with their positions.
 
 Searching for rules and swaps for Neon with estimates reaches 21.44e9 per tenth of 45 s, compared to
 20.71e9 when trying everything, with 3.9 and 2.8 layouts/s.
