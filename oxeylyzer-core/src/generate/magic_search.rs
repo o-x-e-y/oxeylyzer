@@ -2698,7 +2698,11 @@ impl<'a> State<'a> {
                 .map(|(i, count)| (i, count + changes.map_or(0, |c| c[i as usize])))
                 .filter(|(_, count)| *count != 0)
                 .collect::<Vec<TrigramCount>>();
-            trigrams.sort_unstable_by_key(|&(i, count)| (std::cmp::Reverse(count), i));
+            if precision < trigrams.len() {
+                trigrams.select_nth_unstable_by_key(precision, |&(i, count)| {
+                    (std::cmp::Reverse(count), i)
+                });
+            }
             trigrams
                 .iter()
                 .take(precision)
