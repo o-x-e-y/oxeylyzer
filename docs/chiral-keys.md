@@ -61,6 +61,10 @@ This is without pausing every few swaps to update rules, which is only useful wh
 `generate` did that anyway for a while, which made it 421 layouts per second instead of 730 and found the
 best score 14 instead of 35 times in 40 s.
 
+Now that swaps are fast, more rounds for each layout are better. How often the best score is found for
+Neon in 30 s: 26 times with 25 rounds, 200 with 100 and 344 with 400. The default is 400, with
+65 layouts per second.
+
 Searching for rules and swaps for Neon with estimates reaches 21.44e9 per tenth of 45 s, compared to
 20.71e9 when trying everything, with 3.9 and 2.8 layouts/s.
 

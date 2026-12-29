@@ -20,7 +20,7 @@ use crate::{
     generate::{
         Oxeylyzer,
         engine::{Engine, filtered_swaps},
-        ils::{TUNED_PERTURB_SWAPS, TUNED_ROUNDS},
+        ils::TUNED_PERTURB_SWAPS,
         rule_index::{BothWays, Pair, RuleIndex, Window},
         swap_table::{Arrangement, Scratch, SwapTable},
     },
@@ -40,6 +40,8 @@ pub const DEFAULT_MIN_RULE_USAGE: f64 = 0.0003;
 pub const DEFAULT_MIN_SWAP_USAGE: f64 = 0.001;
 /// The default for [`MagicSearch::rounds`].
 pub const DEFAULT_ROUNDS: usize = 1000;
+/// The default for [`MagicSearch::rounds`] when not searching for rules or swaps.
+pub const DEFAULT_ROUNDS_WITH_FIXED_RULES: usize = 400;
 
 /// The default for [`MagicSearch::candidates`].
 pub const DEFAULT_CANDIDATES: usize = 8;
@@ -246,7 +248,7 @@ impl MagicSearch {
             candidates: Some(DEFAULT_CANDIDATES),
             perturb_swaps: TUNED_PERTURB_SWAPS,
             rounds: match (max_rules, max_swaps) {
-                (None, None) => TUNED_ROUNDS,
+                (None, None) => DEFAULT_ROUNDS_WITH_FIXED_RULES,
                 _ => DEFAULT_ROUNDS,
             },
         })
