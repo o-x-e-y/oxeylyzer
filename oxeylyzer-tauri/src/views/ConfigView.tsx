@@ -196,7 +196,10 @@ export default function ConfigView() {
                   The config changed since you started editing (language switch or config.toml
                   edit). Saving overwrites those changes.
                 </span>
-                <button class="border border-yellow-800 px-2 py-0.5 hover:bg-yellow-900/30" onClick={load}>
+                <button
+                  class="border border-yellow-800 px-2 py-0.5 hover:bg-yellow-900/30"
+                  onClick={load}
+                >
                   discard my edits
                 </button>
               </div>

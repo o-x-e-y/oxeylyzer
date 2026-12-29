@@ -141,7 +141,7 @@ How often a finger presses any other key than the one it uses the most, with a w
 
 #### Bottom Row
 
-How often a finger presses a key that is lower than where it rests, with a weight for each finger. Where that is depends on the keyboard and the fingering.
+How often a finger presses a key that is lower than where it rests, with a weight for each finger. Where that is depends on the keyboard and the fingering, see [docs/finger-travel.md](docs/finger-travel.md).
 
 ---
 

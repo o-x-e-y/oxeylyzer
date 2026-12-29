@@ -6,6 +6,9 @@ the generator works.
 
 ## Weights
 
+Before [off_home and bottom_row](finger-travel.md) were added. `config.toml` has these weights now, "the
+weights in `config.toml`" are the ones from before that.
+
 With the weights in `config.toml`, Sturdy's score is 2.4% below the best one that the generator finds
 for its keys, on a scale from the average random layout to that best one. I looked for weights that
 make that difference as small as possible, and rounded them. With these it's 1.0%, and generated
