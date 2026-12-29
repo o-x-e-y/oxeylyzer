@@ -37,6 +37,9 @@ oxeylyzer-resources = { path = "./oxeylyzer-resources" }
 [profile.release]
 lto = "fat"
 
+[profile.test]
+opt-level = 1
+
 [[bench]]
 name = "generation"
 harness = false
