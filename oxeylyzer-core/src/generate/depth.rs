@@ -8,8 +8,9 @@
 use nanorand::WyRand;
 
 use crate::fast_layout::FastLayout;
+use crate::generate::Oxeylyzer;
+use crate::generate::climber::{Climber, Position};
 use crate::generate::engine::{Engine, filtered_swaps};
-use crate::generate::{LayoutCache, Oxeylyzer};
 use crate::layout::PosPair;
 
 /// Finds the best move of either one swap or two consecutive swaps.
@@ -18,37 +19,30 @@ use crate::layout::PosPair;
 /// `(first, None, score)` for a single swap. The layout is left unmodified.
 /// At a strict depth-2 local optimum this can return a degenerate pair (the second swap undoing the first)
 /// scoring exactly the current total — callers must guard applications with a strict `score > current` check.
-pub fn best_double_swap(
-    analyzer: &Oxeylyzer,
-    layout: &mut FastLayout,
-    cache: &LayoutCache,
+pub(crate) fn best_double_swap(
+    climber: &mut Climber,
+    position: &mut Position,
     swaps: &[PosPair],
 ) -> Option<(PosPair, Option<PosPair>, i64)> {
     let mut best: Option<(PosPair, Option<PosPair>, i64)> = None;
 
     for &a in swaps {
-        if let Some(single) = analyzer.score_swap_cached(layout, &a, cache)
-            && best.is_none_or(|(_, _, s)| single > s)
-        {
+        let Some(single) = climber.score_swap(position, a) else {
+            continue;
+        };
+        if best.is_none_or(|(_, _, s)| single > s) {
             best = Some((a, None, single));
         }
 
-        // temporarily apply `a` on a scratch cache to search the second level
-        let mut inner_cache = cache.clone();
-        if analyzer.accept_swap(layout, &a, &mut inner_cache).is_none() {
-            continue;
-        }
+        // temporarily apply `a` on a copy to search the second level
+        let mut swapped = position.clone();
+        climber.accept_swap(&mut swapped, a, single);
 
-        let (second, double) = analyzer.best_swap_cached(layout, &inner_cache, swaps, None);
-        if let Some(b) = second
+        if let Some((b, double)) = climber.best_swap(&mut swapped, swaps)
             && best.is_none_or(|(_, _, s)| double > s)
         {
             best = Some((a, Some(b), double));
         }
-
-        // undo `a` (swapping the same pair again restores the layout; the
-        // scratch cache is discarded)
-        analyzer.accept_swap(layout, &a, &mut inner_cache);
     }
 
     best
@@ -65,31 +59,28 @@ pub struct DepthTwoHillClimber<'a> {
 
 impl Engine for DepthTwoHillClimber<'_> {
     fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
-        let analyzer = self.analyzer;
         let swaps = filtered_swaps(based_on, pins);
-        let mut layout = based_on.random_with_pins_from(pins, &mut WyRand::new_seed(seed));
+        let layout = based_on.random_with_pins_from(pins, &mut WyRand::new_seed(seed));
 
         if swaps.is_empty() {
             return layout;
         }
 
-        let mut cache = analyzer.initialize_cache(&layout);
+        let (mut climber, mut position) = Climber::new(self.analyzer, layout);
 
         for _ in 0..self.max_moves {
-            let current = cache.total_score();
-
-            match best_double_swap(analyzer, &mut layout, &cache, &swaps) {
-                Some((a, b, score)) if score > current => {
-                    analyzer.accept_swap(&mut layout, &a, &mut cache);
+            match best_double_swap(&mut climber, &mut position, &swaps) {
+                Some((a, b, score)) if score > position.score() => {
+                    climber.accept_swap(&mut position, a, score);
                     if let Some(b) = b {
-                        analyzer.accept_swap(&mut layout, &b, &mut cache);
+                        climber.accept_swap(&mut position, b, score);
                     }
                 }
                 _ => break,
             }
         }
 
-        layout
+        climber.into_layout(position)
     }
 }
 
@@ -105,30 +96,29 @@ pub struct VariableNeighborhoodDescent<'a> {
 
 impl Engine for VariableNeighborhoodDescent<'_> {
     fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
-        let analyzer = self.analyzer;
         let swaps = filtered_swaps(based_on, pins);
-        let mut layout = based_on.random_with_pins_from(pins, &mut WyRand::new_seed(seed));
+        let layout = based_on.random_with_pins_from(pins, &mut WyRand::new_seed(seed));
 
         if swaps.is_empty() {
             return layout;
         }
 
-        let mut cache = analyzer.initialize_cache(&layout);
+        let (mut climber, mut position) = Climber::new(self.analyzer, layout);
         let mut escapes = 0;
 
         loop {
-            analyzer.climb(&mut layout, &mut cache, &swaps, 200);
-            let current = cache.total_score();
+            climber.climb(&mut position, &swaps, 200);
+            let current = position.score();
 
             // after a full climb no single swap improves, so only a true
             // double swap can escape
             if escapes < self.max_escapes
                 && let Some((a, Some(b), score)) =
-                    best_double_swap(analyzer, &mut layout, &cache, &swaps)
+                    best_double_swap(&mut climber, &mut position, &swaps)
                 && score > current
             {
-                analyzer.accept_swap(&mut layout, &a, &mut cache);
-                analyzer.accept_swap(&mut layout, &b, &mut cache);
+                climber.accept_swap(&mut position, a, score);
+                climber.accept_swap(&mut position, b, score);
                 escapes += 1;
                 continue;
             }
@@ -136,7 +126,7 @@ impl Engine for VariableNeighborhoodDescent<'_> {
             break;
         }
 
-        layout
+        climber.into_layout(position)
     }
 }
 
@@ -151,14 +141,13 @@ mod tests {
         let mut layout = test_util::qwerty().clone();
         let mut cache = analyzer.initialize_cache(&layout);
         let swaps = layout.possible_swaps.clone();
-
-        let before = layout.clone();
         let current = cache.total_score();
 
-        let (a, b, score) = best_double_swap(analyzer, &mut layout, &cache, &swaps).unwrap();
+        let (mut climber, mut position) = Climber::new(analyzer, layout.clone());
+        let (a, b, score) = best_double_swap(&mut climber, &mut position, &swaps).unwrap();
 
         // the search itself must not leave the layout modified
-        assert_eq!(before, layout);
+        assert_eq!(climber.into_layout(position), layout);
         assert!(
             score > current,
             "qwerty must have an improving (double) swap"

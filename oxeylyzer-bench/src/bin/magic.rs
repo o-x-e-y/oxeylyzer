@@ -13,7 +13,13 @@ use oxeylyzer_core::{
     data::Data,
     fast_layout::FastLayout,
     generate::{
-        Oxeylyzer, engine::Engine, hill_climber::CachedHillClimber, ils::IteratedLocalSearch,
+        Oxeylyzer,
+        annealing::SimulatedAnnealing,
+        depth::{DepthTwoHillClimber, VariableNeighborhoodDescent},
+        engine::Engine,
+        hill_climber::CachedHillClimber,
+        ils::IteratedLocalSearch,
+        lahc::LateAcceptanceHillClimbing,
         magic_search::MagicSearch,
     },
     layout::Layout,
@@ -22,7 +28,7 @@ use oxeylyzer_core::{
 
 xflags::xflags! {
     cmd magic {
-        /// `ils` or `hill` to keep the rules of the layout, `rules` to search for magic rules,
+        /// `ils`, `hill`, `sa`, `lahc`, `d2` or `vnd` to keep the rules of the layout, `rules` to search for magic rules,
         /// `swaps` to search for adaptive swaps or `both`. `fixed` keeps them too, but uses the
         /// search that supports chiral keys
         required mode: String
@@ -92,7 +98,8 @@ fn main() -> anyhow::Result<()> {
     };
 
     let mode = flags.mode.as_str();
-    if matches!(mode, "ils" | "hill") && !layout.chiral.is_empty() {
+    let supports_chiral = matches!(mode, "fixed" | "rules" | "swaps" | "both");
+    if !supports_chiral && !layout.chiral.is_empty() {
         bail!("{mode} doesn't support layouts with a letter on both hands, use fixed");
     }
 
@@ -103,6 +110,40 @@ fn main() -> anyhow::Result<()> {
             engine.rounds = flags.rounds.unwrap_or(engine.rounds);
             run.start(&engine, fixed, &fixed.fast_layout(&layout, &[]))
         }
+        "sa" => run.start(
+            &SimulatedAnnealing {
+                analyzer: fixed,
+                cooling: 0.9997,
+                iters: 50_000,
+            },
+            fixed,
+            &fixed.fast_layout(&layout, &[]),
+        ),
+        "lahc" => run.start(
+            &LateAcceptanceHillClimbing {
+                analyzer: fixed,
+                history: 1_000,
+                iters: 100_000,
+            },
+            fixed,
+            &fixed.fast_layout(&layout, &[]),
+        ),
+        "d2" => run.start(
+            &DepthTwoHillClimber {
+                analyzer: fixed,
+                max_moves: 100,
+            },
+            fixed,
+            &fixed.fast_layout(&layout, &[]),
+        ),
+        "vnd" => run.start(
+            &VariableNeighborhoodDescent {
+                analyzer: fixed,
+                max_escapes: 10,
+            },
+            fixed,
+            &fixed.fast_layout(&layout, &[]),
+        ),
         "hill" => run.start(
             &CachedHillClimber { analyzer: fixed },
             fixed,
@@ -126,7 +167,7 @@ fn main() -> anyhow::Result<()> {
             let basis = search.analyzer().fast_layout(&layout, &[]);
             run.start(&search, search.analyzer(), &basis)
         }
-        mode => bail!("unknown mode '{mode}', use ils, hill, fixed, rules, swaps or both"),
+        mode => bail!("unknown mode '{mode}', see --help"),
     }
 }
 

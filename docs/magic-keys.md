@@ -109,7 +109,17 @@ The reference is `~/Repos/oxeylyzer-magic-reference` (commit 072fd98, never edit
 | skip rule updates and trigrams that can't matter | | | 72.9 |
 | keep what gains need closer together | | | 80.8 |
 
-These all give the same layouts as the reference for the same seeds, so they use its settings: 25
+The other algorithms use the same way to score swaps. With the settings of `oxeylyzer-bench`, for the
+same seeds and with the same results:
+
+| Algorithm | Layouts | sturdy | opal, fixed rules |
+|---|---|---|---|
+| SA | 256 | 1.10 -> 0.22 s | 1.83 -> 0.46 s |
+| LAHC | 128 | 1.12 -> 0.29 s | 1.92 -> 0.73 s |
+| Depth-2 | 32 | 10.19 -> 0.17 s | 20.13 -> 0.39 s |
+| VND | 32 | 2.56 -> 0.04 s | 5.88 -> 0.10 s |
+
+The rule searches give the same layouts as the reference for the same seeds, so they use its settings: 25
 rounds, updates at each local optimum and all rules. The `magic` tool uses those unless told
 otherwise, unlike the REPL.
 
@@ -117,6 +127,5 @@ All 813 normal layouts in `data-files` that load have exactly the same scores an
 
 ### Left to do
 
-- SA, LAHC and depth-2 still score swaps the old way.
 - Evaluating rules is still nearly all of the time of a rule search. For one leading character most
   of the work is the same for each output, so they could be evaluated together.

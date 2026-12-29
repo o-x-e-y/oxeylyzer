@@ -3,7 +3,7 @@
 use crate::{
     fast_layout::FastLayout,
     generate::{
-        LayoutCache, Oxeylyzer,
+        LayoutCache, Oxeylyzer, SMALLEST_SCORE,
         swap_table::{Arrangement, Scratch, SwapTable},
     },
     layout::PosPair,
@@ -62,6 +62,52 @@ impl<'a> Climber<'a> {
             }
             (Position::Cached(layout, cache), _) => {
                 self.analyzer.climb(layout, cache, swaps, max_swaps)
+            }
+            (Position::Table(_), None) => unreachable!("made together with a table"),
+        }
+    }
+
+    /// The score after a swap, if it could change anything.
+    pub fn score_swap(&mut self, position: &mut Position, swap: PosPair) -> Option<i64> {
+        match (position, &mut self.table) {
+            (Position::Table(arrangement), Some((table, scratch))) => {
+                table.score_swap(arrangement, scratch, swap)
+            }
+            (Position::Cached(layout, cache), _) => {
+                self.analyzer.score_swap_cached(layout, &swap, cache)
+            }
+            (Position::Table(_), None) => unreachable!("made together with a table"),
+        }
+    }
+
+    /// The first swap with the highest score, even if that is lower than it is now.
+    pub fn best_swap(
+        &mut self,
+        position: &mut Position,
+        swaps: &[PosPair],
+    ) -> Option<(PosPair, i64)> {
+        match (position, &mut self.table) {
+            (Position::Table(arrangement), Some((table, scratch))) => {
+                table.best_swap(arrangement, scratch, swaps, SMALLEST_SCORE)
+            }
+            (Position::Cached(layout, cache), _) => {
+                let (swap, score) = self.analyzer.best_swap_cached(layout, cache, swaps, None);
+                Some((swap?, score))
+            }
+            (Position::Table(_), None) => unreachable!("made together with a table"),
+        }
+    }
+
+    /// Swaps two keys, with `score` being the score after that. Returns whether it could change
+    /// anything.
+    pub fn accept_swap(&self, position: &mut Position, swap: PosPair, score: i64) -> bool {
+        match (position, &self.table) {
+            (Position::Table(arrangement), Some((table, _))) => {
+                arrangement.score = score;
+                table.swap(arrangement, swap)
+            }
+            (Position::Cached(layout, cache), _) => {
+                self.analyzer.accept_swap(layout, &swap, cache).is_some()
             }
             (Position::Table(_), None) => unreachable!("made together with a table"),
         }
