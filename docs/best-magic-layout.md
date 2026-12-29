@@ -6,28 +6,31 @@ the generator works.
 
 ## Weights
 
-With all trigrams counted, the weights in `config.toml` already give layouts like Sturdy: its score is
-within 1% of the best one, relative to the difference between that and random layouts, and generated layouts look
-like `bldwz jfou, / nrtsg ymaei / pxkcv qh';.`. That normal layouts usually don't look like that is because
-`trigram_precision` takes the first 1000 trigrams in random order, not the most common ones.
-
-To get these I looked for weights with which nothing scores better than Sturdy, and then rounded
-those. Rolls stay as good as they were, and stretches are twice as bad. In `config.toml`:
+With the weights in `config.toml`, Sturdy's score is 2.4% below the best one that the generator finds
+for its keys, on a scale from the average random layout to that best one. I looked for weights that
+make that difference as small as possible, and rounded them. With these it's 1.0%, and generated
+layouts look like `bldwz jfou, / nrtsg ymaei / pqkcv xh';.`:
 
 ```toml
 trigram_precision = 5000
 
 [weights]
+sfbs = -10.0
+sfs = -1.4
 stretches = -0.6
-onehands = 0.7
-alternates = 0.3
-alternates_sfs = 0.05
-redirects = -3.7
+onehands = 0.8
+alternates = 0.4
+alternates_sfs = 0.1
+redirects = -3.0
 redirects_sfs = -3.0
-bad_redirects = -5.2
-bad_redirects_sfs = -5.5
+bad_redirects = -4.8
+bad_redirects_sfs = -6.0
 # the rest stays the same
 ```
+
+So same-finger bigrams and stretches are worse, redirects a bit less bad, and rolls as good as they
+were. All of this is with every trigram counted. Normal layouts only do that with a very high
+`trigram_precision`, because it takes trigrams in random order instead of the most common ones first.
 
 ## Result
 
@@ -35,16 +38,16 @@ All on the same 3x10 grid with traditional fingering, scores as in `analyze`:
 
 | Layout | Rules that aren't repeats | These weights | `config.toml` weights |
 |---|---|---|---|
-| QWERTY | - | -0.455 | -0.433 |
-| Sturdy | - | 0.446 | 0.468 |
-| Opal | its own 9 | 0.369 | 0.388 |
-| Opal, best rules for these weights | 9 | 0.442 | 0.466 |
-| Opal, own fingering and adaptive swaps | its own 9 | 0.441 | 0.458 |
-| **Best found** | **9** | **0.578** | **0.603** |
-| Best found | 23 | 0.590 | 0.609 |
+| QWERTY | - | -0.705 | -0.433 |
+| Sturdy | - | 0.418 | 0.468 |
+| Opal | its own 9 | 0.303 | 0.388 |
+| Opal, best rules for its key positions | 9 | 0.402 | 0.466 |
+| Opal, own fingering and adaptive swaps | its own 9 | 0.396 | 0.458 |
+| **Best found** | **9** | **0.557** | **0.603** |
+| Best found | no limit, uses 24 | 0.569 | 0.609 |
 
-On a scale from QWERTY to the best with 9 rules, Opal is at 80%. With the best rules for the same key
-positions, or with its own swaps and fingering, it's at 87%.
+From QWERTY to the best with 9 rules, Opal gets to 80%. With the best rules for the same key
+positions it's at 88%, and with its own swaps and fingering at 87%.
 
     q d n g w  j f u o y
     r t s ★ b  . m i a e
@@ -60,15 +63,15 @@ positions, or with its own swaps and fingering, it's at 87%.
 | Rolls | 49.9% | 48.0% | 44.6% |
 | Alternates | 34.1% | 30.8% | 33.4% |
 | Redirects | 3.5% | 6.4% | 4.9% |
-| Stretches | -18.1% | -23.9% | -26.2% |
+| Stretches | -18.0% | -23.8% | -26.1% |
 | Lsbs | 1.07% | 1.88% | 2.25% |
 
-32 of 411 searches ended at exactly this layout or its mirror image and none were better, so it's most likely
-the real maximum for these weights. With `config.toml` weights, 26 of 417 searches end at a similar
-layout: `youfj wgndq / eaim. b★str / z',hv pcxkl`.
+This is most likely the real maximum: 57 of 795 searches ended with this score and none did better. It
+also doesn't depend much on the weights, since the search ends at the same layout (mirrored) with those
+in `config.toml`.
 
-These numbers are only about what the weights measure. Opal wasn't made for them, and they don't know
-that a rule is easy to learn or that the letter of a rule is awkward to give up.
-Without a limit on rules the search uses 23, for only 2% more.
+Opal wasn't made for these weights, so this doesn't mean it's a worse layout. The score also doesn't
+know how hard a rule is to learn.
 
-To generate these: `generate opal 700 -r -m 9`, with a layout that has the same 30 keys as Opal in libdof.
+To generate these, put the weights in `config.toml` and use `generate <layout> 700 -r -m 9`, with a
+layout that has these 30 keys.
