@@ -47,7 +47,6 @@ pub(crate) fn qwerty() -> &'static FastLayout {
     })
 }
 
-/// Scores the given layout using the analyzer's cache-based scoring method.
 /// An analyzer for [`opal`], with data from monkeyracer.
 pub(crate) fn magic_analyzer() -> &'static Oxeylyzer {
     static GEN: OnceLock<Oxeylyzer> = OnceLock::new();
@@ -72,6 +71,7 @@ pub(crate) fn opal() -> Layout {
     Layout::load(format!("{}{path}", std::env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
+/// Scores the given layout using the analyzer's cache-based scoring method.
 pub(crate) fn score(layout: &FastLayout) -> i64 {
     analyzer().initialize_cache(layout).total_score()
 }

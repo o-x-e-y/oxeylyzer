@@ -44,7 +44,7 @@ The existing file was made with 16.
 - Layouts with a rule that isn't one character to one character are refused when loading, so they
   don't show up in the REPL at all other than the error at startup.
 - The rule search doesn't use characters that aren't on the layout, and doesn't type space with
-  magic. A rule can come after space, if the corpus has it.
+  magic. A rule can come after space, if both the corpus and the layout have it.
 - Two magic keys can't have the same rule. Loading gives an error.
 - The rule search refuses layouts with two keys for the same character. The normal scoring isn't
   consistent for those either, on `main` as well: the finger for such a character depends on earlier
@@ -57,7 +57,9 @@ The existing file was made with 16.
 
 Iterated local search like the normal generator: climb with swaps, update the rules, repeat until no
 swap and no single rule change helps, then perturb and climb again. When all rules are in use it also
-tries replacing one rule by one for another character.
+tries replacing one rule by one for another character. It skips replacements for which the separate
+effects of removing one and adding the other don't add up to an improvement, so unlike single changes
+those aren't guaranteed to be exhausted.
 
 Each search has its own counts. The effect of a change is computed exactly, including which trigrams
 are among the `trigram_precision` most frequent ones afterwards.

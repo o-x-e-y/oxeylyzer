@@ -223,6 +223,10 @@ impl ContextCounts {
         })
     }
 
+    pub fn char_total(&self) -> i64 {
+        self.chars.iter().sum()
+    }
+
     /// How often `c` comes directly after `previous` in the corpus.
     pub fn bigram(&self, previous: char, c: char) -> i64 {
         match (self.mapping.get_u(previous), self.mapping.get_u(c)) {

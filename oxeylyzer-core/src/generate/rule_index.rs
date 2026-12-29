@@ -88,10 +88,8 @@ impl RuleIndex {
         let contexts = [0, 1, 2].map(|i| context_counts.contexts[i].to_vec());
         let middles = contexts[0].iter().filter(|([_, _, b, _], _)| *b != 0);
 
-        // No other count can be higher than that of the most frequent bigram
-        let highest = bigrams.iter().map(|(_, count)| *count).max().unwrap_or(0);
-        // Up to 8 counts are added up when evaluating a change
-        if highest > (i32::MAX / 8) as i64 {
+        // Nothing can happen more often than there are characters
+        if context_counts.char_total() > i32::MAX as i64 {
             return Err(OxeylyzerError::CorpusTooLarge);
         }
 

@@ -476,9 +476,17 @@ impl<'a> State<'a> {
     fn restore(&mut self, saved: &Saved) {
         let mut any_changed = false;
 
-        for (key, rules) in saved.rules.iter().enumerate() {
-            for (from, &to) in (0u8..).zip(rules) {
-                if self.rules[key][from as usize] != to {
+        // Two magic keys can't have the same rule, not even in between. A rule can have moved from
+        // one to the other, so first remove the ones that shouldn't be there.
+        for is_removal in [true, false] {
+            for (key, rules) in saved.rules.iter().enumerate() {
+                for (from, &to) in (0u8..).zip(rules) {
+                    let current = self.rules[key][from as usize];
+                    if current == to || current.is_some() != is_removal {
+                        continue;
+                    }
+
+                    let to = to.filter(|_| !is_removal);
                     self.apply(&[RuleChange { key, from, to }]);
                     any_changed = true;
                 }
@@ -855,10 +863,11 @@ impl<'a> State<'a> {
 
                 // How often `other` comes after `key`, and then the other way around
                 let mut counts = self.key_pairs[number * size + other_number];
-                let old_bigrams = counts[0] + counts[4];
+                let old_bigrams = counts[0] as i64 + counts[4] as i64;
                 let mut add = |sign: i32, change: &BothWays| {
+                    // Only the final counts are sure to fit
                     for (count, change) in counts.iter_mut().zip(change) {
-                        *count += sign * change;
+                        *count = count.wrapping_add(sign * change);
                     }
                 };
 
@@ -893,7 +902,8 @@ impl<'a> State<'a> {
                     }
                 }
 
-                gain += (counts[0] + counts[4] - old_bigrams) as i64 * neighbor.pinky_ring;
+                let new_bigrams = counts[0] as i64 + counts[4] as i64;
+                gain += (new_bigrams - old_bigrams) * neighbor.pinky_ring;
 
                 let weigh = |weight| self.pair_weights.weigh_both(&counts, weight);
                 let i = key as usize * len + other as usize;
@@ -1087,7 +1097,7 @@ impl<'a> State<'a> {
             }
         }
 
-        if bound > 1 && changed_needed > spare_trigrams(precision) {
+        if needed > 1 && changed_needed > spare_trigrams(precision) {
             return None;
         }
 
@@ -1796,6 +1806,42 @@ mod tests {
         let analyzer = test_util::magic_analyzer();
         let search = MagicSearch::new(analyzer, &layout, 10).unwrap();
         check_random_changes(search, &layout);
+    }
+
+    #[test]
+    fn restoring_undoes_every_change() {
+        let mut layout = serde_json::to_value(test_util::opal()).unwrap();
+        layout["layers"]["main"][2] = "q v c m x  l h &two z j".into();
+        let layout = serde_json::from_value::<crate::layout::Layout>(layout).unwrap();
+        let analyzer = test_util::magic_analyzer();
+        let search = MagicSearch::new(analyzer, &layout, 10).unwrap();
+        let layout = search.analyzer.fast_layout(&layout, &[]);
+        let swaps = layout.possible_swaps.clone();
+        let mut state = State::new(&search, layout);
+        let mut rng = WyRand::new_seed(1);
+
+        for _ in 0..20 {
+            for _ in 0..5 {
+                let change = random_change(&state, &mut rng);
+                state.apply(&[change]);
+            }
+            state.update_table();
+            let saved = state.save();
+            let score = state.score();
+
+            // Rules that move from one magic key to the other, in both directions
+            for from in state.rule_chars[0].clone().iter().copied() {
+                let [a, b] = [0, 1].map(|key| state.rules[key][from as usize]);
+                for (key, to) in [(0, None), (1, None), (0, b), (1, a)] {
+                    state.apply(&[RuleChange { key, from, to }]);
+                }
+            }
+            state.perturb(&swaps, 3, &mut rng);
+            state.restore(&saved);
+
+            assert_eq!(state.score(), score);
+            assert_matches_fresh_analysis(&mut state);
+        }
     }
 
     #[test]
