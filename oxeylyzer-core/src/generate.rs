@@ -6,6 +6,7 @@ use libdof::prelude::Finger;
 use nanorand::WyRand;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
+use crate::adaptive::AdaptiveSwaps;
 use crate::analyzer_data::AnalyzerData;
 use crate::char_mapping::CharMapping;
 use crate::data::Data;
@@ -231,8 +232,9 @@ pub struct Oxeylyzer {
     pub weights: AnalyzerWeights,
     config_weights: Weights,
 
-    /// The magic keys that `data` is typed with.
+    /// The magic keys and swaps that `data` is typed with.
     magic: Arc<[MagicKey]>,
+    adaptive: Arc<AdaptiveSwaps>,
     context_counts: Option<Arc<ContextCounts>>,
 }
 
@@ -264,7 +266,8 @@ where {
             data,
             config.weights,
             config.trigram_precision,
-            Arc::new([]),
+            Default::default(),
+            Default::default(),
             context_counts,
         )
     }
@@ -274,6 +277,7 @@ where {
         weights: Weights,
         trigram_precision: usize,
         magic: Arc<[MagicKey]>,
+        adaptive: Arc<AdaptiveSwaps>,
         context_counts: Option<Arc<ContextCounts>>,
     ) -> Self {
         Self {
@@ -292,18 +296,23 @@ where {
             config_weights: weights,
 
             magic,
+            adaptive,
             context_counts,
         }
     }
 
-    /// Creates an `Oxeylyzer` for layouts with these magic keys, by rewriting the corpus into the
-    /// keys that are pressed to type it. Layouts with other magic rules need their own.
+    /// Creates an `Oxeylyzer` for layouts with these magic keys and adaptive swaps, by rewriting the
+    /// corpus into the keys that are pressed to type it. Layouts with other rules need their own.
     ///
     /// `trigram_precision` applies to the rewritten trigrams, most frequent first.
-    pub fn with_magic(&self, magic: &Arc<[MagicKey]>) -> Result<Self> {
+    pub fn with_rules(
+        &self,
+        magic: &Arc<[MagicKey]>,
+        adaptive: &Arc<AdaptiveSwaps>,
+    ) -> Result<Self> {
         let context_counts = self.context_counts()?;
-        let mapping = context_counts.mapping_with_magic(magic.len())?;
-        let keys = KeyTable::new(&mapping, magic);
+        let mapping = context_counts.key_mapping(magic, adaptive)?;
+        let keys = KeyTable::new(&mapping, magic, adaptive);
         let counts = context_counts.key_presses(&keys);
         let data = self.data.with_counts(counts, mapping, &self.config_weights);
 
@@ -312,8 +321,14 @@ where {
             self.config_weights.clone(),
             self.trigram_precision,
             magic.clone(),
+            adaptive.clone(),
             self.context_counts.clone(),
         ))
+    }
+
+    /// [`Self::with_rules`] for layouts without adaptive swaps.
+    pub fn with_magic(&self, magic: &Arc<[MagicKey]>) -> Result<Self> {
+        self.with_rules(magic, &Default::default())
     }
 
     fn context_counts(&self) -> Result<&Arc<ContextCounts>> {
@@ -327,13 +342,18 @@ where {
         &self.magic
     }
 
+    /// The adaptive swaps this analyzer was made for.
+    pub fn adaptive(&self) -> &Arc<AdaptiveSwaps> {
+        &self.adaptive
+    }
+
     /// How often the magic key at `index` is pressed, as a fraction of all key presses.
     pub fn magic_usage(&self, index: usize) -> f64 {
         self.data.get_char(MAGIC_CHARS[index]) as f64 / self.data.char_total as f64
     }
 
-    /// How often a magic rule is used, as a fraction of all key presses.
-    pub fn magic_rule_usage(&self, from: char, to: char) -> Result<f64> {
+    /// How often `to` is typed right after `from`, as a fraction of all key presses.
+    pub fn usage_after(&self, from: char, to: char) -> Result<f64> {
         let count = self.context_counts()?.bigram(from, to);
 
         Ok(count as f64 / self.data.char_total as f64)
@@ -358,16 +378,16 @@ where {
     /// ```
     pub fn fast_layout(&self, layout: &Layout, pins: &[usize]) -> FastLayout {
         let name = Some(layout.name.clone());
+        let mapping = self.mapping_for(layout);
 
         let matrix = layout
             .keys
             .iter()
-            .map(|&c| self.data.mapping.get_u(c))
+            .map(|&c| mapping.get_u(c))
             .collect::<Box<_>>();
 
         let matrix_fingers = layout.fingers.clone();
         let shape = layout.shape.clone();
-        let mapping = self.mapping.clone();
         let matrix_physical = layout.keyboard.clone();
         let metadata = layout.metadata.clone();
 
@@ -411,7 +431,27 @@ where {
             mapping,
             shape,
             magic: layout.magic.clone(),
+            adaptive: layout.adaptive.clone(),
         }
+    }
+
+    /// The mapping with the magic keys and swapped keys of the layout. If this analyzer wasn't made
+    /// for them, they would be lost when turning the layout back into a [`Layout`] otherwise.
+    fn mapping_for(&self, layout: &Layout) -> Arc<CharMapping> {
+        let magic_chars = MAGIC_CHARS[..layout.magic.len()].iter();
+        let swapped = layout.adaptive.values().flatten().flatten();
+        let missing = magic_chars
+            .chain(swapped)
+            .filter(|c| self.mapping.get_u(**c) == 0)
+            .collect::<Vec<_>>();
+
+        if missing.is_empty() {
+            return self.mapping.clone();
+        }
+
+        let mut mapping = self.mapping.as_ref().clone();
+        missing.into_iter().for_each(|c| mapping.push(*c));
+        Arc::new(mapping)
     }
 
     /// Gathers all statistics for a given layout.
@@ -732,10 +772,21 @@ where {
         score
     }
 
+    /// Keys that this analyzer has no data for are the same as empty ones.
+    fn known(&self, c: u8) -> u8 {
+        match (c as usize) < self.data.len() {
+            true => c,
+            false => 0,
+        }
+    }
+
     fn trigram_char_score(&self, layout: &FastLayout, &PosPair(p1, p2): &PosPair) -> i64 {
         if let Some(c1) = layout.char(p1)
             && let Some(c2) = layout.char(p2)
-            && let Some(t_vec) = self.per_char_trigrams.get(&[c1, c2])
+            && let Some(t_vec) = self
+                .per_char_trigrams
+                .get(&[c1, c2])
+                .or_else(|| self.per_char_trigrams.get(&[c1, c2].map(|c| self.known(c))))
         {
             self.trigram_score_iter(layout, t_vec)
         } else {
@@ -1360,26 +1411,32 @@ mod tests {
     }
 
     #[test]
-    fn cached_totals_with_magic() {
+    fn cached_totals_with_rules() {
         use nanorand::Rng;
 
-        let analyzer = test_util::magic_analyzer();
-        let mut layout = analyzer.fast_layout(&test_util::opal(), &[]);
-        let mut cache = analyzer.initialize_cache(&layout);
-        let swaps = layout.possible_swaps.clone();
-        let mut rng = WyRand::new_seed(1);
+        for (analyzer, opal) in [
+            (test_util::magic_analyzer(), test_util::opal()),
+            (test_util::adaptive_analyzer(), test_util::opal_adaptive()),
+            // Rules this analyzer doesn't have, so with keys it doesn't know
+            (test_util::monkeyracer_analyzer(), test_util::opal()),
+        ] {
+            let mut layout = analyzer.fast_layout(&opal, &[]);
+            let mut cache = analyzer.initialize_cache(&layout);
+            let swaps = layout.possible_swaps.clone();
+            let mut rng = WyRand::new_seed(1);
 
-        for _ in 0..2_000 {
-            let swap = swaps[rng.generate_range(0..swaps.len())];
-            let predicted = analyzer.score_swap_cached(&mut layout, &swap, &cache);
-            let accepted = analyzer.accept_swap(&mut layout, &swap, &mut cache);
+            for _ in 0..2_000 {
+                let swap = swaps[rng.generate_range(0..swaps.len())];
+                let predicted = analyzer.score_swap_cached(&mut layout, &swap, &cache);
+                let accepted = analyzer.accept_swap(&mut layout, &swap, &mut cache);
 
-            assert_eq!(predicted, accepted);
-            assert_eq!(cache, analyzer.initialize_cache(&layout));
-            assert_eq!(
-                cache.total_score(),
-                analyzer.score_with_precision(&layout, analyzer.trigram_precision)
-            );
+                assert_eq!(predicted, accepted);
+                assert_eq!(cache, analyzer.initialize_cache(&layout));
+                assert_eq!(
+                    cache.total_score(),
+                    analyzer.score_with_precision(&layout, analyzer.trigram_precision)
+                );
+            }
         }
     }
 

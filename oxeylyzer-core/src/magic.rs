@@ -11,8 +11,11 @@ use std::sync::Arc;
 use libdof::magic::{Magic, MagicKey as DofMagicKey};
 
 use crate::{
-    OxeylyzerError, REPLACEMENT_CHAR, Result, SHIFT_CHAR, SPACE_CHAR, analyzer_data::Counts,
-    char_mapping::CharMapping, data::Data,
+    OxeylyzerError, REPLACEMENT_CHAR, Result, SHIFT_CHAR, SPACE_CHAR,
+    adaptive::{AdaptiveSwaps, swapped_keys},
+    analyzer_data::Counts,
+    char_mapping::CharMapping,
+    data::Data,
 };
 
 /// Characters that stand for the magic keys of a layout, in order.
@@ -97,7 +100,7 @@ pub(crate) fn to_dof(keys: &[MagicKey]) -> Magic {
     Magic::new(&keys)
 }
 
-fn single_char(s: &str) -> Option<char> {
+pub(crate) fn single_char(s: &str) -> Option<char> {
     let mut chars = s.chars();
 
     match (chars.next()?, chars.next()) {
@@ -115,9 +118,20 @@ pub(crate) struct KeyTable {
 }
 
 impl KeyTable {
-    pub fn new(mapping: &CharMapping, magic: &[MagicKey]) -> Self {
+    /// When both a magic rule and a swap could type a character, the magic rule is used.
+    pub fn new(mapping: &CharMapping, magic: &[MagicKey], adaptive: &AdaptiveSwaps) -> Self {
         let len = mapping.len();
         let mut keys = (0..len).flat_map(|_| 0..len as u8).collect::<Box<[u8]>>();
+
+        for (&after, swaps) in adaptive {
+            let after = mapping.get_u(after);
+            for (key, output) in swaps.iter().flat_map(|swap| swapped_keys(swap)) {
+                if after != 0 {
+                    keys[after as usize * len + mapping.get_u(output) as usize] =
+                        mapping.get_u(key);
+                }
+            }
+        }
 
         for (key, magic_char) in magic.iter().zip(MAGIC_CHARS) {
             for (&from, &to) in &key.rules {
@@ -278,14 +292,18 @@ impl ContextCounts {
         counts
     }
 
-    /// The characters of the corpus followed by the first `amount` magic keys.
-    pub fn mapping_with_magic(&self, amount: usize) -> Result<CharMapping> {
+    /// The characters of the corpus followed by the magic keys, and then by the keys in adaptive
+    /// swaps that aren't in the corpus.
+    pub fn key_mapping(&self, magic: &[MagicKey], adaptive: &AdaptiveSwaps) -> Result<CharMapping> {
         let mut mapping = self.mapping.as_ref().clone();
 
-        for &c in &MAGIC_CHARS[..amount] {
+        for &c in &MAGIC_CHARS[..magic.len()] {
             if mapping.get_u(c) != 0 {
                 return Err(OxeylyzerError::ReservedCharacter(c));
             }
+            mapping.push(c);
+        }
+        for &c in adaptive.values().flatten().flatten() {
             mapping.push(c);
         }
 
@@ -299,9 +317,11 @@ pub(crate) fn can_be_in_rule(c: char) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
+pub(crate) mod tests {
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
+
+    use libdof::prelude::Key;
 
     use nanorand::{Rng, WyRand};
 
@@ -313,7 +333,7 @@ mod tests {
         weights::Config,
     };
 
-    fn repo_file(path: &str) -> std::path::PathBuf {
+    pub(crate) fn repo_file(path: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
     }
 
@@ -321,7 +341,7 @@ mod tests {
         Layout::load(repo_file("static/layouts/opal.dof")).unwrap()
     }
 
-    fn magic_key(label: &str, rules: &str) -> MagicKey {
+    pub(crate) fn magic_key(label: &str, rules: &str) -> MagicKey {
         MagicKey {
             label: label.into(),
             rules: rules
@@ -334,7 +354,7 @@ mod tests {
         }
     }
 
-    fn cleaned(text: &str) -> Vec<char> {
+    pub(crate) fn cleaned(text: &str) -> Vec<char> {
         let cleaner = CorpusCleaner::builder()
             .with_chars('a'..='z')
             .qwerty_punctuation_mappings(true)
@@ -344,36 +364,61 @@ mod tests {
         text.chars().clean_corpus(&cleaner).flatten().collect()
     }
 
-    fn monkeyracer() -> Vec<char> {
+    pub(crate) fn monkeyracer() -> Vec<char> {
         let path = repo_file("../static/text/monkeyracer/mr.txt");
         cleaned(&std::fs::read_to_string(path).unwrap())
     }
 
-    /// Types the text one character at a time.
-    fn press_keys(text: &[char], magic: &[MagicKey]) -> Vec<char> {
-        let mut pressed = Vec::new();
+    /// Types the text one character at a time, by trying what each key would do.
+    pub(crate) fn press_keys(
+        text: &[char],
+        magic: &[MagicKey],
+        adaptive: &AdaptiveSwaps,
+    ) -> Vec<char> {
+        let swaps = crate::adaptive::to_dof(adaptive);
+        let swapped = adaptive.values().flatten().flatten().copied();
+        let keys = text.iter().copied().chain(swapped).collect::<HashSet<_>>();
+        let mut known = HashMap::new();
 
-        for i in 0..text.len() {
-            let mut key = text[i];
-            if i > 0 {
-                for (m, magic_char) in magic.iter().zip(MAGIC_CHARS) {
-                    if m.rules.get(&text[i - 1]) == Some(&text[i]) {
-                        key = magic_char;
-                    }
+        let press = |previous: Option<char>, c: char| {
+            let Some(previous) = previous else {
+                return c;
+            };
+            for (m, magic_char) in magic.iter().zip(MAGIC_CHARS) {
+                if m.rules.get(&previous) == Some(&c) {
+                    return magic_char;
                 }
             }
-            pressed.push(key);
-        }
 
-        pressed
+            let types_c = |key: &&char| {
+                swaps.output(&previous.to_string(), &Key::Char(**key)) == &Key::Char(c)
+            };
+            let matching = keys.iter().filter(types_c).collect::<Vec<_>>();
+            assert_eq!(matching.len(), 1, "{previous}{c}");
+            *matching[0]
+        };
+
+        (0..text.len())
+            .map(|i| {
+                let pair = (i.checked_sub(1).map(|i| text[i]), text[i]);
+                *known.entry(pair).or_insert_with(|| press(pair.0, pair.1))
+            })
+            .collect()
     }
 
     /// Asserts that every table of the analyzer matches n-grams counted directly on the pressed
     /// keys. This includes n-grams that should not occur.
-    fn assert_matches_pressed_keys(text: &[char], magic: Vec<MagicKey>) {
+    pub(crate) fn assert_matches_pressed_keys(
+        text: &[char],
+        magic: Vec<MagicKey>,
+        adaptive: AdaptiveSwaps,
+    ) {
         let base = Oxeylyzer::new(text.iter().collect(), Config::with_defaults());
-        let data = base.with_magic(&magic.clone().into()).unwrap().data;
-        let pressed = press_keys(text, &magic);
+        let pressed = press_keys(text, &magic, &adaptive);
+        let data = base
+            .with_rules(&magic.into(), &adaptive.into())
+            .unwrap()
+            .data;
         let len = data.len();
 
         let count = |offsets: &[usize]| {
@@ -415,7 +460,7 @@ mod tests {
 
     #[test]
     fn opal_matches_pressed_keys() {
-        assert_matches_pressed_keys(&monkeyracer(), opal().magic.to_vec());
+        assert_matches_pressed_keys(&monkeyracer(), opal().magic.to_vec(), AdaptiveSwaps::new());
     }
 
     #[test]
@@ -434,7 +479,7 @@ mod tests {
                     magic[key].rules.insert(from, to);
                 }
             }
-            assert_matches_pressed_keys(text, magic);
+            assert_matches_pressed_keys(text, magic, AdaptiveSwaps::new());
         }
     }
 
@@ -463,10 +508,14 @@ mod tests {
             "aee aeea eae",
         ] {
             for rules in rules {
-                assert_matches_pressed_keys(&cleaned(text), vec![magic_key("a", rules)]);
+                assert_matches_pressed_keys(
+                    &cleaned(text),
+                    vec![magic_key("a", rules)],
+                    AdaptiveSwaps::new(),
+                );
             }
             let two = vec![magic_key("a", "ee ab"), magic_key("b", "ae ea bb")];
-            assert_matches_pressed_keys(&cleaned(text), two);
+            assert_matches_pressed_keys(&cleaned(text), two, AdaptiveSwaps::new());
         }
     }
 
@@ -474,17 +523,25 @@ mod tests {
     fn rules_apply_to_output_not_to_pressed_keys() {
         // the second e is typed with magic, and the third one still repeats that e
         assert_eq!(
-            press_keys(&['e', 'e', 'e'], &[magic_key("a", "ee")]),
+            press_keys(
+                &['e', 'e', 'e'],
+                &[magic_key("a", "ee")],
+                &AdaptiveSwaps::new()
+            ),
             ['e', '★', '★']
         );
-        assert_matches_pressed_keys(&['e', 'e', 'e'], vec![magic_key("a", "ee")]);
+        assert_matches_pressed_keys(
+            &['e', 'e', 'e'],
+            vec![magic_key("a", "ee")],
+            AdaptiveSwaps::new(),
+        );
     }
 
     #[test]
     fn no_rules_changes_nothing() {
         let text = monkeyracer();
-        assert_matches_pressed_keys(&text, vec![magic_key("a", "")]);
-        assert_matches_pressed_keys(&text, vec![]);
+        assert_matches_pressed_keys(&text, vec![magic_key("a", "")], AdaptiveSwaps::new());
+        assert_matches_pressed_keys(&text, vec![], AdaptiveSwaps::new());
     }
 
     #[test]

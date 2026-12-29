@@ -425,7 +425,7 @@ impl<'a> State<'a> {
             frequent: Frequent::default(),
             pairs_with_key: search.index.pairs_with_char.clone(),
             key_pairs: search.key_pairs.clone(),
-            keys: KeyTable::new(&analyzer.mapping, &[]),
+            keys: KeyTable::new(&analyzer.mapping, &[], &Default::default()),
             rules: vec![vec![None; search.index.len()].into(); analyzer.magic().len()].into(),
             rules_to: vec![Vec::new(); len].into(),
             outputs: vec![Arc::new([]) as Arc<[u8]>; len].into(),

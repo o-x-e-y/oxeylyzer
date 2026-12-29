@@ -47,8 +47,8 @@ pub(crate) fn qwerty() -> &'static FastLayout {
     })
 }
 
-/// An analyzer for [`opal`], with data from monkeyracer.
-pub(crate) fn magic_analyzer() -> &'static Oxeylyzer {
+/// An analyzer without any rules, with data from monkeyracer.
+pub(crate) fn monkeyracer_analyzer() -> &'static Oxeylyzer {
     static GEN: OnceLock<Oxeylyzer> = OnceLock::new();
     GEN.get_or_init(|| {
         let base = PathBuf::from(concat!(std::env!("CARGO_MANIFEST_DIR"), "/.."));
@@ -61,13 +61,34 @@ pub(crate) fn magic_analyzer() -> &'static Oxeylyzer {
         let data = Data::from_paths(&[text], "monkeyracer", &cleaner).unwrap();
 
         Oxeylyzer::new(data, config)
-            .with_magic(&opal().magic)
+    })
+}
+
+/// An analyzer for [`opal`], with data from monkeyracer.
+pub(crate) fn magic_analyzer() -> &'static Oxeylyzer {
+    static GEN: OnceLock<Oxeylyzer> = OnceLock::new();
+    GEN.get_or_init(|| monkeyracer_analyzer().with_magic(&opal().magic).unwrap())
+}
+
+/// An analyzer for [`opal_adaptive`], with data from monkeyracer.
+pub(crate) fn adaptive_analyzer() -> &'static Oxeylyzer {
+    static GEN: OnceLock<Oxeylyzer> = OnceLock::new();
+    GEN.get_or_init(|| {
+        let opal = opal_adaptive();
+        monkeyracer_analyzer()
+            .with_rules(&opal.magic, &opal.adaptive)
             .unwrap()
     })
 }
 
 pub(crate) fn opal() -> Layout {
     let path = "/static/layouts/opal.dof";
+    Layout::load(format!("{}{path}", std::env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// Opal with its adaptive swaps.
+pub(crate) fn opal_adaptive() -> Layout {
+    let path = "/static/layouts/opal_adaptive.dof";
     Layout::load(format!("{}{path}", std::env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 

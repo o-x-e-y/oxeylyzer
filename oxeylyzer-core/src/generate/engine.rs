@@ -70,20 +70,21 @@ pub fn filtered_swaps(based_on: &FastLayout, pins: &[usize]) -> Vec<PosPair> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generate::test_util;
+    use crate::{generate::test_util, layout::Layout};
 
     fn assert_engine<E: Engine>(_: &E) {}
 
-    /// Checks that seeds are respected and that a magic key is treated like any other key.
-    fn assert_generates_with_magic<E: Engine>(engine: E) {
-        let analyzer = test_util::magic_analyzer();
-        let opal = analyzer.fast_layout(&test_util::opal(), &[]);
+    /// Checks that seeds are respected, that a magic key is treated like any other key and that the
+    /// rules stay the same.
+    fn assert_generates_with_rules<E: Engine>(engine: E, analyzer: &Oxeylyzer, opal: &Layout) {
+        let opal = analyzer.fast_layout(opal, &[]);
         let score = |l: &FastLayout| analyzer.initialize_cache(l).total_score();
         let magic = analyzer.mapping.get_u(crate::magic::MAGIC_CHARS[0]);
 
         let generated = engine.generate_seeded(&opal, &[], 1);
         test_util::assert_valid(&opal, &generated);
         assert_eq!(generated.magic, opal.magic);
+        assert_eq!(generated.adaptive, opal.adaptive);
         assert_eq!(generated, engine.generate_seeded(&opal, &[], 1));
         assert_ne!(generated.keys, engine.generate_seeded(&opal, &[], 2).keys);
 
@@ -100,35 +101,58 @@ mod tests {
     }
 
     #[test]
-    fn all_engines_generate_magic_layouts() {
+    fn all_engines_generate_layouts_with_rules() {
         use crate::generate::{annealing::*, depth::*, hill_climber::*, ils::*, lahc::*};
 
-        let analyzer = test_util::magic_analyzer();
-
-        assert_generates_with_magic(CachedHillClimber { analyzer });
-        assert_generates_with_magic(IteratedLocalSearch {
-            analyzer,
-            perturb_swaps: 4,
-            rounds: 2,
-        });
-        assert_generates_with_magic(SimulatedAnnealing {
-            analyzer,
-            cooling: 0.999,
-            iters: 2_000,
-        });
-        assert_generates_with_magic(LateAcceptanceHillClimbing {
-            analyzer,
-            history: 100,
-            iters: 5_000,
-        });
-        assert_generates_with_magic(DepthTwoHillClimber {
-            analyzer,
-            max_moves: 1,
-        });
-        assert_generates_with_magic(VariableNeighborhoodDescent {
-            analyzer,
-            max_escapes: 0,
-        });
+        for (analyzer, opal) in [
+            (test_util::magic_analyzer(), test_util::opal()),
+            (test_util::adaptive_analyzer(), test_util::opal_adaptive()),
+        ] {
+            assert_generates_with_rules(CachedHillClimber { analyzer }, analyzer, &opal);
+            assert_generates_with_rules(
+                IteratedLocalSearch {
+                    analyzer,
+                    perturb_swaps: 4,
+                    rounds: 2,
+                },
+                analyzer,
+                &opal,
+            );
+            assert_generates_with_rules(
+                SimulatedAnnealing {
+                    analyzer,
+                    cooling: 0.999,
+                    iters: 2_000,
+                },
+                analyzer,
+                &opal,
+            );
+            assert_generates_with_rules(
+                LateAcceptanceHillClimbing {
+                    analyzer,
+                    history: 100,
+                    iters: 5_000,
+                },
+                analyzer,
+                &opal,
+            );
+            assert_generates_with_rules(
+                DepthTwoHillClimber {
+                    analyzer,
+                    max_moves: 1,
+                },
+                analyzer,
+                &opal,
+            );
+            assert_generates_with_rules(
+                VariableNeighborhoodDescent {
+                    analyzer,
+                    max_escapes: 0,
+                },
+                analyzer,
+                &opal,
+            );
+        }
     }
 
     #[test]

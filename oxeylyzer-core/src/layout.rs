@@ -4,6 +4,7 @@ use libdof::{combos::Combos, prelude::*};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    adaptive::{self, AdaptiveSwaps},
     fast_layout::FastLayout,
     magic::{self, MAGIC_CHARS, MagicKey},
     *,
@@ -88,9 +89,16 @@ pub struct Layout {
     /// The magic keys on the layout. In [`Self::keys`], each one is represented by the character at
     /// the same index in [`MAGIC_CHARS`].
     pub magic: Arc<[MagicKey]>,
+    /// Which keys trade places after certain characters.
+    pub adaptive: Arc<AdaptiveSwaps>,
 }
 
 impl Layout {
+    /// Whether some characters are typed with a different key after certain other ones.
+    pub fn has_rules(&self) -> bool {
+        !self.magic.is_empty() || !self.adaptive.is_empty()
+    }
+
     /// Loads a layout from a JSON file. This JSON file should use the [`Dof`](libdof::Dof) format,
     /// signified by its `.dof` extension.
     ///
@@ -142,6 +150,7 @@ impl TryFrom<Dof> for Layout {
 
         let labels = dof.main_layer().keys().filter_map(Key::magic_label);
         let magic = magic::from_dof(labels, dof.magic())?;
+        let adaptive = adaptive::from_dof(dof.adaptive())?;
 
         let keys = dof
             .main_layer()
@@ -208,6 +217,7 @@ impl TryFrom<Dof> for Layout {
             shape,
             metadata,
             magic,
+            adaptive,
         })
     }
 }
@@ -283,6 +293,7 @@ impl From<Layout> for Dof {
             layers: BTreeMap::from_iter([("main".into(), main_layer.into())]),
             anchor,
             magic: magic::to_dof(&layout.magic),
+            adaptive: adaptive::to_dof(&layout.adaptive),
             combos: Combos::default(),
             fingering: fingering.into(),
             fingering_name,
@@ -319,6 +330,7 @@ impl From<FastLayout> for Layout {
             shape: layout.shape,
             metadata: layout.metadata.clone(),
             magic: layout.magic,
+            adaptive: layout.adaptive,
         }
     }
 }

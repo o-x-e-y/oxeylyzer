@@ -71,9 +71,9 @@ fn main() -> anyhow::Result<()> {
         None => std::thread::available_parallelism()?.get(),
     };
 
-    let fixed = match layout.magic.is_empty() {
-        true => None,
-        false => Some(base.with_magic(&layout.magic)?),
+    let fixed = match layout.has_rules() {
+        false => None,
+        true => Some(base.with_rules(&layout.magic, &layout.adaptive)?),
     };
     let fixed = fixed.as_ref().unwrap_or(&base);
 
@@ -157,9 +157,11 @@ impl Run {
 
         // Scored from scratch, so a mistake in the search can't hide itself
         let score = |layout: &FastLayout| -> anyhow::Result<[i64; 2]> {
-            let own = match layout.magic == *analyzer.magic() {
+            let is_same =
+                layout.magic == *analyzer.magic() && layout.adaptive == *analyzer.adaptive();
+            let own = match is_same {
                 true => None,
-                false => Some(analyzer.with_magic(&layout.magic)?),
+                false => Some(analyzer.with_rules(&layout.magic, &layout.adaptive)?),
             };
             let analyzer = own.as_ref().unwrap_or(analyzer);
 
@@ -240,5 +242,10 @@ fn rules(layout: &FastLayout) -> String {
         format!("[{}]", rules.collect::<Vec<_>>().join(" "))
     });
 
-    keys.collect()
+    let swaps = layout.adaptive.iter().map(|(after, swaps)| {
+        let swaps = swaps.iter().map(String::from_iter).collect::<Vec<_>>();
+        format!("({after}: {})", swaps.join(" "))
+    });
+
+    keys.chain(swaps).collect()
 }

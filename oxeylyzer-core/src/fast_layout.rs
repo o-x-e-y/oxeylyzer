@@ -7,6 +7,7 @@ use nanorand::WyRand;
 use serde::Serialize;
 
 use crate::{
+    adaptive::AdaptiveSwaps,
     char_mapping::CharMapping,
     layout::{LayoutMetadata, Pos, PosPair},
     magic::MagicKey,
@@ -67,6 +68,8 @@ pub struct FastLayout {
     pub shape: Shape,
     /// The magic keys on the layout, see [`Layout::magic`](crate::layout::Layout::magic).
     pub magic: Arc<[MagicKey]>,
+    /// Which keys trade places after certain characters.
+    pub adaptive: Arc<AdaptiveSwaps>,
 }
 
 impl FastLayout {

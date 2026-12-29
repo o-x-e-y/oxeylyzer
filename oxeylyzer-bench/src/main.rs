@@ -40,9 +40,9 @@ fn main() -> anyhow::Result<()> {
             .or_else(|| saved.values().next())
             .with_context(|| format!("no layouts found for language '{language}'"))?,
     };
-    let analyzer = match basis_layout.magic.is_empty() {
-        true => analyzer,
-        false => analyzer.with_magic(&basis_layout.magic)?,
+    let analyzer = match basis_layout.has_rules() {
+        false => analyzer,
+        true => analyzer.with_rules(&basis_layout.magic, &basis_layout.adaptive)?,
     };
     let basis = analyzer.fast_layout(basis_layout, &[]);
 

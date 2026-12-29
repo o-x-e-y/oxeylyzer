@@ -4,6 +4,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use itertools::{EitherOrBoth, Itertools};
+use oxeylyzer_core::adaptive::swapped_keys;
 use oxeylyzer_core::fast_layout::*;
 use oxeylyzer_core::generate::LayoutStats;
 use oxeylyzer_core::generate::engine::Engine;
@@ -34,15 +35,51 @@ pub fn heatmap_string(layout: &FastLayout, data: &AnalyzerData) -> String {
         .collect()
 }
 
+/// Shows the rules of each magic key and the adaptive swaps, and how much they are used. Empty for
+/// layouts that have neither.
+pub fn rules_string(analyzer: &Oxeylyzer) -> Result<String> {
+    let mut buf = magic_string(analyzer)?;
+
+    if !analyzer.adaptive().is_empty() {
+        writeln!(&mut buf, "Adaptive swaps:")?;
+    }
+    for (after, swaps) in analyzer.adaptive().iter() {
+        let swaps = swaps
+            .iter()
+            .map(|swap| {
+                let usage = swapped_keys(swap)
+                    .filter(|(_, to)| {
+                        // Magic rules go before swaps
+                        !analyzer
+                            .magic()
+                            .iter()
+                            .any(|key| key.rules.get(after) == Some(to))
+                    })
+                    .map(|(_, to)| analyzer.usage_after(*after, to))
+                    .sum::<oxeylyzer_core::Result<f64>>()?;
+                let keys = match swap.as_slice() {
+                    [a, b] => format!("{a} <-> {b}"),
+                    swap => swap.iter().chain(swap.first()).join(" -> "),
+                };
+
+                Ok(format!("{keys} {:.3}%", usage * 100.0))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        writeln!(&mut buf, "  after {after}: {}", swaps.join("   "))?;
+    }
+
+    Ok(buf)
+}
+
 /// Shows the rules of each magic key and how much they are used, most used first.
-pub fn magic_string(analyzer: &Oxeylyzer) -> Result<String> {
+fn magic_string(analyzer: &Oxeylyzer) -> Result<String> {
     let mut buf = String::new();
 
     for (i, (key, magic_char)) in analyzer.magic().iter().zip(MAGIC_CHARS).enumerate() {
         let (repeats, rules) = key
             .rules
             .iter()
-            .map(|(&from, &to)| Ok((from, to, analyzer.magic_rule_usage(from, to)? * 100.0)))
+            .map(|(&from, &to)| Ok((from, to, analyzer.usage_after(from, to)? * 100.0)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .sorted_by(|(.., a), (.., b)| b.total_cmp(a))
@@ -80,8 +117,9 @@ pub fn analyze_layout(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<Strin
     let stats = analyzer.get_layout_stats(layout);
 
     writeln!(&mut buf, "{}\n", heatmap_string(layout, &analyzer.data))?;
-    if !analyzer.magic().is_empty() {
-        writeln!(&mut buf, "{}", magic_string(analyzer)?)?;
+    let rules = rules_string(analyzer)?;
+    if !rules.is_empty() {
+        writeln!(&mut buf, "{rules}")?;
     }
     write!(
         &mut buf,
@@ -138,8 +176,8 @@ pub fn generate_layouts<E: Engine>(
             (*score as f64) / (analyzer.data.char_total as f64) / 100.0,
             heatmap_string(layout, &analyzer.data),
         )?;
-        if layout.magic != based_on.magic {
-            writeln!(&mut buf, "{}", magic_string(&analyzer)?)?;
+        if layout.magic != based_on.magic || layout.adaptive != based_on.adaptive {
+            writeln!(&mut buf, "{}", rules_string(&analyzer)?)?;
         }
     }
 

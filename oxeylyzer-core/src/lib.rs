@@ -5,6 +5,7 @@
 
 #![warn(missing_docs)]
 
+pub mod adaptive;
 /// Data structures for analyzing layout performance.
 pub mod analyzer_data;
 /// Mapping between characters and internal byte representations.
@@ -87,6 +88,12 @@ pub enum OxeylyzerError {
         /// The output of the rule.
         to: String,
     },
+    /// The adaptive swaps don't come after exactly one character.
+    #[error(
+        "Adaptive swaps after '{0}' are not supported, there has to be exactly one leading \
+        character."
+    )]
+    UnsupportedAdaptiveSwap(String),
     /// Two magic keys can type the same character in the same place.
     #[error(
         "Magic keys '{}' and '{}' both have the rule '{from}' -> '{to}', so it's unclear which one \
@@ -115,7 +122,8 @@ pub enum OxeylyzerError {
     RepeatedKey(char),
     /// The language data is too old to analyze magic keys with.
     #[error(
-        "The data for language '{0}' doesn't contain what is needed to analyze magic keys. \
+        "The data for language '{0}' doesn't contain what is needed to analyze magic keys and \
+        adaptive swaps. \
         Run `load {0}` to generate it again from the corpus."
     )]
     MissingContextNgrams(String),

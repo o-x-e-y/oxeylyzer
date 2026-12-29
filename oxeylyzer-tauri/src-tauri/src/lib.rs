@@ -418,7 +418,7 @@ fn custom_fast_layout(
             ));
         }
         for (i, &c) in chars.iter().enumerate() {
-            fl.keys[i] = engine.mapping.get_u(c);
+            fl.keys[i] = fl.mapping.get_u(c);
         }
     }
 

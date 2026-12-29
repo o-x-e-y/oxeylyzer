@@ -301,9 +301,14 @@ impl Repl {
 
     /// The analyzer for this layout's magic rules.
     fn analyzer_for(&self, layout: &Layout) -> Result<Arc<Oxeylyzer>> {
-        match layout.magic.is_empty() {
-            true => Ok(self.layout_gen.clone()),
-            false => Ok(Arc::new(self.layout_gen.with_magic(&layout.magic)?)),
+        match layout.has_rules() {
+            false => Ok(self.layout_gen.clone()),
+            true => {
+                let analyzer = self
+                    .layout_gen
+                    .with_rules(&layout.magic, &layout.adaptive)?;
+                Ok(Arc::new(analyzer))
+            }
         }
     }
 
@@ -459,8 +464,9 @@ impl Repl {
             Some(_) if layout.magic.is_empty() => return Err(ReplError::NoMagicKeys),
             Some(max_rules) => {
                 let search = MagicSearch::new(&self.layout_gen, &layout.clone().into(), max_rules)?;
-                let analyzer_for =
-                    |l: &FastLayout| Ok(Arc::new(self.layout_gen.with_magic(&l.magic)?));
+                let analyzer_for = |l: &FastLayout| {
+                    Ok(Arc::new(self.layout_gen.with_rules(&l.magic, &l.adaptive)?))
+                };
 
                 self.thread_pool
                     .install(|| generate_layouts(&search, analyzer_for, count, &layout, &pins))?
@@ -591,8 +597,9 @@ impl Repl {
         )?;
 
         for (name, analyzer) in [(name1, a1), (name2, a2)] {
-            if !analyzer.magic().is_empty() {
-                write!(&mut buf, "\n{name}\n{}", magic_string(&analyzer)?)?;
+            let rules = rules_string(&analyzer)?;
+            if !rules.is_empty() {
+                write!(&mut buf, "\n{name}\n{rules}")?;
             }
         }
 
@@ -1095,7 +1102,7 @@ impl Repl {
         self.saved = saved;
         self.temp_generated
             .iter_mut()
-            .filter(|l| l.magic.is_empty())
+            .filter(|l| !l.has_rules())
             .for_each(|l| *l = self.layout_gen.fast_layout(l, &[]).into());
 
         Ok(())
@@ -1335,16 +1342,15 @@ mod tests {
     }
 
     #[test]
-    fn magic_layouts_can_be_analyzed_generated_and_saved() {
+    fn layouts_with_rules_can_be_analyzed_generated_and_saved() {
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let root = std::env::temp_dir().join(format!("oxeylyzer-magic-{}", std::process::id()));
         let layouts = root.join("static/layouts/magic");
         std::fs::create_dir_all(&layouts).unwrap();
-        std::fs::copy(
-            repo.join("oxeylyzer-core/static/layouts/opal.dof"),
-            layouts.join("opal.dof"),
-        )
-        .unwrap();
+        for name in ["opal.dof", "opal_adaptive.dof"] {
+            let from = repo.join("oxeylyzer-core/static/layouts").join(name);
+            std::fs::copy(from, layouts.join(name)).unwrap();
+        }
 
         let cleaner = CorpusCleaner::builder()
             .with_chars('a'..='z')
@@ -1394,6 +1400,23 @@ mod tests {
         }
 
         reloaded.swap("opal", &["b*".into()]).unwrap();
+
+        let ReplResponse::SingleLayout { printable, .. } = repl.analyze("opal-adaptive").unwrap()
+        else {
+            panic!("analyze returns a layout")
+        };
+        assert!(printable.contains("after u: e <-> o"), "{printable}");
+        repl.compare("opal", "opal-adaptive").unwrap();
+        repl.generate(Some("opal-adaptive"), Some(1), None, None)
+            .unwrap();
+        repl.save("0", Some("with-swaps".into())).unwrap();
+        let (_, opal_adaptive) = repl.layout("opal-adaptive").unwrap();
+        let (_, saved) = Repl::new(reloaded.dirs.clone())
+            .unwrap()
+            .layout("with-swaps")
+            .unwrap();
+        assert_eq!(saved.adaptive, opal_adaptive.adaptive);
+        assert_ne!(saved.keys, opal_adaptive.keys);
 
         repl.generate(Some("opal"), Some(1), Some("*nstdkreai".into()), Some(3))
             .unwrap();

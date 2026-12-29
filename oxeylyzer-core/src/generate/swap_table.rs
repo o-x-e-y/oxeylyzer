@@ -602,6 +602,10 @@ mod tests {
         let analyzer = test_util::magic_analyzer();
         let opal = analyzer.fast_layout(&test_util::opal(), &[]);
         assert_scores_match(analyzer, &opal);
+
+        let analyzer = test_util::adaptive_analyzer();
+        let opal = analyzer.fast_layout(&test_util::opal_adaptive(), &[]);
+        assert_scores_match(analyzer, &opal);
     }
 
     #[test]
