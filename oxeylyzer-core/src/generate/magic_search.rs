@@ -2330,7 +2330,9 @@ impl<'a> State<'a> {
     fn apply_moves(&mut self, moves: &[Move]) {
         let index = &self.search.index;
         let size = index.size();
-        for m in moves {
+        // These are only needed to try other rules and swaps
+        let searches = self.search.max_rules.is_some() || self.search.max_swaps.is_some();
+        for m in moves.iter().filter(|_| searches) {
             let together = &index.pairs_together[index.pair_number(m.pair) * index.pair_amount()..];
             let (old, new) = (index.number(m.old_key), index.number(m.new_key));
 
@@ -2342,7 +2344,7 @@ impl<'a> State<'a> {
             }
         }
 
-        if self.candidates.is_some() {
+        if searches && self.candidates.is_some() {
             let keys = moves.iter().flat_map(|m| [m.old_key, m.new_key]);
             let index = &self.search.index;
             let mut numbers = keys.map(|key| index.number(key)).collect::<Vec<_>>();
@@ -2361,7 +2363,7 @@ impl<'a> State<'a> {
         for &i in &self.changes.changed_pairs {
             let change = self.changes.pairs[i as usize];
             let (a, b) = (i as usize / len, i as usize % len);
-            if index.has_number(a as u8) && index.has_number(b as u8) {
+            if searches && index.has_number(a as u8) && index.has_number(b as u8) {
                 let (a, b) = (index.number(a as u8), index.number(b as u8));
                 for (d, change) in change.into_iter().enumerate() {
                     self.key_pairs[a * size + b][d] += change as i32;
