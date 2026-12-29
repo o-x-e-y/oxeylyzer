@@ -188,19 +188,9 @@ impl Arrangement {
 pub(crate) struct Scratch {
     moved: Box<[PerFinger]>,
     swapped: Box<[i64]>,
-    without: Box<[WithoutKey]>,
     /// What the others are for.
     fingers: Box<[u8]>,
     counts_version: Option<u64>,
-}
-
-/// The finger that a key is on, if it didn't have that key.
-#[derive(Clone, Copy, Default)]
-struct WithoutKey {
-    /// How much the off home cost changes.
-    off_home: i64,
-    /// How often the most used key that is left is used.
-    most_used: i64,
 }
 
 impl SwapTable {
@@ -347,7 +337,6 @@ impl SwapTable {
         Scratch {
             moved: vec![[0; FINGERS]; self.len].into(),
             swapped: vec![0; self.len * self.len].into(),
-            without: vec![WithoutKey::default(); self.len].into(),
             fingers: vec![0; self.len].into(),
             counts_version: None,
         }
@@ -365,9 +354,11 @@ impl SwapTable {
     fn update_costs(&self, arrangement: &mut Arrangement) {
         let len = self.len;
         let Arrangement { keys, costs, .. } = arrangement;
-        costs.fill(0);
 
         for (position, costs) in costs.chunks_exact_mut(len).enumerate() {
+            for (cost, count) in costs.iter_mut().zip(&self.counts) {
+                *cost = self.bottom_row[position] * count;
+            }
             for (distances, pairs) in self.distances.iter().zip(&self.pairs) {
                 for (other, &key) in keys.iter().enumerate() {
                     let distance = distances[position * len + other];
@@ -391,13 +382,19 @@ impl SwapTable {
             ..
         } = arrangement;
 
-        // This has every pair twice, once from each side
-        let pairs = keys
+        let bottom_row = keys
+            .iter()
+            .zip(&self.bottom_row)
+            .map(|(key, cost)| self.counts[*key as usize] * cost)
+            .sum::<i64>();
+
+        let costs = keys
             .iter()
             .enumerate()
             .map(|(position, key)| costs[position * self.len + *key as usize])
-            .sum::<i64>()
-            / 2;
+            .sum::<i64>();
+        // This has every pair twice, once from each side
+        let pairs = (costs - bottom_row) / 2;
 
         let score = &self.patterns.score;
         let finger = |key: u8| fingers[key as usize] as usize;
@@ -423,11 +420,6 @@ impl SwapTable {
             .map(|&(key, count)| self.patterns.moved_all[finger(key)] * count)
             .sum::<i64>();
 
-        let bottom_row = keys
-            .iter()
-            .zip(&self.bottom_row)
-            .map(|(key, cost)| self.counts[*key as usize] * cost)
-            .sum::<i64>();
         let mut total = [0; FINGERS];
         let mut most_used = [0; FINGERS];
         for (&finger, &count) in fingers.iter().zip(&self.counts) {
@@ -562,7 +554,7 @@ impl SwapTable {
 
         if !is_same {
             self.score_trigram_moves(&arrangement.fingers, scratch);
-            self.score_without_keys(&arrangement.fingers, scratch);
+            self.score_off_home_moves(&arrangement.fingers, scratch);
             scratch.fingers.copy_from_slice(&arrangement.fingers);
             scratch.counts_version = Some(self.counts_version);
         }
@@ -601,16 +593,8 @@ impl SwapTable {
             }
         }
 
-        let (count_a, count_b) = (self.counts[a], self.counts[b]);
-        score += (self.bottom_row[p2] - self.bottom_row[p1]) * (count_a - count_b);
-
         let (f1, f2) = (self.fingers[p1] as usize, self.fingers[p2] as usize);
         if f1 != f2 {
-            // Adding a key adds either that key or the one that was used the most to what's off home
-            let (without_a, without_b) = (scratch.without[a], scratch.without[b]);
-            score += without_a.off_home + self.off_home[f1] * count_b.min(without_a.most_used);
-            score += without_b.off_home + self.off_home[f2] * count_a.min(without_b.most_used);
-
             let (moved_a, moved_b) = (&scratch.moved[a], &scratch.moved[b]);
             score += moved_a[f2] - moved_a[f1] + moved_b[f1] - moved_b[f2];
             score += scratch.swapped[a.min(b) * len + a.max(b)];
@@ -619,31 +603,41 @@ impl SwapTable {
         Some(score)
     }
 
-    /// Calculates what is left of the finger of each key without that key.
-    fn score_without_keys(&self, fingers: &[u8], scratch: &mut Scratch) {
+    /// Adds how much moving a key to each finger changes what is off home to the trigram scores.
+    fn score_off_home_moves(&self, fingers: &[u8], scratch: &mut Scratch) {
         // The key that each finger uses the most, and how often that and the next one are used
         let mut most_used = [(0, 0, 0); FINGERS];
         for (key, (&finger, &count)) in fingers.iter().zip(&self.counts).enumerate() {
-            let (most_used_key, most, second) = &mut most_used[finger as usize];
+            let (home, most, second) = &mut most_used[finger as usize];
             if count > *most {
-                (*most_used_key, *most, *second) = (key, count, *most);
+                (*home, *most, *second) = (key, count, *most);
             } else {
                 *second = count.max(*second);
             }
         }
 
-        for (key, without) in scratch.without.iter_mut().enumerate() {
-            let finger = fingers[key] as usize;
-            let (most_used_key, most, second) = most_used[finger];
-            // Without its most used key, the next one becomes the home key
-            let (most_used, less_off_home) = match key == most_used_key {
-                true => (second, second),
-                false => (most, self.counts[key]),
-            };
-            *without = WithoutKey {
-                off_home: -self.off_home[finger] * less_off_home,
-                most_used,
-            };
+        // Either the moved key is off home, or the one that was used the most until then
+        let most = most_used.map(|(_, most, _)| most);
+        for (moved, &count) in scratch.moved.iter_mut().zip(&self.counts) {
+            for ((score, cost), most) in moved.iter_mut().zip(&self.off_home).zip(most) {
+                *score += cost * count.min(most);
+            }
+        }
+
+        for (finger, (home, most, second)) in most_used.into_iter().enumerate() {
+            let cost = self.off_home[finger];
+            if cost == 0 || most == 0 {
+                continue;
+            }
+            // Without the most used key, the next one isn't off home anymore
+            scratch.moved[home][finger] += cost * (second - most);
+            // When that is the other key of a swap, the moved key isn't compared to it
+            for (key, &count) in self.counts.iter().enumerate() {
+                if count > second {
+                    let change = cost * (second - count.min(most));
+                    scratch.swapped[key.min(home) * self.len + key.max(home)] += change;
+                }
+            }
         }
     }
 
