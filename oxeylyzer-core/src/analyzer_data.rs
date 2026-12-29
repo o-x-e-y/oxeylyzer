@@ -214,17 +214,6 @@ impl AnalyzerData {
             trigrams[i] = (convert_f(f) * trigram_total as f64) as i64;
         }
 
-        let gen_trigrams = data
-            .trigrams
-            .into_iter()
-            .map(|([c1, c2, c3], f)| {
-                let u1 = mapping.get_u(c1);
-                let u2 = mapping.get_u(c2);
-                let u3 = mapping.get_u(c3);
-                ([u1, u2, u3], (convert_f(f) * trigram_total as f64) as i64)
-            })
-            .collect::<Vec<_>>();
-
         let counts = Counts {
             chars,
             bigrams,
@@ -244,7 +233,7 @@ impl AnalyzerData {
             skipgram3_total,
             trigram_total,
 
-            ..Self::from_counts(counts, gen_trigrams, mapping, weights)
+            ..Self::from_counts(counts, mapping, weights)
         }
     }
 
@@ -255,8 +244,6 @@ impl AnalyzerData {
         mapping: CharMapping,
         weights: &Weights,
     ) -> Self {
-        let trigrams = counts.sorted_trigrams();
-
         Self {
             name: self.name.clone(),
 
@@ -267,16 +254,12 @@ impl AnalyzerData {
             skipgram3_total: self.skipgram3_total,
             trigram_total: self.trigram_total,
 
-            ..Self::from_counts(counts, trigrams, mapping, weights)
+            ..Self::from_counts(counts, mapping, weights)
         }
     }
 
-    fn from_counts(
-        counts: Counts,
-        gen_trigrams: Vec<([u8; 3], i64)>,
-        mapping: CharMapping,
-        weights: &Weights,
-    ) -> Self {
+    fn from_counts(counts: Counts, mapping: CharMapping, weights: &Weights) -> Self {
+        let gen_trigrams = counts.sorted_trigrams();
         let Counts {
             chars,
             bigrams,
@@ -482,7 +465,7 @@ impl AnalyzerData {
         &self.trigrams
     }
 
-    /// Returns the trigram data formatted for generation.
+    /// Returns the trigram data formatted for generation, most frequent first.
     ///
     /// # Examples:
     /// ```

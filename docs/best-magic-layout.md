@@ -29,8 +29,7 @@ bad_redirects_sfs = -6.0
 ```
 
 So same-finger bigrams and stretches are worse, redirects a bit less bad, and rolls as good as they
-were. All of this is with every trigram counted. Normal layouts only do that with a very high
-`trigram_precision`, because it takes trigrams in random order instead of the most common ones first.
+were. All of this is with every trigram counted.
 
 ## Result
 

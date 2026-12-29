@@ -14,13 +14,14 @@ normal=$3
 seeds=${4:-64}
 magic=$repo/oxeylyzer-core/static/layouts/opal.dof
 out=$(mktemp -d)
+config=$repo/config.toml
 failed=0
 
 check() {
     local name=$1
     shift
     for version in reference repo; do
-        "${!version}/target/release/magic" "$@" --config "$repo/config.toml" \
+        "${!version}/target/release/magic" "$@" --config "$config" \
             > "$out/$version" 2> "$out/$version.time"
     done
     if [ -s "$out/repo" ] && cmp -s "$out/reference" "$out/repo"; then
@@ -32,9 +33,13 @@ check() {
     fi
 }
 
+# Older versions don't take the most frequent trigrams for normal layouts, so count all of them
+config=$out/all_trigrams.toml
+sed 's/^trigram_precision.*/trigram_precision = 1000000/' "$repo/config.toml" > "$config"
 check "normal, ils" ils "$data" "$normal" -n $((seeds * 4))
 check "normal, hill" hill "$data" "$normal" -n $((seeds * 16))
 check "normal, pins" ils "$data" "$normal" -n "$seeds" --pins 0,5,10,11,12,13
+config=$repo/config.toml
 check "fixed rules, ils" ils "$data" "$magic" -n $((seeds * 4))
 check "fixed rules, hill" hill "$data" "$magic" -n $((seeds * 16))
 check "rule search" rules "$data" "$magic" -n $((seeds * 2))

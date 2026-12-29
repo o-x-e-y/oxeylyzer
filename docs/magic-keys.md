@@ -33,10 +33,12 @@ The existing file was made with 16.
 
 ## Decisions to check
 
-- **`trigram_precision` is broken for normal layouts on `main`**, and still is here. `AnalyzerData::new`
-  takes the first 1000 trigrams in hash map order instead of the most frequent ones. Those are 3.4%
-  of all trigrams by frequency, the real top 1000 is 75.7%. Magic layouts do use the most frequent
-  ones. Sorting `gen_trigrams` fixes it, but changes what normal generation optimizes for.
+- **`trigram_precision` is broken for normal layouts on `main`**, and fixed here. `AnalyzerData::new`
+  took the first 1000 trigrams in hash map order instead of the most frequent ones. Those are 3.4%
+  of all trigrams by frequency, the real top 1000 is 75.7%. Magic layouts always used the most
+  frequent ones. Normal generation finds other layouts because of this, and makes about 25% fewer per
+  second with the same rounds. The references don't have the fix, so `verify-magic.sh` compares normal
+  layouts with every trigram counted, where the order doesn't matter.
 - **`rank` and `generate` show a different number than before.** They left out stretches, so they never
   matched `analyze`. All three now show the score from `analyze`.
 - `generate` shows and keeps each layout once. The search finds the best layout so often now that it could

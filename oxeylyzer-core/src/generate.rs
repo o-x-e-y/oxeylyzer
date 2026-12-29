@@ -1432,6 +1432,18 @@ mod tests {
     }
 
     #[test]
+    fn trigram_precision_uses_the_most_frequent() {
+        let mut counts = GEN.data.trigrams().to_vec();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+
+        let used = GEN.data.gen_trigrams().iter().take(GEN.trigram_precision);
+        assert!(
+            used.map(|(_, count)| count)
+                .eq(&counts[..GEN.trigram_precision])
+        );
+    }
+
+    #[test]
     fn generate() {
         let qwerty = QWERTY.clone();
 
