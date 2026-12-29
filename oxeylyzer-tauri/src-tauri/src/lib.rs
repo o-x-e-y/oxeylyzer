@@ -19,7 +19,7 @@ use oxeylyzer_core::{
         self, ThreadPoolBuilder,
         iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator},
     },
-    weights::{Config, FingerWeights, MaxFingerUse, Weights},
+    weights::{Config, FingerWeights, WeightPerFinger, Weights},
 };
 use oxeylyzer_resources::OxeylyzerDirs;
 use serde::{Deserialize, Serialize};
@@ -130,16 +130,6 @@ pub struct BackendStatusDto {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct MaxFingerUseDto {
-    pub penalty: f64,
-    pub pinky: f64,
-    pub ring: f64,
-    pub middle: f64,
-    pub index: f64,
-    pub thumb: f64,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
 pub struct WeightsDto {
     pub lateral_penalty: f64,
     pub sfbs: f64,
@@ -156,7 +146,8 @@ pub struct WeightsDto {
     pub bad_redirects: f64,
     pub bad_redirects_sfs: f64,
     pub finger_weights: FingerWeights,
-    pub max_finger_use: MaxFingerUseDto,
+    pub off_home: WeightPerFinger,
+    pub bottom_row: WeightPerFinger,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -1291,14 +1282,8 @@ fn config_to_dto(config: &Config) -> ConfigDto {
             bad_redirects: w.bad_redirects,
             bad_redirects_sfs: w.bad_redirects_sfs,
             finger_weights: w.finger_weights.clone(),
-            max_finger_use: MaxFingerUseDto {
-                penalty: w.max_finger_use.penalty,
-                pinky: w.max_finger_use.pinky,
-                ring: w.max_finger_use.ring,
-                middle: w.max_finger_use.middle,
-                index: w.max_finger_use.index,
-                thumb: w.max_finger_use.thumb,
-            },
+            off_home: w.off_home,
+            bottom_row: w.bottom_row,
         },
     }
 }
@@ -1320,14 +1305,8 @@ fn dto_to_weights(w: &WeightsDto) -> Weights {
         bad_redirects: w.bad_redirects,
         bad_redirects_sfs: w.bad_redirects_sfs,
         finger_weights: w.finger_weights.clone(),
-        max_finger_use: MaxFingerUse {
-            penalty: w.max_finger_use.penalty,
-            pinky: w.max_finger_use.pinky,
-            ring: w.max_finger_use.ring,
-            middle: w.max_finger_use.middle,
-            index: w.max_finger_use.index,
-            thumb: w.max_finger_use.thumb,
-        },
+        off_home: w.off_home,
+        bottom_row: w.bottom_row,
     }
 }
 

@@ -207,16 +207,16 @@ pub fn generate_layouts<E: Engine>(
     Ok(ReplResponse::multiple_layouts(&layouts, buf))
 }
 
-fn format_fspeed(finger_speed: &[f64]) -> String {
-    let f = |v| format!("{:.3}", v * 10.0);
+fn format_per_finger(values: &[f64; 10]) -> String {
+    let f = |v| format!("{v:.3}");
 
     let mut left_hand = Vec::new();
-    for v in finger_speed.iter().take(5) {
+    for v in values.iter().take(5) {
         left_hand.push(f(v))
     }
 
     let mut right_hand = Vec::new();
-    for v in finger_speed.iter().rev().take(5) {
+    for v in values.iter().rev().take(5) {
         right_hand.push(f(v))
     }
 
@@ -237,16 +237,21 @@ pub fn get_print_layout_stats(stats: &LayoutStats, data: &AnalyzerData) -> Resul
         concat!(
             "Sfb:  {:.3}%\nDsfb: {:.3}%\n\nFinger Speed: {:.3}\n",
             "{}\nStretches: {:.3}%\nScissors: {:.3}%\nLsbs: {:.3}%\n",
-            "Pinky Ring Bigrams: {:.3}%\n",
+            "Pinky Ring Bigrams: {:.3}%\n\n",
+            "Off Home: {:.3}%\n{}\nBottom Row: {:.3}%\n{}",
         ),
         stats.sfb,
         stats.dsfb,
         stats.fspeed,
-        format_fspeed(&stats.finger_speed),
+        format_per_finger(&stats.finger_speed.map(|v| v * 10.0)),
         stats.stretches,
         stats.scissors,
         stats.lsbs,
         stats.pinky_ring,
+        stats.off_home.iter().sum::<f64>(),
+        format_per_finger(&stats.off_home),
+        stats.bottom_row.iter().sum::<f64>(),
+        format_per_finger(&stats.bottom_row),
     )?;
 
     let t = &stats.trigram_stats;
@@ -336,7 +341,9 @@ pub fn get_print_compare_stats(
             "Stretches:          {: <11} Stretches:          {:.3}\n",
             "Scissors:           {: <11} Scissors:           {:.3}%\n",
             "Lsbs:               {: <11} Lsbs:               {:.3}%\n",
-            "Pinky Ring Bigrams: {: <11} Pinky Ring Bigrams: {:.3}%\n\n",
+            "Pinky Ring Bigrams: {: <11} Pinky Ring Bigrams: {:.3}%\n",
+            "Off Home:           {: <11} Off Home:           {:.2}%\n",
+            "Bottom Row:         {: <11} Bottom Row:         {:.2}%\n\n",
             "Inrolls:            {: <11} Inrolls:            {:.2}%\n",
             "Outrolls:           {: <11} Outrolls:           {:.2}%\n",
             "Total Rolls:        {: <11} Total Rolls:        {:.2}%\n",
@@ -367,6 +374,10 @@ pub fn get_print_compare_stats(
         s2.lsbs,
         format!("{:.3}%", s1.pinky_ring),
         s2.pinky_ring,
+        format!("{:.2}%", s1.off_home.iter().sum::<f64>()),
+        s2.off_home.iter().sum::<f64>(),
+        format!("{:.2}%", s1.bottom_row.iter().sum::<f64>()),
+        s2.bottom_row.iter().sum::<f64>(),
         format!("{:.2}%", ts1.inrolls),
         ts2.inrolls,
         format!("{:.2}%", ts1.outrolls),

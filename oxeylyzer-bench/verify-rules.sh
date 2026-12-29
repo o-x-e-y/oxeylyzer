@@ -13,12 +13,20 @@ data=$3
 seeds=${4:-32}
 layouts=$repo/oxeylyzer-core/static/layouts
 out=$(mktemp -d)
+config=$out/config.toml
+
+# Older versions need `max_finger_use`, and don't have the weights that replaced it
+{
+    sed '/^\[weights.\(off_home\|bottom_row\)\]/,/^$/ s/= .*/= 0/' "$repo/config.toml"
+    printf '\n[weights.max_finger_use]\npenalty = 0\n'
+    printf '%s = 0\n' pinky ring middle index thumb
+} > "$config"
 
 check() {
     local name=$1 reference=$2
     shift 2
-    "$reference/target/release/magic" "$@" --config "$repo/config.toml" > "$out/reference" 2> /dev/null
-    "$repo/target/release/magic" "$@" --config "$repo/config.toml" > "$out/repo" 2> /dev/null
+    "$reference/target/release/magic" "$@" --config "$config" > "$out/reference" 2> /dev/null
+    "$repo/target/release/magic" "$@" --config "$config" > "$out/repo" 2> /dev/null
     if [ -s "$out/repo" ] && cmp -s "$out/reference" "$out/repo"; then
         echo "same       $name ($(wc -l < "$out/repo") layouts)"
     else

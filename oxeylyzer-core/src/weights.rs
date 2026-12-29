@@ -5,21 +5,32 @@ use std::path::{Path, PathBuf};
 
 use crate::{OxeylyzerError, OxeylyzerResultExt, Result};
 
-/// Configuration for penalizing excessive finger usage.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct MaxFingerUse {
-    /// The penalty multiplier applied when a finger exceeds its usage limit.
-    pub penalty: f64,
-    /// Maximum usage threshold for the pinky finger.
+/// A weight for each finger, the same on both hands.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct WeightPerFinger {
+    /// Weight for the pinkies.
     pub pinky: f64,
-    /// Maximum usage threshold for the ring finger.
+    /// Weight for the ring fingers.
     pub ring: f64,
-    /// Maximum usage threshold for the middle finger.
+    /// Weight for the middle fingers.
     pub middle: f64,
-    /// Maximum usage threshold for the index finger.
+    /// Weight for the index fingers.
     pub index: f64,
-    /// Maximum usage threshold for the thumb.
+    /// Weight for the thumbs.
     pub thumb: f64,
+}
+
+impl WeightPerFinger {
+    fn get(&self, finger: Finger) -> f64 {
+        match finger {
+            Finger::LP | Finger::RP => self.pinky,
+            Finger::LR | Finger::RR => self.ring,
+            Finger::LM | Finger::RM => self.middle,
+            Finger::LI | Finger::RI => self.index,
+            Finger::LT | Finger::RT => self.thumb,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -59,33 +70,14 @@ pub struct Weights {
     pub bad_redirects: f64,
     /// Penalty for uncomfortable redirects with same-finger skip.
     pub bad_redirects_sfs: f64,
-    /// Maximum usage thresholds for fingers.
-    pub max_finger_use: MaxFingerUse,
+    /// Penalty for pressing any other key than the one that the finger uses the most.
+    #[serde(default)]
+    pub off_home: WeightPerFinger,
+    /// Penalty for pressing keys that are lower than where the finger rests.
+    #[serde(default)]
+    pub bottom_row: WeightPerFinger,
     /// Specific weights for each finger.
     pub finger_weights: FingerWeights,
-}
-
-#[derive(Deserialize, Clone, Debug, Default)]
-/// Max finger usage thresholds scaled for internal calculations.
-///
-/// # Examples:
-/// ```
-/// # use oxeylyzer_core::weights::AnalyzerMaxFingerUse;
-/// let analyzer = AnalyzerMaxFingerUse::default();
-/// ```
-pub struct AnalyzerMaxFingerUse {
-    /// Scaled penalty multiplier.
-    pub penalty: i64,
-    /// Scaled max pinky usage.
-    pub pinky: i64,
-    /// Scaled max ring usage.
-    pub ring: i64,
-    /// Scaled max middle usage.
-    pub middle: i64,
-    /// Scaled max index usage.
-    pub index: i64,
-    /// Scaled max thumb usage.
-    pub thumb: i64,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -127,22 +119,38 @@ pub struct AnalyzerWeights {
     pub bad_redirects_sfs: i64,
     /// Specific weights for each finger.
     pub finger_weights: FingerWeights,
-    /// Max finger usage thresholds.
-    pub max_finger_use: AnalyzerMaxFingerUse,
+    /// Scaled off home penalty for each finger.
+    pub off_home: [i64; 10],
+    /// Scaled bottom row penalty for each finger.
+    pub bottom_row: [i64; 10],
+}
+
+impl AnalyzerWeights {
+    /// The score for what a finger does, by how often each of its keys is used and whether that key
+    /// is on the bottom row.
+    pub(crate) fn finger_usage(
+        &self,
+        finger: usize,
+        keys: impl Iterator<Item = (i64, bool)>,
+    ) -> i64 {
+        let (mut total, mut most, mut bottom_row) = (0, 0, 0);
+        for (count, is_bottom_row) in keys {
+            total += count;
+            most = count.max(most);
+            if is_bottom_row {
+                bottom_row += count;
+            }
+        }
+
+        self.off_home[finger] * (total - most) + self.bottom_row[finger] * bottom_row
+    }
 }
 
 impl From<Weights> for AnalyzerWeights {
     fn from(weights: Weights) -> Self {
         let scale = |float| (float * 100.0) as i64;
 
-        let max_finger_use = AnalyzerMaxFingerUse {
-            penalty: scale(weights.max_finger_use.penalty),
-            pinky: weights.max_finger_use.pinky as i64,
-            ring: weights.max_finger_use.ring as i64,
-            middle: weights.max_finger_use.middle as i64,
-            index: weights.max_finger_use.index as i64,
-            thumb: weights.max_finger_use.thumb as i64,
-        };
+        let per_finger = |weight: WeightPerFinger| Finger::FINGERS.map(|f| scale(weight.get(f)));
 
         Self {
             lateral_penalty: scale(weights.lateral_penalty),
@@ -160,7 +168,8 @@ impl From<Weights> for AnalyzerWeights {
             bad_redirects: scale(weights.bad_redirects),
             bad_redirects_sfs: scale(weights.bad_redirects_sfs),
             finger_weights: weights.finger_weights,
-            max_finger_use,
+            off_home: per_finger(weights.off_home),
+            bottom_row: per_finger(weights.bottom_row),
         }
     }
 }
@@ -228,14 +237,8 @@ impl Default for Config {
                     rr: 3.6,
                     rp: 1.4,
                 },
-                max_finger_use: MaxFingerUse {
-                    penalty: 0.0,
-                    pinky: 9.0,
-                    ring: 14.0,
-                    middle: 20.0,
-                    index: 20.0,
-                    thumb: 22.0,
-                },
+                off_home: WeightPerFinger::default(),
+                bottom_row: WeightPerFinger::default(),
             },
         }
     }

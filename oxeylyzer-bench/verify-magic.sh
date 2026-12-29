@@ -14,8 +14,15 @@ normal=$3
 seeds=${4:-64}
 magic=$repo/oxeylyzer-core/static/layouts/opal.dof
 out=$(mktemp -d)
-config=$repo/config.toml
+config=$out/config.toml
 failed=0
+
+# Older versions need `max_finger_use`, and don't have the weights that replaced it
+{
+    sed '/^\[weights.\(off_home\|bottom_row\)\]/,/^$/ s/= .*/= 0/' "$repo/config.toml"
+    printf '\n[weights.max_finger_use]\npenalty = 0\n'
+    printf '%s = 0\n' pinky ring middle index thumb
+} > "$config"
 
 check() {
     local name=$1
@@ -35,11 +42,11 @@ check() {
 
 # Older versions don't take the most frequent trigrams for normal layouts, so count all of them
 config=$out/all_trigrams.toml
-sed 's/^trigram_precision.*/trigram_precision = 1000000/' "$repo/config.toml" > "$config"
+sed 's/^trigram_precision.*/trigram_precision = 1000000/' "$out/config.toml" > "$config"
 check "normal, ils" ils "$data" "$normal" -n $((seeds * 4)) --rounds 25
 check "normal, hill" hill "$data" "$normal" -n $((seeds * 16))
 check "normal, pins" ils "$data" "$normal" -n "$seeds" --rounds 25 --pins 0,5,10,11,12,13
-config=$repo/config.toml
+config=$out/config.toml
 check "fixed rules, ils" ils "$data" "$magic" -n $((seeds * 4)) --rounds 25
 check "fixed rules, hill" hill "$data" "$magic" -n $((seeds * 16))
 check "rule search" rules "$data" "$magic" -n $((seeds * 2))

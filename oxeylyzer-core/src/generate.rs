@@ -156,6 +156,10 @@ pub struct LayoutStats {
     pub fspeed: f64,
     /// Finger speed penalties for each finger.
     pub finger_speed: [f64; 10],
+    /// How often each finger presses another key than the one it uses the most.
+    pub off_home: [f64; 10],
+    /// How often each finger presses a key that is lower than where it rests.
+    pub bottom_row: [f64; 10],
     /// The total score for the layout.
     pub score: i64,
 }
@@ -488,7 +492,7 @@ where {
         let lsb_indices = LsbIndices::new(&matrix_fingers, &matrix_physical);
         let pinky_ring_indices = PinkyRingIndices::new(&matrix_fingers);
         let stretch_indices = StretchIndices::new(&layout.keys, &matrix_fingers, &matrix_physical);
-        let usage_indices = UsageIndices::new(&matrix_fingers);
+        let usage_indices = UsageIndices::new(&matrix_fingers, &matrix_physical);
 
         FastLayout {
             name,
@@ -558,6 +562,18 @@ where {
             .fspeed
             .map(|v| (v as f64 / self.data.bigram_total as f64) / 10.0);
 
+        let char_percent = |count: i64| count as f64 / self.data.char_total as f64 * 100.0;
+        let off_home = Finger::FINGERS.map(|f| {
+            let counts = self.key_counts(layout, f).map(|(count, _)| count);
+            char_percent(counts.clone().sum::<i64>() - counts.max().unwrap_or(0))
+        });
+        let bottom_row = Finger::FINGERS.map(|f| {
+            let bottom_row = self
+                .key_counts(layout, f)
+                .filter(|(_, is_bottom)| *is_bottom);
+            char_percent(bottom_row.map(|(count, _)| count).sum())
+        });
+
         let stretches = (self.stretch_score(layout) as f64 / self.data.bigram_total as f64) * 10.0;
         let scissors =
             ((self.scissor_percent(layout) as f64) / self.data.bigram_total as f64) * 100.0;
@@ -578,6 +594,8 @@ where {
             dsfb3,
             fspeed,
             finger_speed,
+            off_home,
+            bottom_row,
             stretches,
             scissors,
             lsbs,
@@ -925,33 +943,23 @@ where {
             .sum()
     }
 
-    fn finger_usage(&self, layout: &FastLayout, finger: Finger) -> i64 {
-        let usage = layout
-            .usage_indices
-            .get(finger)
-            .iter()
-            .map(|&i| self.data.get_char_u(layout.keys[i]))
-            .sum::<i64>();
+    /// How often each key of a finger is used, and whether it is on the bottom row.
+    fn key_counts(
+        &self,
+        layout: &FastLayout,
+        finger: Finger,
+    ) -> impl Iterator<Item = (i64, bool)> + Clone {
+        let indices = &layout.usage_indices;
+        let keys = indices.get(finger).iter();
+        keys.map(|&i| {
+            let count = self.data.get_char_u(layout.keys[i]);
+            (count, indices.is_bottom_row[i])
+        })
+    }
 
-        self.weights.max_finger_use.penalty
-            * match finger {
-                Finger::LP | Finger::RP => {
-                    // TODO: optimize
-                    usage - self.weights.max_finger_use.pinky * self.data.char_total / 100
-                }
-                Finger::LR | Finger::RR => {
-                    usage - self.weights.max_finger_use.ring * self.data.char_total / 100
-                }
-                Finger::LM | Finger::RM => {
-                    usage - self.weights.max_finger_use.middle * self.data.char_total / 100
-                }
-                Finger::LI | Finger::RI => {
-                    usage - self.weights.max_finger_use.index * self.data.char_total / 100
-                }
-                Finger::LT | Finger::RT => {
-                    usage - self.weights.max_finger_use.thumb * self.data.char_total / 100
-                }
-            }
+    fn finger_usage(&self, layout: &FastLayout, finger: Finger) -> i64 {
+        self.weights
+            .finger_usage(finger as usize, self.key_counts(layout, finger))
     }
 
     /// Computes the same-finger bigram penalty for a pair.

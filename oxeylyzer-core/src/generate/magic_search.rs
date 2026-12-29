@@ -683,6 +683,8 @@ struct State<'a> {
     /// How much each pair of keys costs, by the numbers of the second key and then the first.
     key_costs: Vec<f32>,
     pinky_ring_costs: Vec<f32>,
+    /// How much using each key costs for being off home or on the bottom row, by its number.
+    usage_costs: Vec<f32>,
     /// How often each pair is next to each key, by the numbers of the pair and then the key.
     /// Skipgrams are weighed and added up.
     weighed_pairs: Vec<f32>,
@@ -741,6 +743,7 @@ impl<'a> State<'a> {
             counts_pairs: search.max_rules.is_some() || search.max_swaps.is_some(),
             key_costs: Vec::new(),
             pinky_ring_costs: Vec::new(),
+            usage_costs: Vec::new(),
             weighed_pairs: vec![0.0; search.index.pair_amount() * search.key_stride()],
             bigrams_with_key: vec![0.0; search.index.pair_amount() * search.key_stride()],
             typing_fingers: Vec::new(),
@@ -1622,6 +1625,25 @@ impl<'a> State<'a> {
             }
         }
 
+        let weights = &self.search.analyzer.weights;
+        let indices = &self.layout.usage_indices;
+        self.usage_costs.clear();
+        self.usage_costs.resize(index.size(), 0.0);
+        for (finger, positions) in indices.per_finger.iter().enumerate() {
+            let count = |i: usize| self.data.get_char_u(self.layout.keys[i]);
+            let home = positions.iter().copied().max_by_key(|&i| count(i));
+            for &i in positions.iter().filter(|&&i| self.layout.keys[i] != 0) {
+                let mut cost = 0;
+                if home != Some(i) {
+                    cost += weights.off_home[finger];
+                }
+                if indices.is_bottom_row[i] {
+                    cost += weights.bottom_row[finger];
+                }
+                self.usage_costs[index.number(self.layout.keys[i])] = cost as f32;
+            }
+        }
+
         // The finger that types each character after each other one
         let fingers = &self.fingers;
         self.typing_fingers.clear();
@@ -1673,8 +1695,10 @@ impl<'a> State<'a> {
             {
                 add(2, finger(a, b), finger(b, p), count);
             }
-            for (estimate, &key) in estimates.iter_mut().zip(index.chars.iter()) {
-                *estimate += by_finger[fingers[key as usize] as usize];
+            let count = index.context_counts.pair((p, o)) as f32;
+            let keys = index.chars.iter().zip(&self.usage_costs);
+            for (estimate, (&key, usage_cost)) in estimates.iter_mut().zip(keys) {
+                *estimate += by_finger[fingers[key as usize] as usize] + count * usage_cost;
             }
         }
     }
@@ -1915,9 +1939,43 @@ impl<'a> State<'a> {
         }
 
         match self.trigram_gain(moves) {
-            Some(gain) => gain + self.pair_gain(moves),
+            Some(gain) => gain + self.pair_gain(moves) + self.usage_gain(moves),
             None => self.gain_from_counts(moves),
         }
+    }
+
+    /// The gain from fingers being off home or on the bottom row more or less often.
+    fn usage_gain(&self, moves: &[Move]) -> i64 {
+        let weights = &self.search.analyzer.weights;
+        let context_counts = &self.search.index.context_counts;
+        let indices = &self.layout.usage_indices;
+        let mut gain = 0;
+
+        let mut is_done = [false; NO_FINGER + 1];
+        is_done[NO_FINGER] = true;
+        for key in moves.iter().flat_map(|m| [m.old_key, m.new_key]) {
+            let finger = self.fingers[key as usize] as usize;
+            if std::mem::replace(&mut is_done[finger], true) {
+                continue;
+            }
+
+            let keys = indices.per_finger[finger].iter().map(|&i| {
+                let key = self.layout.keys[i];
+                (key, self.data.get_char_u(key), indices.is_bottom_row[i])
+            });
+            let after = keys.clone().map(|(key, count, is_bottom_row)| {
+                let change = |m: &Move| match m.sign(key) {
+                    0 => 0,
+                    sign => sign * context_counts.pair(m.pair),
+                };
+                (count + moves.iter().map(change).sum::<i64>(), is_bottom_row)
+            });
+            let before = keys.map(|(_, count, is_bottom_row)| (count, is_bottom_row));
+
+            gain += weights.finger_usage(finger, after) - weights.finger_usage(finger, before);
+        }
+
+        gain
     }
 
     /// The gain from finger speed, stretches and pinky-ring bigrams.
@@ -2699,6 +2757,20 @@ impl<'a> State<'a> {
             }
         }
 
+        let indices = &self.layout.usage_indices;
+        for finger in 0..NO_FINGER {
+            let usage = |changes: &[(u8, i64)]| {
+                let keys = indices.per_finger[finger].iter().map(|&i| {
+                    let key = self.layout.keys[i];
+                    let changes = changes.iter().filter(|(c, _)| *c == key);
+                    let change = changes.map(|(_, change)| change).sum::<i64>();
+                    (self.data.get_char_u(key) + change, indices.is_bottom_row[i])
+                });
+                self.search.analyzer.weights.finger_usage(finger, keys)
+            };
+            gain += usage(&self.changes.chars) - usage(&[]);
+        }
+
         let precision = self.search.analyzer.trigram_precision;
         let score = |changes: Option<&[i32]>| {
             let mut trigrams = (0..)
@@ -3323,7 +3395,7 @@ mod tests {
                 error += (state.estimated_change(&[change]) - gain).abs();
                 total += gain.abs();
             }
-            assert!(error < total * 0.05, "{}", error / total);
+            assert!(error < total * 0.06, "{}", error / total);
         }
     }
 

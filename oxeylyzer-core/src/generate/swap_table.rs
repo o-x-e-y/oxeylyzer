@@ -149,6 +149,11 @@ pub(crate) struct SwapTable {
     distances: [Box<[i64]>; COSTS],
     /// How often a pair of keys is used, weighted, by both keys.
     pairs: [Box<[i64]>; COSTS],
+    /// How often each key is used.
+    counts: Box<[i64]>,
+    /// The cost of using a key at each position, see [`WeightPerFinger`](crate::weights::WeightPerFinger).
+    bottom_row: Box<[i64]>,
+    off_home: PerFinger,
     patterns: PatternScores,
     distinct: Vec<DistinctTrigram>,
     repeated: Vec<RepeatedTrigram>,
@@ -183,9 +188,19 @@ impl Arrangement {
 pub(crate) struct Scratch {
     moved: Box<[PerFinger]>,
     swapped: Box<[i64]>,
+    without: Box<[WithoutKey]>,
     /// What the others are for.
     fingers: Box<[u8]>,
     counts_version: Option<u64>,
+}
+
+/// The finger that a key is on, if it didn't have that key.
+#[derive(Clone, Copy, Default)]
+struct WithoutKey {
+    /// How much the off home cost changes.
+    off_home: i64,
+    /// How often the most used key that is left is used.
+    most_used: i64,
 }
 
 impl SwapTable {
@@ -223,6 +238,16 @@ impl SwapTable {
             set(2, pair, analyzer.weights.pinky_ring_bigrams);
         }
 
+        let bottom_row = layout
+            .fingers
+            .iter()
+            .zip(&layout.usage_indices.is_bottom_row)
+            .map(|(finger, is_bottom_row)| match is_bottom_row {
+                true => analyzer.weights.bottom_row[*finger as usize],
+                false => 0,
+            })
+            .collect();
+
         let mut table = Self {
             len,
             chars: layout.keys.clone(),
@@ -232,6 +257,9 @@ impl SwapTable {
             one_handed: Vec::new(),
             distances,
             pairs: [(); COSTS].map(|_| vec![0; len * len].into()),
+            counts: vec![0; len].into(),
+            bottom_row,
+            off_home: analyzer.weights.off_home,
             patterns: PatternScores::new(analyzer),
             distinct: Vec::new(),
             repeated: Vec::new(),
@@ -264,8 +292,9 @@ impl SwapTable {
         let len = self.len;
         self.counts_version += 1;
 
-        for (is_used, &c) in self.is_used.iter_mut().zip(&self.chars) {
-            *is_used = data.get_char_u(c) != 0;
+        for (i, &c) in self.chars.iter().enumerate() {
+            self.counts[i] = data.get_char_u(c);
+            self.is_used[i] = self.counts[i] != 0;
         }
 
         for (i, &a) in self.chars.iter().enumerate() {
@@ -318,6 +347,7 @@ impl SwapTable {
         Scratch {
             moved: vec![[0; FINGERS]; self.len].into(),
             swapped: vec![0; self.len * self.len].into(),
+            without: vec![WithoutKey::default(); self.len].into(),
             fingers: vec![0; self.len].into(),
             counts_version: None,
         }
@@ -393,7 +423,22 @@ impl SwapTable {
             .map(|&(key, count)| self.patterns.moved_all[finger(key)] * count)
             .sum::<i64>();
 
-        self.constant + pairs + distinct + repeated + single
+        let bottom_row = keys
+            .iter()
+            .zip(&self.bottom_row)
+            .map(|(key, cost)| self.counts[*key as usize] * cost)
+            .sum::<i64>();
+        let mut total = [0; FINGERS];
+        let mut most_used = [0; FINGERS];
+        for (&finger, &count) in fingers.iter().zip(&self.counts) {
+            total[finger as usize] += count;
+            most_used[finger as usize] = count.max(most_used[finger as usize]);
+        }
+        let off_home = (0..FINGERS)
+            .map(|f| self.off_home[f] * (total[f] - most_used[f]))
+            .sum::<i64>();
+
+        self.constant + pairs + distinct + repeated + single + bottom_row + off_home
     }
 
     /// Whether swapping these positions can change anything.
@@ -517,6 +562,7 @@ impl SwapTable {
 
         if !is_same {
             self.score_trigram_moves(&arrangement.fingers, scratch);
+            self.score_without_keys(&arrangement.fingers, scratch);
             scratch.fingers.copy_from_slice(&arrangement.fingers);
             scratch.counts_version = Some(self.counts_version);
         }
@@ -555,14 +601,50 @@ impl SwapTable {
             }
         }
 
+        let (count_a, count_b) = (self.counts[a], self.counts[b]);
+        score += (self.bottom_row[p2] - self.bottom_row[p1]) * (count_a - count_b);
+
         let (f1, f2) = (self.fingers[p1] as usize, self.fingers[p2] as usize);
         if f1 != f2 {
+            // Adding a key adds either that key or the one that was used the most to what's off home
+            let (without_a, without_b) = (scratch.without[a], scratch.without[b]);
+            score += without_a.off_home + self.off_home[f1] * count_b.min(without_a.most_used);
+            score += without_b.off_home + self.off_home[f2] * count_a.min(without_b.most_used);
+
             let (moved_a, moved_b) = (&scratch.moved[a], &scratch.moved[b]);
             score += moved_a[f2] - moved_a[f1] + moved_b[f1] - moved_b[f2];
             score += scratch.swapped[a.min(b) * len + a.max(b)];
         }
 
         Some(score)
+    }
+
+    /// Calculates what is left of the finger of each key without that key.
+    fn score_without_keys(&self, fingers: &[u8], scratch: &mut Scratch) {
+        // The key that each finger uses the most, and how often that and the next one are used
+        let mut most_used = [(0, 0, 0); FINGERS];
+        for (key, (&finger, &count)) in fingers.iter().zip(&self.counts).enumerate() {
+            let (most_used_key, most, second) = &mut most_used[finger as usize];
+            if count > *most {
+                (*most_used_key, *most, *second) = (key, count, *most);
+            } else {
+                *second = count.max(*second);
+            }
+        }
+
+        for (key, without) in scratch.without.iter_mut().enumerate() {
+            let finger = fingers[key] as usize;
+            let (most_used_key, most, second) = most_used[finger];
+            // Without its most used key, the next one becomes the home key
+            let (most_used, less_off_home) = match key == most_used_key {
+                true => (second, second),
+                false => (most, self.counts[key]),
+            };
+            *without = WithoutKey {
+                off_home: -self.off_home[finger] * less_off_home,
+                most_used,
+            };
+        }
     }
 
     /// Calculates the trigram score for each key on each finger, and the correction for each pair

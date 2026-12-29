@@ -135,9 +135,13 @@ Alternation is a trigram where the first and third keys are on the same hand, bu
 
 Redirects are trigrams where you press all three keys with the same hand, but they change direction. Examples include qwerty `ads`, `pul`, `era`. Bad redirects are a special case of these, where none of the keys include index, which makes them worse. Normal redirects are considered okay-ish in some cases, but generally you want to punish redirects at least a little bit, and bad redirects even more.
 
-#### Max Finger Use
+#### Off Home
 
-This basically exists to be a soft cap on how much %usage you can put on a finger before it's 'too much'. It is useful in columns that do well on paper but have very high total frequency, like `pnb` pinky.
+How often a finger presses any other key than the one it uses the most, with a weight for each finger. Pressing a key a lot is fine, like `e` on pinky, but moving a lot isn't. It is useful for columns that do well on paper but keep the finger moving, like `pnb` pinky.
+
+#### Bottom Row
+
+How often a finger presses a key that is lower than where it rests, with a weight for each finger. Where that is depends on the keyboard and the fingering.
 
 ---
 
