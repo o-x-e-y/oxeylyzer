@@ -118,7 +118,10 @@ impl MagicSearch {
                 .map(|key| {
                     let mut outputs = vec![None; len];
                     for (&from, &to) in &key.rules {
-                        if let (from @ 1.., to @ 1..) = (mapping.get_u(from), mapping.get_u(to)) {
+                        // Other characters aren't in the corpus
+                        let [from, to] = [from, to].map(|c| mapping.get_u(c));
+                        let in_corpus = 1..len as u8;
+                        if in_corpus.contains(&from) && in_corpus.contains(&to) {
                             outputs[from as usize] = Some(to);
                         }
                     }
@@ -2352,6 +2355,25 @@ mod tests {
             assert_eq!(generated.adaptive.values().flatten().count(), limit);
             assert_eq!(generated.keys[2], opal.keys[2]);
             assert_eq!(generated.keys[10], opal.keys[10]);
+        }
+    }
+
+    #[test]
+    fn characters_that_are_not_in_the_corpus_are_fine() {
+        let mut layout = serde_json::to_value(test_util::opal_adaptive()).unwrap();
+        layout["layers"]["main"][2] = "q v c m x  l h , z é".into();
+        layout["magic"] = serde_json::json!({ "mgc": { "é": "é", "a": "é", "l": "l" } });
+        layout["adaptive"] = serde_json::json!({ "é": ["t h"], "n": ["é h"] });
+        let layout = serde_json::from_value::<Layout>(layout).unwrap();
+
+        for (max_rules, max_swaps) in [(None, Some(2)), (Some(2), None)] {
+            let search = MagicSearch {
+                rounds: 0,
+                ..search(&layout, max_rules, max_swaps)
+            };
+            let basis = search.analyzer().fast_layout(&layout, &[]);
+            let generated = search.generate_seeded(&basis, &[], 1);
+            test_util::assert_valid(&basis, &generated);
         }
     }
 

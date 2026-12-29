@@ -11,7 +11,7 @@ use std::sync::Arc;
 use libdof::magic::{Magic, MagicKey as DofMagicKey};
 
 use crate::{
-    OxeylyzerError, REPLACEMENT_CHAR, Result, SHIFT_CHAR, SPACE_CHAR,
+    OxeylyzerError, REPEAT_KEY, REPLACEMENT_CHAR, Result, SHIFT_CHAR, SPACE_CHAR,
     adaptive::{AdaptiveSwaps, swapped_keys},
     analyzer_data::Counts,
     char_mapping::CharMapping,
@@ -322,9 +322,10 @@ impl ContextCounts {
     }
 }
 
-/// Whether a rule that is searched for can use this character. Shift is a key press, but not output.
+/// Whether a rule that is searched for can use this character. Shift and repeat are key presses, but not
+/// output.
 pub(crate) fn can_be_in_rule(c: char) -> bool {
-    c != REPLACEMENT_CHAR && c != SHIFT_CHAR && !MAGIC_CHARS.contains(&c)
+    ![REPLACEMENT_CHAR, SHIFT_CHAR, REPEAT_KEY].contains(&c) && !MAGIC_CHARS.contains(&c)
 }
 
 #[cfg(test)]
