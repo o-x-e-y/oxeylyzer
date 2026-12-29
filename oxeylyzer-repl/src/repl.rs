@@ -425,6 +425,20 @@ impl Repl {
             .ok_or(ReplError::NoLayoutsLoaded)
     }
 
+    /// `generate 500` means a count, unless a layout is actually called "500".
+    fn name_and_count<'a>(
+        &self,
+        name: Option<&'a str>,
+        count: Option<usize>,
+    ) -> (Option<&'a str>, Option<usize>) {
+        match (name, count) {
+            (Some(n), None) if self.layout(n).is_err() && n.parse::<usize>().is_ok() => {
+                (None, n.parse().ok())
+            }
+            other => other,
+        }
+    }
+
     pub fn generate(
         &mut self,
         name: Option<&str>,
@@ -433,13 +447,7 @@ impl Repl {
         max_rules: Option<usize>,
         max_swaps: Option<usize>,
     ) -> Result<ReplResponse> {
-        // `generate 500` means a count, unless a layout is actually called "500".
-        let (name, count) = match (name, count) {
-            (Some(n), None) if self.layout(n).is_err() && n.parse::<usize>().is_ok() => {
-                (None, n.parse().ok())
-            }
-            other => other,
-        };
+        let (name, count) = self.name_and_count(name, count);
         let (analyzer, layout) = match name {
             Some(name) => self.layout(name)?,
             None => {
@@ -1329,7 +1337,16 @@ mod tests {
     }
 
     #[test]
-    fn generate_without_a_name_uses_the_best_layout_and_reads_a_number_as_count() {
+    fn a_number_without_a_name_is_a_count() {
+        assert_eq!(REPL.name_and_count(Some("500"), None), (None, Some(500)));
+
+        for args in [(Some("500"), Some(2)), (Some("gust"), None), (None, None)] {
+            assert_eq!(REPL.name_and_count(args.0, args.1), args);
+        }
+    }
+
+    #[test]
+    fn generate_without_a_name_uses_the_best_layout() {
         let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oxeylyzer-core/static");
         let root = std::env::temp_dir().join(format!("oxeylyzer-repl-gen-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1342,16 +1359,12 @@ mod tests {
         let mut repl = Repl::new(OxeylyzerDirs::with_override(root.clone())).unwrap();
         let best = repl.best_layout().unwrap();
 
-        repl.generate(Some("2"), None, None, None, None).unwrap();
-        assert_eq!(repl.temp_generated.len(), 2);
-
-        let sorted_keys = |l: &FastLayout| {
-            let mut keys = l.keys.to_vec();
-            keys.sort();
-            keys
-        };
+        // With only two keys to place there is nothing to search for
+        let pins = best.keys[2..].iter().map(|u| best.mapping.get_c(*u));
+        repl.generate(None, Some(1), Some(pins.collect()), None, None)
+            .unwrap();
         let generated = repl.layout_gen.fast_layout(&repl.temp_generated[0], &[]);
-        assert_eq!(sorted_keys(&generated), sorted_keys(&best));
+        assert_eq!(generated.keys[2..], best.keys[2..]);
 
         assert!(matches!(
             repl.generate(Some("no-such-layout"), Some(1), None, None, None),

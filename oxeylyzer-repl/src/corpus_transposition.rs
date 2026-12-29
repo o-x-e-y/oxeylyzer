@@ -272,20 +272,20 @@ mod tests {
     #[test]
     fn sources() {
         let config1 = r#"sources = ["../static"]"#;
-        let config2 = r#"sources = ["../target", "./../static"]"#;
+        let config2 = r#"sources = ["../docs", "./../static"]"#;
 
         let config1 = toml::from_str::<CorpusConfig>(config1).unwrap();
         let config2 = toml::from_str::<CorpusConfig>(config2).unwrap();
         assert_eq!(config1.sources, vec!["../static".to_string()]);
         assert_eq!(
             config2.sources,
-            vec!["../target".to_string(), "./../static".to_string()]
+            vec!["../docs".to_string(), "./../static".to_string()]
         );
 
         let config = config1 + config2;
         assert_eq!(
             config.sources,
-            vec![PathBuf::from("../static"), PathBuf::from("../target")]
+            vec![PathBuf::from("../static"), PathBuf::from("../docs")]
         );
     }
 
