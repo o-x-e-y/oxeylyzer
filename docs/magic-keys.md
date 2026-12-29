@@ -172,7 +172,7 @@ All 813 normal layouts in `data-files` that load have exactly the same scores an
 
 A search with rules spends about 40% of its time on updating counts after a rule changes, a third on
 the estimates and 15% on the exact effect of the best ones. All of that is spread over many small
-steps. With adaptive swaps, a third of the time goes to the end, where 12,600
+steps. With adaptive swaps, about a quarter of the time goes to the end, where 12,600
 swaps are tried in the place of each current one. Each of those takes 4 µs.
 
 ### Tried without a gain
@@ -191,7 +191,6 @@ swaps are tried in the place of each current one. Each of those takes 4 µs.
   layouts.
 - Only using trigrams that are at least 1 in 15,000 for estimates, instead of 1 in 50,000: 7% more
   layouts per second, but not better ones in the same time.
-
 - Removing one or two random rules or swaps each time that keys are moved randomly: 5-10% fewer
   layouts, no difference in the best ones.
 - Replacing the first adaptive swap for which something better is found, instead of comparing all of

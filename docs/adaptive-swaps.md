@@ -59,5 +59,5 @@ layouts per second.
 After that change 1000 rounds became the default, which finds the best score three times as often in the
 same time as 400.
 
-What's left is mostly the end of the search, which is about a third of the time: 12,600 possible
+The largest single part that's left is the end of the search, about a quarter of the time: 12,600 possible
 swaps, each in the place of the 4 current ones, usually two or three times.
