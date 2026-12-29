@@ -39,7 +39,7 @@ pub const DEFAULT_MIN_RULE_USAGE: f64 = 0.0003;
 /// The default for [`MagicSearch::min_swap_usage`].
 pub const DEFAULT_MIN_SWAP_USAGE: f64 = 0.001;
 /// The default for [`MagicSearch::rounds`].
-pub const DEFAULT_ROUNDS: usize = 400;
+pub const DEFAULT_ROUNDS: usize = 1000;
 
 /// The default for [`MagicSearch::candidates`].
 pub const DEFAULT_CANDIDATES: usize = 8;

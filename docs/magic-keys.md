@@ -100,10 +100,20 @@ of 45 s, with two sets of seeds:
 (The second and last row are from before estimating got faster, with one set of seeds.) After that,
 each update was limited to trying the best 8 once, instead of repeating that until nothing helps.
 Moving keys first often makes something else better. With the bold settings that's 21.637e9 per tenth
-with 25 layouts per second, and those settings are the default.
+with 25 layouts per second.
 
-21.637e9 is the best score that any of the runs found, and 58 of 2274 layouts have it, so it's probably
-the best there is.
+21.637e9 is the best score that any of the runs found, so it's probably the best there is. From here on
+it says more how often that is found, or for swaps 23.172e9, in two runs of 45 s together:
+
+| Search | 400 rounds | 1000 rounds | 2000 rounds |
+|---|---|---|---|
+| rules | 58 | 88 | |
+| rules and swaps | 3 | 10 | 14 |
+
+The default is 1000 rounds. More are a bit better for swaps, but then a single layout takes over 8 s of
+CPU time. Trying 4 changes instead of 8 or updating rules every 1 or 2 swaps doesn't make a clear
+difference. Because every layout takes longer, `generate` makes 250 of them by default with `-r` or `-s`,
+which takes about half a minute.
 
 The last climb still calculates the effect of every rule, so the result can't be improved by any
 single one.
@@ -156,10 +166,18 @@ swaps are tried in the place of each current one. Each of those takes 4 µs.
 
 ### Tried without a gain
 
-- Continuing from a slightly worse layout (up to 0.1-5% at first, going down to 0), instead of always
-  going back to the best one. The average layout gets better, with rules and swaps from 21.9e9 to
-  22.15e9, but the best per tenth of 45 s doesn't change by more than the noise: 22.92e9 without and
-  22.97e9 with it. This would be the first thing to look at again for generating only a few layouts.
+- Continuing from a slightly worse layout (up to 1% at first, going down to 0), instead of always going
+  back to the best one. It depends on the search, with 1000 rounds and 45 s:
+
+  | Search | Best per tenth | Best score found |
+  |---|---|---|
+  | rules (2 runs) | same | 88 -> 88 times |
+  | rules and swaps (2 runs) | 23.04 -> 23.13e9 | 10 -> at least 17 times |
+  | swaps | 20.62 -> 20.59e9 | 8 -> 2 times |
+  | rules and swaps, neon | 21.44 -> 21.43e9 | 2 -> 0 times |
+
+  The average layout always gets better (rules 21.09 -> 21.31e9), so it would help when generating only a few
+  layouts.
 - Only using trigrams that are at least 1 in 15,000 for estimates, instead of 1 in 50,000: 7% more
   layouts per second, but not better ones in the same time.
 

@@ -451,7 +451,11 @@ impl Repl {
             }
         };
 
-        let count = count.unwrap_or(700);
+        // Searching for rules or swaps takes a lot longer for each layout
+        let count = count.unwrap_or(match max_rules.or(max_swaps) {
+            Some(_) => 250,
+            None => 700,
+        });
         let pins = match pin_chars {
             Some(chars) => self.pin_positions(&layout, chars),
             None => vec![],

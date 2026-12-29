@@ -56,8 +56,8 @@ only the 8 rules and swaps with the best estimates are really tried. See
 Later, with only one round of the best 8 for each update, the last bold one got to 22.98e9 with 12.8
 layouts per second.
 
-The bold ones are the defaults. 1000 rounds is a bit better in the same time, but a single layout
-takes twice as long.
+After that change 1000 rounds became the default, which finds the best score three times as often in the
+same time as 400.
 
 What's left is mostly the end of the search, which is about a third of the time: 12,600 possible
 swaps, each in the place of the 4 current ones, usually two or three times.
