@@ -17,7 +17,7 @@ use crate::{
     generate::{
         Oxeylyzer,
         engine::{Engine, filtered_swaps},
-        ils::{TUNED_PERTURB_SWAPS, TUNED_ROUNDS},
+        ils::TUNED_PERTURB_SWAPS,
         rule_index::{BothWays, Pair, RuleIndex},
         swap_table::{Arrangement, Scratch, SwapTable},
     },
@@ -29,6 +29,10 @@ use crate::{
 pub const DEFAULT_MAX_RULES: usize = 10;
 /// The default for [`MagicSearch::swaps_per_update`].
 pub const DEFAULT_SWAPS_PER_UPDATE: usize = 0;
+/// The default for [`MagicSearch::min_rule_usage`].
+pub const DEFAULT_MIN_RULE_USAGE: f64 = 0.0003;
+/// The default for [`MagicSearch::rounds`].
+pub const DEFAULT_ROUNDS: usize = 400;
 
 /// Stands for the finger of keys that aren't on the layout.
 const NO_FINGER: usize = 10;
@@ -51,6 +55,9 @@ pub struct MagicSearch {
     /// How many swaps to accept before updating the rules. With 0, rules are only updated once no
     /// swap improves the layout.
     pub swaps_per_update: usize,
+    /// Only looks for rules that would be used for at least this fraction of all characters until
+    /// the end of the search, where every rule is tried.
+    pub min_rule_usage: f64,
     /// The amount of random swaps between each climb.
     pub perturb_swaps: usize,
     /// The amount of times to perturb and climb again.
@@ -117,8 +124,9 @@ impl MagicSearch {
             trigram_scores,
             max_rules,
             swaps_per_update: DEFAULT_SWAPS_PER_UPDATE,
+            min_rule_usage: DEFAULT_MIN_RULE_USAGE,
             perturb_swaps: TUNED_PERTURB_SWAPS,
-            rounds: TUNED_ROUNDS,
+            rounds: DEFAULT_ROUNDS,
         })
     }
 
@@ -138,6 +146,8 @@ impl Engine for MagicSearch {
         state.climb(&swaps);
 
         if swaps.is_empty() {
+            state.try_all_rules();
+            state.climb(&swaps);
             return state.into_layout();
         }
 
@@ -153,6 +163,8 @@ impl Engine for MagicSearch {
             }
         }
 
+        state.try_all_rules();
+        state.climb(&swaps);
         state.into_layout()
     }
 }
@@ -371,6 +383,8 @@ struct State<'a> {
     rules_to: Box<[Vec<(u8, u8)>]>,
     /// The characters that rules can start with, and the ones they can type.
     rule_chars: [Arc<[u8]>; 2],
+    /// The characters worth trying after each character, a subset of `rule_chars`.
+    outputs: Box<[Arc<[u8]>]>,
 
     /// The key positions for which no rule change improves the score, with the current rules.
     settled: Option<Box<[u8]>>,
@@ -414,6 +428,7 @@ impl<'a> State<'a> {
             keys: KeyTable::new(&analyzer.mapping, &[]),
             rules: vec![vec![None; search.index.len()].into(); analyzer.magic().len()].into(),
             rules_to: vec![Vec::new(); len].into(),
+            outputs: vec![Arc::new([]) as Arc<[u8]>; len].into(),
             rule_chars: [from, to],
             settled: None,
             changes: Changes::new(len),
@@ -424,7 +439,27 @@ impl<'a> State<'a> {
             layout,
         };
         state.find_frequent_trigrams();
+        state.set_min_rule_usage(search.min_rule_usage);
         state
+    }
+
+    fn set_min_rule_usage(&mut self, min_usage: f64) {
+        let needed = (min_usage * self.data.char_total as f64) as i64;
+        let context_counts = &self.search.index.context_counts;
+
+        for &from in self.rule_chars[0].iter() {
+            let outputs = self.rule_chars[1].iter().copied();
+            self.outputs[from as usize] = outputs
+                .filter(|&to| context_counts.pair((from, to)) >= needed)
+                .collect();
+        }
+    }
+
+    fn try_all_rules(&mut self) {
+        if self.search.min_rule_usage > 0.0 {
+            self.set_min_rule_usage(0.0);
+            self.settled = None;
+        }
     }
 
     fn score(&self) -> i64 {
@@ -596,7 +631,7 @@ impl<'a> State<'a> {
         let slot_available = uses_slot || self.non_repeat_rules() < self.search.max_rules;
         let mut best = None;
 
-        for to in self.outputs().map(Some).chain([None]) {
+        for to in self.outputs(from).map(Some).chain([None]) {
             let change = RuleChange { key, from, to };
 
             if to == current
@@ -615,8 +650,8 @@ impl<'a> State<'a> {
         best
     }
 
-    fn outputs(&self) -> impl Iterator<Item = u8> + use<> {
-        let outputs = self.rule_chars[1].clone();
+    fn outputs(&self, from: u8) -> impl Iterator<Item = u8> + use<> {
+        let outputs = self.outputs[from as usize].clone();
         (0..outputs.len()).map(move |i| outputs[i])
     }
 
@@ -661,7 +696,7 @@ impl<'a> State<'a> {
 
         let mut additions = Vec::new();
         for (key, from) in unused {
-            for to in self.outputs().filter(|to| *to != from).map(Some) {
+            for to in self.outputs(from).filter(|to| *to != from).map(Some) {
                 let addition = RuleChange { key, from, to };
                 if self.is_unambiguous(addition) {
                     let gain = self.gain(&[addition]);
@@ -1765,9 +1800,10 @@ mod tests {
 
     #[test]
     fn ends_where_no_single_change_improves_the_score() {
-        for swaps_per_update in [0, 1, 4] {
+        for (swaps_per_update, min_rule_usage) in [(0, 0.0), (0, 0.001), (1, 0.001), (4, 0.0)] {
             let search = MagicSearch {
                 swaps_per_update,
+                min_rule_usage,
                 rounds: 1,
                 ..search(4)
             };
@@ -1785,6 +1821,7 @@ mod tests {
             assert_eq!(swap, None);
 
             let mut state = State::new(&search, generated.clone());
+            state.try_all_rules();
             let mapping = analyzer.mapping.clone();
             for (&from, &to) in &generated.magic[0].rules {
                 let [from, to] = [from, to].map(|c| mapping.get_u(c));

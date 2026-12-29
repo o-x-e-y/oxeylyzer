@@ -44,6 +44,8 @@ xflags::xflags! {
         optional --max-rules max_rules: usize
         /// Accepted swaps between rule updates, 0 updates them at each local optimum
         optional --swaps-per-update swaps_per_update: usize
+        /// How often a rule has to be used to be tried before the end of the search
+        optional --min-rule-usage min_rule_usage: f64
         /// Random swaps between climbs
         optional --perturb-swaps perturb_swaps: usize
         /// Amount of climbs after the first
@@ -98,9 +100,11 @@ fn main() -> anyhow::Result<()> {
         "rules" => {
             let max_rules = flags.max_rules.unwrap_or(10);
             let mut search = MagicSearch::new(&base, &layout, max_rules)?;
-            search.swaps_per_update = flags.swaps_per_update.unwrap_or(search.swaps_per_update);
-            search.perturb_swaps = flags.perturb_swaps.unwrap_or(search.perturb_swaps);
-            search.rounds = flags.rounds.unwrap_or(search.rounds);
+            // Not the defaults of the search, so results stay comparable with older versions
+            search.swaps_per_update = flags.swaps_per_update.unwrap_or(0);
+            search.min_rule_usage = flags.min_rule_usage.unwrap_or(0.0);
+            search.perturb_swaps = flags.perturb_swaps.unwrap_or(5);
+            search.rounds = flags.rounds.unwrap_or(25);
             let basis = search.analyzer().fast_layout(&layout, &[]);
             run.start(&search, search.analyzer(), &basis)
         }
@@ -193,6 +197,14 @@ impl Run {
             return Ok(());
         }
 
+        // Less random than the best score of the whole run
+        let tenth = scores.len().div_ceil(10);
+        let best_per_tenth = scores
+            .chunks(tenth)
+            .map(|scores| scores.iter().map(|[score, _]| *score).max().unwrap_or(0) as f64)
+            .collect::<Vec<_>>();
+        let best_per_tenth = best_per_tenth.iter().sum::<f64>() / best_per_tenth.len() as f64;
+
         let mut sorted = generated.iter().zip(&scores).collect::<Vec<_>>();
         sorted.sort_by_key(|(_, [score, _])| std::cmp::Reverse(*score));
         let Some(((_, best), [best_score, full])) = sorted.first() else {
@@ -204,7 +216,7 @@ impl Run {
 
         println!(
             "{:.3} layouts/s ({} in {elapsed:.2} s, {} threads) best {best_score} (x{}) \
-            top 10 {:.0} mean {:.0} full {full} {} {}",
+            per tenth {best_per_tenth:.0} top 10 {:.0} mean {:.0} full {full} {} {}",
             generated.len() as f64 / elapsed,
             generated.len(),
             self.threads,

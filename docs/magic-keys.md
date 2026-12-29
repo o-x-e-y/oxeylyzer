@@ -46,7 +46,9 @@ The existing file was made with 16.
 - The rule search doesn't use characters that aren't on the layout, and doesn't type space with
   magic. A rule can come after space, if the corpus has it.
 - Two magic keys can't have the same rule. Loading gives an error.
-- The rule search refuses layouts with two keys for the same character.
+- The rule search refuses layouts with two keys for the same character. The normal scoring isn't
+  consistent for those either, on `main` as well: the finger for such a character depends on earlier
+  swaps, and climbing can fail a debug assertion. 14 of 816 layouts have one.
 - `data-files` still has the old `shai.json`, so a new install can't analyze magic layouts until it is
   replaced or `load shai` is used.
 - PR #43 (rounding) isn't included. Magic tables are always exact, normal ones can be one too low.
@@ -59,6 +61,31 @@ tries replacing one rule by one for another character.
 
 Each search has its own counts. The effect of a change is computed exactly, including which trigrams
 are among the `trigram_precision` most frequent ones afterwards.
+
+### How often to update the rules
+
+Compared by the best score in each tenth of a 40 s run, averaged, for Opal with 32 threads and three
+sets of seeds. This says more than the best score of the whole run, which is mostly luck.
+
+| Rounds | Rules updated | Rules tried | Best per tenth | Layouts/s |
+|---|---|---|---|---|
+| 25 | at each local optimum | all | 20.79e9 | 82 |
+| 100 | at each local optimum | all | 21.08e9 | 26 |
+| 400 | at each local optimum | all | 21.21e9 | 7.4 |
+| 100 | every 3 swaps | all | 21.12e9 | 2.7 |
+| 100 | every swap | used >= 0.03% | 21.08e9 | 2.2 |
+| 200 | every 3 swaps | used >= 0.03% | 21.43e9 | 3.3 |
+| **400** | **at each local optimum** | **used >= 0.03%** | **21.39e9** | **16** |
+| 400 | at each local optimum | used >= 0.1% | 21.32e9 | 22 |
+| 1000 | at each local optimum | used >= 0.1% | 21.28e9 | 9.5 |
+
+(The first row is two sets of seeds.) The bold one is the default. Updating every 3 swaps is as good
+within the noise, but finishes few layouts. Until the last climb the search only tries rules that are
+used for at least 0.03% of all characters; that last climb tries every rule, so the result still
+can't be improved by any single one.
+
+Tried and removed: only updating the rules of layouts that get within 0-3% of the best score with
+the old rules. Up to 2.9 times as many layouts per second, but with worse scores.
 
 ## Optimization
 
@@ -77,12 +104,17 @@ The reference is `~/Repos/oxeylyzer-magic-reference` (commit 072fd98, never edit
 | reference (`magic`, 3 runs) | 97.1 | 62.1 | 4.36 |
 | score all swaps at once | 6413 | 4188 | |
 | look up rule gains | 6880 | 4111 | 34.5 |
+| skip rule updates and trigrams that can't matter | | | 72.9 |
+| keep what gains need closer together | | | 80.8 |
+
+These all give the same layouts as the reference for the same seeds, so they use its settings: 25
+rounds, updates at each local optimum and all rules. The `magic` tool uses those unless told
+otherwise, unlike the REPL.
 
 All 813 normal layouts in `data-files` that load have exactly the same scores and stats as on `main`.
 
 ### Left to do
 
-- Profile the rule search again.
-- Compare schedules (`--swaps-per-update`) in a fixed time. Not measured yet, the default of 0
-  (update at each local optimum) is a guess.
 - SA, LAHC and depth-2 still score swaps the old way.
+- Evaluating rules is still nearly all of the time of a rule search. For one leading character most
+  of the work is the same for each output, so they could be evaluated together.
