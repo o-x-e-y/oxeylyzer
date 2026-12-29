@@ -15,6 +15,10 @@ pub(crate) type BothWays = [i32; 8];
 const NOT_ON_LAYOUT: u8 = u8::MAX;
 const NO_PAIR: u16 = u16::MAX;
 
+/// One in this many trigrams has to be a certain one with the same character before it for it to be
+/// in [`RuleIndex::common_windows`].
+const COMMON_WINDOW_FRACTION: i64 = 50_000;
+
 /// N-grams grouped by one of the pairs in them.
 pub(crate) struct Groups<const N: usize> {
     len: usize,
@@ -53,6 +57,42 @@ impl<const N: usize> Groups<N> {
     }
 }
 
+/// The other characters around a pair in a trigram and the one before it, and how often that is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Window {
+    pub others: [u8; 2],
+    pub count: f32,
+}
+
+pub(crate) struct CommonWindows {
+    starts: Vec<u32>,
+    windows: Vec<Window>,
+}
+
+impl CommonWindows {
+    fn new(mut windows: Vec<(usize, Window)>, pair_amount: usize) -> Self {
+        windows.sort_by_key(|(pair, _)| *pair);
+
+        let mut starts = vec![0; pair_amount + 1];
+        for (pair, _) in &windows {
+            starts[pair + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+
+        Self {
+            starts,
+            windows: windows.into_iter().map(|(_, window)| window).collect(),
+        }
+    }
+
+    pub fn get(&self, pair_number: usize) -> &[Window] {
+        let range = self.starts[pair_number] as usize..self.starts[pair_number + 1] as usize;
+        &self.windows[range]
+    }
+}
+
 /// N-grams are written as `[p, a, q, c]`, where `p` and `q` come directly before `a` and `c`.
 pub(crate) struct RuleIndex {
     pub context_counts: Arc<ContextCounts>,
@@ -78,6 +118,9 @@ pub(crate) struct RuleIndex {
     pair_amount: usize,
     /// How often `[p, a, b, c]` occurs, by the pair `(p, a)` and then `b` and `c`.
     windows: Box<[u32]>,
+    /// Most of the trigrams that each pair is in, by the number of the pair. By which place the pair
+    /// is typed in, so its second character is the first, second or third key of the trigram.
+    pub common_windows: [CommonWindows; 3],
     /// How often two pairs occur together, by the one that is not in question and then the one that
     /// is.
     pub pairs_together: Box<[BothWays]>,
@@ -146,6 +189,22 @@ impl RuleIndex {
             i => Some(i as usize),
         };
 
+        let trigram_total = trigrams.iter().map(|(_, count)| count).sum::<i64>();
+        let needed = (trigram_total / COMMON_WINDOW_FRACTION).max(1);
+        let mut common_windows = [(); 3].map(|_| Vec::new());
+        for &([p, a, b, c], count) in middles.clone().filter(|(_, count)| *count >= needed) {
+            let count = count as f32;
+            for (place, pair, others) in [
+                (0, (p, a), [b, c]),
+                (1, (a, b), [p, c]),
+                (2, (b, c), [p, a]),
+            ] {
+                if let Some(pair) = pair_number(pair.0, pair.1) {
+                    common_windows[place].push((pair, Window { others, count }));
+                }
+            }
+        }
+
         let mut windows = vec![0; pair_amount * len * len];
         for &([p, a, b, c], count) in middles.clone() {
             if let Some(pair) = pair_number(p, a) {
@@ -203,6 +262,7 @@ impl RuleIndex {
             pair_numbers: pair_numbers.into(),
             pair_amount,
             windows: windows.into(),
+            common_windows: common_windows.map(|w| CommonWindows::new(w, pair_amount)),
             pairs_together: pairs_together.into(),
             pairs_with_char: pairs_with_char.into(),
         })
@@ -226,6 +286,17 @@ impl RuleIndex {
 
     pub fn has_number(&self, c: u8) -> bool {
         self.numbers[c as usize] != NOT_ON_LAYOUT
+    }
+
+    /// All pairs that have a number, in order.
+    pub fn numbered_pairs(&self) -> Vec<Pair> {
+        let mut pairs = vec![(0, 0); self.pair_amount];
+        for (i, &number) in self.pair_numbers.iter().enumerate() {
+            if number != NO_PAIR {
+                pairs[number as usize] = ((i / self.len) as u8, (i % self.len) as u8);
+            }
+        }
+        pairs
     }
 
     /// How many pairs have a number.

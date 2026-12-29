@@ -58,6 +58,8 @@ xflags::xflags! {
         optional --swaps-per-update swaps_per_update: usize
         /// How often a rule has to be used to be tried before the end of the search
         optional --min-rule-usage min_rule_usage: f64
+        /// Only try this many of the most promising rules and swaps until the end of the search
+        optional --candidates candidates: usize
         /// Random swaps between climbs
         optional --perturb-swaps perturb_swaps: usize
         /// Amount of climbs after the first
@@ -162,6 +164,7 @@ fn main() -> anyhow::Result<()> {
             search.swaps_per_update = flags.swaps_per_update.unwrap_or(0);
             search.min_rule_usage = flags.min_rule_usage.unwrap_or(0.0);
             search.min_swap_usage = flags.min_swap_usage.unwrap_or(0.001);
+            search.candidates = flags.candidates;
             search.perturb_swaps = flags.perturb_swaps.unwrap_or(5);
             search.rounds = flags.rounds.unwrap_or(25);
             let basis = search.analyzer().fast_layout(&layout, &[]);

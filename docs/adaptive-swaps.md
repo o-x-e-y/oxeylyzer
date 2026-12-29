@@ -39,4 +39,22 @@ that calculates the effect of a change works with those, so rules and swaps can 
 way. The end result can't be improved by any key swap, magic rule or adding, removing or replacing an
 adaptive swap. For replacing, each swap is taken out in turn and every other one is tried.
 
-Until the end only swaps that would be used for at least 0.1% of all characters are tried.
+Until the end only swaps that would be used for at least 0.1% of all characters are considered, and
+only the 8 rules and swaps with the best estimates are really tried. See
+[magic-keys.md](magic-keys.md#how-often-to-update-the-rules). Compared with trying everything, for
+45 s and two sets of seeds:
+
+| Search | Rounds | Updated | Tried | Best per tenth | Layouts/s |
+|---|---|---|---|---|---|
+| swaps | 25 | at each local optimum | all | 19.99e9 | 3.1 |
+| **swaps** | **400** | **every 3 swaps** | **best 8** | **20.54e9** | **8.4** |
+| swaps and rules | 25 | at each local optimum | all | 21.60e9 | 3.4 |
+| **swaps and rules** | **400** | **every 3 swaps** | **best 8** | **22.89e9** | **7.0** |
+| swaps and rules | 1000 | every 3 swaps | best 8 | 22.98e9 | 3.6 |
+| swaps and rules | 1000 | at each local optimum | best 8 | 22.62e9 | 11 |
+
+The bold ones are the defaults. 1000 rounds is a bit better in the same time, but a single layout
+takes twice as long.
+
+What's left is mostly the end of the search, which is about a third of the time: 12,600 possible
+swaps, each in the place of the 4 current ones, usually two or three times.

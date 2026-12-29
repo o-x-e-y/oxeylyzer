@@ -43,6 +43,9 @@ that only helps together with the other default can be missed if other changes a
 
 Generated layouts have the same score as a fresh analysis of the saved layout.
 
+Searching for rules and swaps for Neon with estimates reaches 21.44e9 per tenth of 45 s, compared to
+20.71e9 when trying everything, with 3.9 and 2.8 layouts/s.
+
 ## Decisions to check
 
 - Neon has space on a thumb. Shai doesn't have spaces, so generating puts that key anywhere unless

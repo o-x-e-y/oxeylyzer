@@ -90,6 +90,10 @@ impl PairWeights {
         Self([dsfb_ratio, dsfb_ratio.powi(2), dsfb_ratio.powi(3)])
     }
 
+    pub fn ratios(&self) -> [f32; 3] {
+        self.0.map(|ratio| ratio as f32)
+    }
+
     /// Weighs the counts of a bigram and the skipgrams with the same characters.
     #[inline]
     pub fn weigh(&self, [b, s, s2, s3]: [i64; 4], weight: f64) -> i64 {

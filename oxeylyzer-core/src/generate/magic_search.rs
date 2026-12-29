@@ -21,7 +21,7 @@ use crate::{
         Oxeylyzer,
         engine::{Engine, filtered_swaps},
         ils::{TUNED_PERTURB_SWAPS, TUNED_ROUNDS},
-        rule_index::{BothWays, Pair, RuleIndex},
+        rule_index::{BothWays, Pair, RuleIndex, Window},
         swap_table::{Arrangement, Scratch, SwapTable},
     },
     layout::{Layout, PosPair},
@@ -33,15 +33,22 @@ pub const DEFAULT_MAX_RULES: usize = 10;
 /// The default limit for adaptive swaps.
 pub const DEFAULT_MAX_SWAPS: usize = 4;
 /// The default for [`MagicSearch::swaps_per_update`].
-pub const DEFAULT_SWAPS_PER_UPDATE: usize = 0;
+pub const DEFAULT_SWAPS_PER_UPDATE: usize = 3;
 /// The default for [`MagicSearch::min_rule_usage`].
 pub const DEFAULT_MIN_RULE_USAGE: f64 = 0.0003;
 /// The default for [`MagicSearch::min_swap_usage`].
 pub const DEFAULT_MIN_SWAP_USAGE: f64 = 0.001;
 /// The default for [`MagicSearch::rounds`].
 pub const DEFAULT_ROUNDS: usize = 400;
-/// The default for [`MagicSearch::rounds`] when searching for swaps, which takes a lot longer.
-pub const DEFAULT_ROUNDS_WITH_SWAPS: usize = 25;
+
+/// The default for [`MagicSearch::candidates`].
+pub const DEFAULT_CANDIDATES: usize = 8;
+
+/// Pairs that are less than one in this many characters are not estimated.
+const RARE_PAIR_FRACTION: i64 = 10_000;
+
+/// The size of [`MagicSearch::scores_by_finger`]'s rows, which is a multiple of 4 to be faster.
+const FINGER_ROW: usize = 12;
 
 /// Stands for the output of keys that aren't used after a certain character.
 const UNUSED: u8 = u8::MAX;
@@ -67,6 +74,11 @@ pub struct MagicSearch {
     /// The magic rules and swaps that are not searched for.
     fixed_rules: Rules,
     fixed_moves: Vec<Move>,
+    /// Trigram scores for each finger that one of the keys can be on, by the place of that key and the
+    /// fingers of the other two.
+    scores_by_finger: Vec<[f32; FINGER_ROW]>,
+    /// All pairs that occur often enough to estimate changes for.
+    common_pairs: Vec<Pair>,
     /// The most rules a layout can have, over all of its magic keys. Repeats are not counted. With
     /// `None`, the rules of the layout are kept.
     max_rules: Option<usize>,
@@ -80,6 +92,9 @@ pub struct MagicSearch {
     pub min_rule_usage: f64,
     /// The same as `min_rule_usage`, but for the two characters that a swap is about together.
     pub min_swap_usage: f64,
+    /// How many of the rules and swaps that are estimated to be the best to try each time, until the
+    /// end of the search. With `None`, everything is always tried.
+    pub candidates: Option<usize>,
     /// The amount of random swaps between each climb.
     pub perturb_swaps: usize,
     /// The amount of times to perturb and climb again.
@@ -184,11 +199,28 @@ impl MagicSearch {
                     _ => analyzer.pattern_weight(analyzer.trigram_patterns[a * 100 + b * 10 + c]),
                 }
             })
+            .collect::<Box<[i64]>>();
+        let scores_by_finger = (0..3 * fingers * fingers)
+            .map(|i| {
+                let (place, a, b) = (i / (fingers * fingers), i / fingers % fingers, i % fingers);
+                std::array::from_fn(|own| {
+                    let own = own.min(NO_FINGER);
+                    let [x, y, z] = match place {
+                        0 => [own, a, b],
+                        1 => [a, own, b],
+                        _ => [a, b, own],
+                    };
+                    trigram_scores[(x * fingers + y) * fingers + z] as f32
+                })
+            })
             .collect();
 
         let mut data = analyzer.data.clone();
         data.gen_trigrams = Vec::new();
         let index = RuleIndex::new(&context_counts, chars.into(), &chiral.letters(len))?;
+        let needed = data.char_total / RARE_PAIR_FRACTION;
+        let mut common_pairs = index.numbered_pairs();
+        common_pairs.retain(|pair| context_counts.pair(*pair) >= needed);
         let counts = |a: u8, b: u8| data.pair_counts(a as usize * data.len() + b as usize);
         let key_pairs = index
             .chars
@@ -206,6 +238,8 @@ impl MagicSearch {
             data,
             analyzer,
             trigram_scores,
+            scores_by_finger,
+            common_pairs,
             layout_chars: layout_chars.into(),
             chiral,
             fixed_rules,
@@ -215,11 +249,11 @@ impl MagicSearch {
             swaps_per_update: DEFAULT_SWAPS_PER_UPDATE,
             min_rule_usage: DEFAULT_MIN_RULE_USAGE,
             min_swap_usage: DEFAULT_MIN_SWAP_USAGE,
+            candidates: Some(DEFAULT_CANDIDATES),
             perturb_swaps: TUNED_PERTURB_SWAPS,
             rounds: match (max_rules, max_swaps) {
                 (None, None) => TUNED_ROUNDS,
-                (Some(_), None) => DEFAULT_ROUNDS,
-                (_, Some(_)) => DEFAULT_ROUNDS_WITH_SWAPS,
+                _ => DEFAULT_ROUNDS,
             },
         })
     }
@@ -227,6 +261,11 @@ impl MagicSearch {
     /// The analyzer to make layouts with. It has the right magic keys, but none of their rules.
     pub fn analyzer(&self) -> &Oxeylyzer {
         &self.analyzer
+    }
+
+    /// How far apart rows with something for each key are, so they can be added up in groups of 8.
+    fn key_stride(&self) -> usize {
+        self.index.size().next_multiple_of(8)
     }
 
     /// Swaps chiral keys that ended up on the wrong hand with a random key on the other one.
@@ -371,6 +410,8 @@ struct Frequent {
     bound: i64,
     /// From most to least frequent.
     sorted: Vec<TrigramCount>,
+    /// Whether the fields below are for the current trigrams.
+    is_grouped: bool,
     /// The same trigrams, for the key positions at the last [`State::measure_distances`].
     with_keys: Vec<KeyTrigram>,
     /// Trigrams by their first key, by their first two and by their last two.
@@ -437,9 +478,42 @@ struct Swap {
     keys: [u8; 2],
 }
 
+/// A swap that is worth trying, with what is needed to look up its estimate.
+#[derive(Debug, Clone, Copy)]
+struct PossibleSwap {
+    swap: Swap,
+    /// The numbers of the pairs with each of the keys.
+    pairs: [u16; 2],
+    /// The numbers of the keys.
+    keys: [u8; 2],
+}
+
 impl Swap {
     fn overlaps(&self, other: &Self) -> bool {
         self.after == other.after && self.keys.iter().any(|key| other.keys.contains(key))
+    }
+}
+
+/// The changes with the best estimated gains, best first. Each is one or two changes that can be made
+/// together.
+struct Candidates {
+    max: usize,
+    changes: Vec<(f32, [Option<Change>; 2])>,
+}
+
+impl Candidates {
+    /// Whether this gain is high enough to be one of the best.
+    #[inline]
+    fn has_place(&self, gain: f32) -> bool {
+        self.changes.len() < self.max || self.changes.last().is_some_and(|last| gain > last.0)
+    }
+
+    fn push(&mut self, gain: f32, changes: [Option<Change>; 2]) {
+        if self.has_place(gain) {
+            let i = self.changes.partition_point(|other| other.0 >= gain);
+            self.changes.insert(i, (gain, changes));
+            self.changes.truncate(self.max);
+        }
     }
 }
 
@@ -587,7 +661,7 @@ struct State<'a> {
     /// The characters worth trying after each character, a subset of `rule_chars`.
     outputs: Box<[Arc<[u8]>]>,
     /// The swaps worth trying.
-    possible_swaps: Arc<[Swap]>,
+    possible_swaps: Arc<[PossibleSwap]>,
 
     /// The key positions for which no rule change improves the score, with the current rules.
     settled: Option<Box<[u8]>>,
@@ -598,6 +672,18 @@ struct State<'a> {
     /// These two are for the key positions at the last [`Self::measure_distances`].
     neighbors: Box<[Vec<Neighbor>]>,
     fingers: Box<[u8]>,
+    candidates: Option<usize>,
+    /// How much each pair of keys costs, by the numbers of the second key and then the first.
+    key_costs: Vec<f32>,
+    pinky_ring_costs: Vec<f32>,
+    /// How often each pair is next to each key, by the numbers of the pair and then the key.
+    /// Skipgrams are weighed and added up.
+    weighed_pairs: Vec<f32>,
+    bigrams_with_key: Vec<f32>,
+    typing_fingers: Vec<u8>,
+    /// See [`Self::estimate`].
+    estimates: Vec<f32>,
+    candidate_changes: Vec<(f32, [Option<Change>; 2])>,
 }
 
 impl<'a> State<'a> {
@@ -643,6 +729,14 @@ impl<'a> State<'a> {
             pair_weights: PairWeights::new(&analyzer.config_weights),
             neighbors: vec![Vec::new(); len].into(),
             fingers: vec![NO_FINGER as u8; len].into(),
+            candidates: search.candidates,
+            key_costs: Vec::new(),
+            pinky_ring_costs: Vec::new(),
+            weighed_pairs: vec![0.0; search.index.pair_amount() * search.key_stride()],
+            bigrams_with_key: vec![0.0; search.index.pair_amount() * search.key_stride()],
+            typing_fingers: Vec::new(),
+            estimates: vec![0.0; search.index.pair_amount() * search.key_stride()],
+            candidate_changes: Vec::new(),
             layout,
         };
         // Magic keys don't type anything without rules
@@ -652,6 +746,7 @@ impl<'a> State<'a> {
             }
         }
         state.find_frequent_trigrams();
+        state.weigh_pairs_with(0..search.index.size());
         state.set_min_usage(search.min_rule_usage, search.min_swap_usage);
 
         if !search.fixed_moves.is_empty() {
@@ -691,8 +786,15 @@ impl<'a> State<'a> {
                         if context_counts.pair((after, a)) + context_counts.pair((after, b))
                             >= needed
                         {
-                            let keys = [a, b];
-                            possible_swaps.push(Swap { after, keys });
+                            let index = &self.search.index;
+                            possible_swaps.push(PossibleSwap {
+                                swap: Swap {
+                                    after,
+                                    keys: [a, b],
+                                },
+                                pairs: [a, b].map(|key| index.pair_number((after, key)) as u16),
+                                keys: [a, b].map(|key| index.number(key) as u8),
+                            });
                         }
                     }
                 }
@@ -710,6 +812,10 @@ impl<'a> State<'a> {
     }
 
     fn try_all_rules(&mut self) {
+        if self.candidates.take().is_some() {
+            self.frequent.is_grouped = false;
+            self.settled = None;
+        }
         let has_swaps = self.search.max_swaps.is_some();
         if self.search.min_rule_usage > 0.0 || (has_swaps && self.search.min_swap_usage > 0.0) {
             self.set_min_usage(0.0, 0.0);
@@ -1036,8 +1142,14 @@ impl<'a> State<'a> {
         self.measure_distances();
         let mut any_changed = false;
 
-        while self.improve_rules() || self.replace_rule() || self.improve_swaps() {
-            any_changed = true;
+        if let Some(candidates) = self.candidates {
+            while self.improve_by_estimate(candidates) {
+                any_changed = true;
+            }
+        } else {
+            while self.improve_rules() || self.replace_rule() || self.improve_swaps() {
+                any_changed = true;
+            }
         }
 
         if any_changed {
@@ -1087,7 +1199,7 @@ impl<'a> State<'a> {
         if self.rules.swaps.len() < max_swaps {
             let mut improvements = Vec::new();
             for i in 0..self.possible_swaps.len() {
-                let swap = self.possible_swaps[i];
+                let swap = self.possible_swaps[i].swap;
                 if self.can_add(&swap) {
                     let gain = self.gain(&[Change::AddSwap(swap)]);
                     if gain > 0 {
@@ -1122,7 +1234,7 @@ impl<'a> State<'a> {
 
             self.apply(&removal);
             for i in 0..self.possible_swaps.len() {
-                let new = self.possible_swaps[i];
+                let new = self.possible_swaps[i].swap;
                 if new != swap && self.can_add(&new) {
                     let gain = loss + self.gain(&[Change::AddSwap(new)]);
                     if gain > best.0 {
@@ -1309,7 +1421,10 @@ impl<'a> State<'a> {
             add(pair, 0, 0, self.search.analyzer.weights.pinky_ring_bigrams);
         }
 
-        self.group_frequent_trigrams();
+        // The scores of the grouped trigrams depend on the positions, if they have them
+        if self.candidates.is_none() {
+            self.frequent.is_grouped = false;
+        }
     }
 
     /// Lists the pairs that are typed with a different key after these changes.
@@ -1378,6 +1493,316 @@ impl<'a> State<'a> {
     #[inline]
     fn magic_key(&self, index: usize) -> u8 {
         (self.search.index.len() + index) as u8
+    }
+
+    /// Estimates how much every pair would add to the score if it was typed with each key, by the
+    /// numbers of the pair and then the key. The difference between two keys is an estimate for
+    /// [`Self::gain`] of moving the pair from one to the other.
+    ///
+    /// This is a lot faster than calculating the gain of everything that can be changed. It ignores
+    /// uncommon n-grams, that a change can affect the same n-gram in multiple places, and which
+    /// trigrams are selected.
+    fn estimate(&mut self) {
+        let index = &self.search.index;
+        let weights = &self.search.analyzer.config_weights;
+        let stride = self.search.key_stride();
+        let len = index.len();
+
+        // How much each count of a pair of keys adds to the score
+        self.key_costs.clear();
+        self.key_costs.resize(index.size() * stride, 0.0);
+        self.pinky_ring_costs.clear();
+        self.pinky_ring_costs.resize(index.size() * stride, 0.0);
+        for (number, &key) in index.chars.iter().enumerate() {
+            for neighbor in &self.neighbors[key as usize] {
+                let i = index.number(neighbor.key) * stride + number;
+                let cost = weights.sfbs * neighbor.fspeed as f64
+                    + weights.stretches * neighbor.stretch as f64;
+                self.key_costs[i] = cost as f32;
+                self.pinky_ring_costs[i] = neighbor.pinky_ring as f32;
+            }
+        }
+
+        // The finger that types each character after each other one
+        let fingers = &self.fingers;
+        self.typing_fingers.clear();
+        for previous in 0..len as u8 {
+            let keys = (0..len as u8).map(|c| self.keys.get(previous, c));
+            self.typing_fingers
+                .extend(keys.map(|key| fingers[key as usize]));
+        }
+        let finger = |a: u8, b: u8| self.typing_fingers[a as usize * len + b as usize] as usize;
+
+        for &(p, o) in &self.search.common_pairs {
+            let pair = index.pair_number((p, o));
+            let rows = pair * stride..(pair + 1) * stride;
+            let estimates = &mut self.estimates[rows.clone()];
+            estimates.fill(0.0);
+
+            let counts = &self.weighed_pairs[rows.clone()];
+            add_products(estimates, counts, &self.key_costs);
+            let bigrams = &self.bigrams_with_key[rows];
+            add_products(estimates, bigrams, &self.pinky_ring_costs);
+
+            let mut by_finger = [0.0; FINGER_ROW];
+            let mut add = |place: usize, a: usize, b: usize, count: f32| {
+                let i = (place * (NO_FINGER + 1) + a) * (NO_FINGER + 1) + b;
+                let scores = &self.search.scores_by_finger[i];
+                for (total, score) in by_finger.iter_mut().zip(scores) {
+                    *total += count * score;
+                }
+            };
+            let [first, second, third] = &index.common_windows;
+            for &Window {
+                others: [a, b],
+                count,
+            } in first.get(pair)
+            {
+                add(0, finger(o, a), finger(a, b), count);
+            }
+            for &Window {
+                others: [a, b],
+                count,
+            } in second.get(pair)
+            {
+                add(1, finger(a, p), finger(o, b), count);
+            }
+            for &Window {
+                others: [a, b],
+                count,
+            } in third.get(pair)
+            {
+                add(2, finger(a, b), finger(b, p), count);
+            }
+            for (estimate, &key) in estimates.iter_mut().zip(index.chars.iter()) {
+                *estimate += by_finger[fingers[key as usize] as usize];
+            }
+        }
+    }
+
+    /// Updates the counts for [`Self::estimate`] of pairs next to these keys, by the keys' numbers.
+    fn weigh_pairs_with(&mut self, keys: impl Iterator<Item = usize> + Clone) {
+        let index = &self.search.index;
+        let stride = self.search.key_stride();
+        let [r1, r2, r3] = self.pair_weights.ratios();
+
+        for &pair in &self.search.common_pairs {
+            let pair = index.pair_number(pair);
+            let with_key = &self.pairs_with_key[pair * index.size()..][..index.size()];
+            for key in keys.clone() {
+                let counts = &with_key[key];
+                let both = |d: usize| (counts[d] + counts[4 + d]) as f32;
+                let i = pair * stride + key;
+                self.bigrams_with_key[i] = both(0);
+                self.weighed_pairs[i] = both(0) + both(1) * r1 + both(2) * r2 + both(3) * r3;
+            }
+        }
+    }
+
+    /// Estimates the gain of typing a pair with a different key.
+    #[inline]
+    fn estimated_gain(&self, pair: Pair, new_key: u8) -> f32 {
+        let index = &self.search.index;
+        let estimates = &self.estimates[index.pair_number(pair) * self.search.key_stride()..];
+        let old_key = self.keys.get(pair.0, pair.1);
+
+        estimates[index.number(new_key)] - estimates[index.number(old_key)]
+    }
+
+    /// Estimates the gain of a change to a rule or swap.
+    fn estimated_change(&self, change: Change) -> f32 {
+        let moves = self.moves(&[change]);
+        moves
+            .iter()
+            .map(|m| self.estimated_gain(m.pair, m.new_key))
+            .sum()
+    }
+
+    /// Changes the rules and swaps that are estimated to be the best improvements, if they are.
+    /// Returns whether anything changed.
+    ///
+    /// When there is no room for another rule or swap, the one that seems to be missed the least is
+    /// replaced.
+    fn improve_by_estimate(&mut self, max_candidates: usize) -> bool {
+        self.estimate();
+
+        let mut candidates = Candidates {
+            max: max_candidates,
+            changes: std::mem::take(&mut self.candidate_changes),
+        };
+        candidates.changes.clear();
+        self.add_rule_candidates(&mut candidates);
+        self.add_swap_candidates(&mut candidates);
+
+        let mut changed = false;
+        for (_, changes) in &candidates.changes {
+            let changes = match changes {
+                [Some(change), None] => &[*change][..],
+                [Some(first), Some(second)] => &[*first, *second],
+                _ => continue,
+            };
+            if self.are_possible(changes) && self.gain(changes) > 0 {
+                self.apply(changes);
+                changed = true;
+            }
+        }
+        self.candidate_changes = candidates.changes;
+        changed
+    }
+
+    fn add_rule_candidates(&self, candidates: &mut Candidates) {
+        let Some(max_rules) = self.search.max_rules else {
+            return;
+        };
+        let has_room = self.rules.non_repeat_rules() < max_rules;
+        let uses_slot = |(key, from): (usize, u8)| {
+            self.rules.magic[key][from as usize].is_some_and(|to| to != from)
+        };
+        let removals = self
+            .rule_slots()
+            .filter(|slot| uses_slot(*slot))
+            .map(|(key, from)| {
+                let removal = Change::Rule(RuleChange {
+                    key,
+                    from,
+                    to: None,
+                });
+                (self.estimated_change(removal), from, removal)
+            })
+            .collect::<Vec<_>>();
+        let best_removal = |other_than: u8| {
+            let others = removals.iter().filter(|(_, from, _)| *from != other_than);
+            others.max_by(|a, b| a.0.total_cmp(&b.0))
+        };
+
+        for (key, from) in self.rule_slots() {
+            let current = self.rules.magic[key][from as usize];
+            let removal_gain = current.map_or(0.0, |to| {
+                let without_rule = self.rules.swapped.get(from, to);
+                self.estimated_gain((from, to), without_rule)
+            });
+            if current.is_some() {
+                let to = None;
+                let change = Change::Rule(RuleChange { key, from, to });
+                candidates.push(removal_gain, [Some(change), None]);
+            }
+
+            for to in self.outputs(from).filter(|to| Some(*to) != current) {
+                let change = RuleChange {
+                    key,
+                    from,
+                    to: Some(to),
+                };
+                if !self.is_unambiguous(change) {
+                    continue;
+                }
+
+                let gain = removal_gain + self.estimated_gain((from, to), self.magic_key(key));
+                let change = Change::Rule(change);
+                if to == from || has_room || uses_slot((key, from)) {
+                    candidates.push(gain, [Some(change), None]);
+                } else if let Some((removal_gain, _, removal)) = best_removal(from) {
+                    candidates.push(gain + removal_gain, [Some(*removal), Some(change)]);
+                }
+            }
+        }
+    }
+
+    fn add_swap_candidates(&self, candidates: &mut Candidates) {
+        let Some(max_swaps) = self.search.max_swaps else {
+            return;
+        };
+        let has_room = self.rules.swaps.len() < max_swaps;
+        let removals = self.rules.swaps.iter().map(|&swap| {
+            let removal = Change::RemoveSwap(swap);
+            (self.estimated_change(removal), swap, removal)
+        });
+        let removals = removals.collect::<Vec<_>>();
+        let best_removal = removals.iter().max_by(|a, b| a.0.total_cmp(&b.0));
+        for (gain, _, removal) in &removals {
+            candidates.push(*gain, [Some(*removal), None]);
+        }
+
+        // The most any removal can add to the gain of a swap
+        let highest_removal = best_removal.map_or(0.0, |(gain, ..)| gain.max(0.0));
+        let stride = self.search.key_stride();
+        for possible in self.possible_swaps.iter() {
+            let PossibleSwap {
+                swap,
+                pairs,
+                keys: [a, b],
+            } = *possible;
+            let [first, second] = pairs.map(|pair| &self.estimates[pair as usize * stride..]);
+            let (a, b) = (a as usize, b as usize);
+            let gain = first[b] - first[a] + second[a] - second[b];
+            // Being typed with a magic key only makes the gain different, so check that later
+            let is_moved = |c: u8| self.keys.get(swap.after, c) != c;
+            if !candidates.has_place(gain + highest_removal) && !swap.keys.into_iter().any(is_moved)
+            {
+                continue;
+            }
+
+            let gain = [0, 1]
+                .into_iter()
+                .filter(|i| {
+                    let pair = (swap.after, swap.keys[*i]);
+                    self.rules.swapped.get(pair.0, pair.1) == self.keys.get(pair.0, pair.1)
+                })
+                .map(|i| self.estimated_gain((swap.after, swap.keys[i]), swap.keys[1 - i]))
+                .sum::<f32>();
+            let change = Change::AddSwap(swap);
+
+            let mut overlapping = removals
+                .iter()
+                .filter(|(_, other, _)| other.overlaps(&swap));
+            match (overlapping.next(), overlapping.next()) {
+                (None, _) if has_room => candidates.push(gain, [Some(change), None]),
+                (None, _) => {
+                    if let Some((removal_gain, _, removal)) = best_removal {
+                        candidates.push(gain + removal_gain, [Some(*removal), Some(change)]);
+                    }
+                }
+                // This doesn't have the right estimate for a key that is in both of them
+                (Some((removal_gain, other, removal)), None) if *other != swap => {
+                    candidates.push(gain + removal_gain, [Some(*removal), Some(change)]);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether these changes can still be made after others have been.
+    fn are_possible(&self, changes: &[Change]) -> bool {
+        let mut rules = self.rules.non_repeat_rules();
+        let mut swaps = self.rules.swaps.clone();
+
+        for change in changes {
+            match *change {
+                Change::Rule(change @ RuleChange { key, from, to }) => {
+                    let current = self.rules.magic[key][from as usize];
+                    if current == to || !self.is_unambiguous(change) {
+                        return false;
+                    }
+                    rules += to.is_some_and(|to| to != from) as usize;
+                    rules -= current.is_some_and(|to| to != from) as usize;
+                }
+                Change::RemoveSwap(swap) => {
+                    let Some(i) = swaps.iter().position(|other| *other == swap) else {
+                        return false;
+                    };
+                    swaps.remove(i);
+                }
+                Change::AddSwap(swap) => {
+                    if swaps.iter().any(|other| other.overlaps(&swap)) {
+                        return false;
+                    }
+                    swaps.push(swap);
+                }
+            }
+        }
+
+        self.search.max_rules.is_none_or(|max| rules <= max)
+            && self.search.max_swaps.is_none_or(|max| swaps.len() <= max)
     }
 
     /// How much the score would improve. [`Self::measure_distances`] must have been called since
@@ -1497,6 +1922,10 @@ impl<'a> State<'a> {
     ///
     /// Returns `None` when too many trigrams change to be certain about that.
     fn trigram_gain(&mut self, moves: &[Move]) -> Option<i64> {
+        if !self.frequent.is_grouped {
+            self.group_frequent_trigrams();
+        }
+
         let mut scratch = std::mem::take(&mut self.gain_scratch);
         scratch.changed.clear();
         scratch.selected.clear();
@@ -1531,13 +1960,17 @@ impl<'a> State<'a> {
         let mut no_longer_selected = 0;
         let mut changed_needed = 0;
 
+        let has_scores = self.candidates.is_none();
         let mut visit = |old: &KeyTrigram, change: i64| {
             if change == 0 {
                 return;
             }
 
             let i = trigram_index(old.keys, len) as u32;
-            let score = old.score as i64;
+            let score = match has_scores {
+                true => old.score as i64,
+                false => self.trigram_score(old.keys),
+            };
             let new = (i, old.count as i64 + change);
             changed.push(i);
             changed_needed += (old.count >= needed) as usize;
@@ -1909,8 +2342,18 @@ impl<'a> State<'a> {
             }
         }
 
+        if self.candidates.is_some() {
+            let keys = moves.iter().flat_map(|m| [m.old_key, m.new_key]);
+            let index = &self.search.index;
+            let mut numbers = keys.map(|key| index.number(key)).collect::<Vec<_>>();
+            numbers.sort_unstable();
+            numbers.dedup();
+            self.weigh_pairs_with(numbers.into_iter());
+        }
+
         self.change_counts(moves);
 
+        let index = &self.search.index;
         let len = self.data.len();
         for &(c, count) in &self.changes.chars {
             self.data.chars[c as usize] += count;
@@ -1969,10 +2412,10 @@ impl<'a> State<'a> {
         sorted.extend(changed);
         self.frequent.sorted = sorted;
 
+        self.frequent.is_grouped = false;
+
         if self.lowest_needed_count() < bound {
             self.find_frequent_trigrams();
-        } else {
-            self.group_frequent_trigrams();
         }
     }
 
@@ -2001,13 +2444,16 @@ impl<'a> State<'a> {
         let bound = self.frequent.bound;
         let amount = self.frequent.sorted.partition_point(|t| t.1 >= bound);
         self.frequent.sorted.truncate(amount);
-        self.group_frequent_trigrams();
+        self.frequent.is_grouped = false;
     }
 
     /// Updates how frequent trigrams can be looked up after they or the key positions have changed.
     fn group_frequent_trigrams(&mut self) {
         let len = self.data.len();
         let precision = self.search.analyzer.trigram_precision;
+
+        // Scoring all of them isn't worth it for the few changes that are tried with estimates
+        let needs_scores = self.candidates.is_none();
 
         let mut trigrams = std::mem::take(&mut self.frequent.with_keys);
         trigrams.clear();
@@ -2018,7 +2464,10 @@ impl<'a> State<'a> {
                 keys,
                 is_selected: rank < precision,
                 count: count as u32,
-                score: self.trigram_score(keys) as i32,
+                score: match needs_scores {
+                    true => self.trigram_score(keys) as i32,
+                    false => 0,
+                },
             }
         }));
 
@@ -2033,6 +2482,7 @@ impl<'a> State<'a> {
             b as usize * len + c as usize
         });
         frequent.with_keys = trigrams;
+        frequent.is_grouped = true;
     }
 
     /// Makes swaps use the current counts.
@@ -2207,6 +2657,27 @@ impl KeyTable {
 /// frequent.
 fn spare_trigrams(trigram_precision: usize) -> usize {
     trigram_precision / 3 + 64
+}
+
+/// Adds each row of the table to the totals, multiplied by the factor for that row. The length of the
+/// rows has to be a multiple of 8.
+///
+/// Going over all rows for 8 columns at a time means those totals don't have to be written to memory
+/// after every row, which is what this would be waiting for otherwise.
+fn add_products(totals: &mut [f32], factors: &[f32], table: &[f32]) {
+    let stride = totals.len();
+
+    for (block, totals) in totals.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mut sums = [0.0; 8];
+        for (factor, row) in factors.iter().zip(table.chunks_exact(stride)) {
+            for (sum, value) in sums.iter_mut().zip(&row.as_chunks::<8>().0[block]) {
+                *sum += factor * value;
+            }
+        }
+        for (total, sum) in totals.iter_mut().zip(sums) {
+            *total += sum;
+        }
+    }
 }
 
 /// Calls the function once for every key that a pair moves from or to.
@@ -2670,7 +3141,8 @@ mod tests {
                 state.possible_swaps.clone()
             };
             assert!(possible_swaps.len() > 5_000, "{}", possible_swaps.len());
-            for (i, &swap) in possible_swaps.iter().enumerate().step_by(step * 5) {
+            for (i, possible) in possible_swaps.iter().enumerate().step_by(step * 5) {
+                let swap = possible.swap;
                 let removal = removed_swaps[i % removed_swaps.len()];
                 if !removed_swaps.iter().any(|other| other.overlaps(&swap)) {
                     check(&[Change::AddSwap(swap)]);
@@ -2682,6 +3154,68 @@ mod tests {
             }
 
             assert!(fast * 100 > total * 98, "{fast} of {total}");
+        }
+    }
+
+    #[test]
+    fn the_best_changes_have_the_best_estimates() {
+        let search = search(&test_util::opal(), Some(6), Some(3));
+        let basis = search.analyzer.fast_layout(&test_util::opal(), &[]);
+
+        for seed in 0..5 {
+            let layout = basis.random_with_pins_from(&[], &mut WyRand::new_seed(seed));
+            let mut state = State::new(&search, layout);
+            state.measure_distances();
+            state.estimate();
+
+            let new_candidates = || Candidates {
+                max: DEFAULT_CANDIDATES,
+                changes: Vec::new(),
+            };
+            let mut rules = new_candidates();
+            state.add_rule_candidates(&mut rules);
+            let mut swaps = new_candidates();
+            state.add_swap_candidates(&mut swaps);
+
+            let slots = state.rule_slots().collect::<Vec<_>>();
+            let all_rules = slots.iter().flat_map(|&(key, from)| {
+                let outputs = state.outputs(from).map(Some);
+                outputs.map(move |to| Change::Rule(RuleChange { key, from, to }))
+            });
+            let all_rules = all_rules.collect::<Vec<_>>();
+            let possible = state.possible_swaps.iter();
+            let all_swaps = possible
+                .map(|p| Change::AddSwap(p.swap))
+                .collect::<Vec<_>>();
+
+            for (all, candidates) in [(&all_rules, rules), (&all_swaps, swaps)] {
+                let mut best = |changes: &[Change]| {
+                    let gains = changes.iter().map(|change| state.gain(&[*change]));
+                    gains.max().unwrap()
+                };
+                let candidates = candidates.changes.iter();
+                let candidates = candidates
+                    .flat_map(|(_, changes)| *changes)
+                    .flatten()
+                    .collect::<Vec<_>>();
+                let (found, highest) = (best(&candidates), best(all));
+                assert!(highest > 0);
+                assert!(found * 10 >= highest * 9, "{found} of {highest}");
+            }
+
+            // With some rules and swaps, so characters are typed with different keys
+            assert!(state.improve_by_estimate(DEFAULT_CANDIDATES));
+            state.estimate();
+            let (mut error, mut total) = (0.0, 0.0);
+            for change in all_rules.into_iter().chain(all_swaps) {
+                if matches!(change, Change::AddSwap(swap) if !state.can_add(&swap)) {
+                    continue;
+                }
+                let gain = state.gain(&[change]) as f32;
+                error += (state.estimated_change(change) - gain).abs();
+                total += gain.abs();
+            }
+            assert!(error < total * 0.05, "{}", error / total);
         }
     }
 

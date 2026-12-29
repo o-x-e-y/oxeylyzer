@@ -77,14 +77,29 @@ sets of seeds. This says more than the best score of the whole run, which is mos
 | 100 | every 3 swaps | all | 21.12e9 | 2.7 |
 | 100 | every swap | used >= 0.03% | 21.08e9 | 2.2 |
 | 200 | every 3 swaps | used >= 0.03% | 21.43e9 | 3.3 |
-| **400** | **at each local optimum** | **used >= 0.03%** | **21.39e9** | **16** |
+| 400 | at each local optimum | used >= 0.03% | 21.39e9 | 16 |
 | 400 | at each local optimum | used >= 0.1% | 21.32e9 | 22 |
 | 1000 | at each local optimum | used >= 0.1% | 21.28e9 | 9.5 |
 
-(The first row is two sets of seeds.) The bold one is the default. Updating every 3 swaps is as good
-within the noise, but finishes few layouts. Until the last climb the search only tries rules that are
-used for at least 0.03% of all characters; that last climb tries every rule, so the result still
-can't be improved by any single one.
+(The first row is two sets of seeds.) Trying rules is what takes the most time, so now the search
+first estimates the effect of all of them at once and only calculates it for the 8 that look best.
+The estimates are off by 3-5% on average. That makes it possible to update rules more often. In runs
+of 45 s, with two sets of seeds:
+
+| Rounds | Rules updated | Rules tried | Best per tenth | Layouts/s |
+|---|---|---|---|---|
+| 400 | at each local optimum | used >= 0.03% | 21.41e9 | 18 |
+| 1000 | at each local optimum | best 8 | 21.47e9 | 28 |
+| 200 | every 3 swaps | best 8 | 21.60e9 | 25 |
+| **400** | **every 3 swaps** | **best 8** | **21.62e9** | **14** |
+| 1000 | every swap | best 8 | 21.51e9 | 1.5 |
+
+(The second and last row are from before estimating got faster, with one set of seeds.) The bold one
+is the default. 21.637e9 is the best score that any of the runs found, and with the default 17 of
+641 layouts have it, so it's probably the best there is.
+
+The last climb still calculates the effect of every rule, so the result can't be improved by any
+single one.
 
 Tried and removed: only updating the rules of layouts that get within 0-3% of the best score with
 the old rules. Up to 2.9 times as many layouts per second, but with worse scores.
@@ -125,7 +140,9 @@ otherwise, unlike the REPL.
 
 All 813 normal layouts in `data-files` that load have exactly the same scores and stats as on `main`.
 
-### Left to do
+### Tried without a gain
 
-- Evaluating rules is still nearly all of the time of a rule search. For one leading character most
-  of the work is the same for each output, so they could be evaluated together.
+- Estimating the 64 best changes, also uncommon ones, before the last climb tries everything: 1-3%
+  more layouts per second for swaps, nothing for rules.
+- Adding up the estimates row by row instead of 8 columns at a time: 30% slower than not keeping any
+  counts for them at all.
