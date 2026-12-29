@@ -12,7 +12,7 @@ use crate::generate::engine::{Engine, filtered_swaps};
 /// (best optimum-hits/min, confirmed across english/finnish/hebrew).
 pub const TUNED_PERTURB_SWAPS: usize = 5;
 /// Empirically tuned number of perturb+climb rounds.
-pub const TUNED_ROUNDS: usize = 25;
+pub const TUNED_ROUNDS: usize = 200;
 
 /// Iterated local search over the swap neighborhood.
 pub struct IteratedLocalSearch<'a> {

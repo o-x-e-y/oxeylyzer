@@ -43,17 +43,18 @@ The existing file was made with 16.
   matched `analyze`. All three now show the score from `analyze`.
 - `generate` shows and keeps each layout once. The search finds the best layout so often now that it could
   fill the whole top 10. There can be fewer results than `<count>` because of that.
-- **Normal generation could use more rounds.** It still does 25, which was the best when that was 80
-  layouts per second. How often the best score is found in 30 s now:
+- **Normal generation does 200 rounds instead of 25**, also with fixed rules. 25 was the best when that
+  was 80 layouts per second. How often the best score is found in 30 s now:
 
   | Rounds | sturdy | opal, fixed rules | Layouts/s (sturdy) |
   |---|---|---|---|
-  | 25 | 872 | 224 | 7572 |
-  | 100 | 3373 | 636 | 2534 |
-  | 400 | 4136 | 880 | 668 |
+  | 25 | 2263 | 224 | 5708 |
+  | 100 | 5479 | 636 | 1635 |
+  | 200 | 6879 | 840 | 835 |
+  | 400 | 5664 | 878 | 423 |
+  | 800 | 3684 | 872 | 212 |
 
-  It isn't changed because each layout would take longer than before. It's `TUNED_ROUNDS` in `ils.rs`,
-  and with 400 the default of 700 layouts would still take about a second.
+  Sturdy with other seeds gives the same order. The default of 700 layouts takes about a second.
 - After a shift press no rule applies: the cleaned corpus has shift as a character of its own, so the
   previous character of `B` in `aB` is shift and not `a`.
 - Layouts with a rule that isn't one character to one character are refused when loading, so they

@@ -143,8 +143,8 @@ fn run_one(
             cancel,
         ),
         AlgorithmKind::Ils => drive(
-            // tuned 2026-06-12: (5, 25) found the optimum ~8x/min — the best
-            // of all tuned configs; (6, 25) and (5, 35) perform comparably.
+            // tuned 2026-12-29, see docs/magic-keys.md: (5, 200) finds the
+            // optimum most often in the same time.
             // Params live in oxeylyzer_core::generate::ils (TUNED_* / ::tuned).
             &IteratedLocalSearch::tuned(analyzer),
             idx,

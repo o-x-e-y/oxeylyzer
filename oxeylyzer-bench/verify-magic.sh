@@ -36,11 +36,11 @@ check() {
 # Older versions don't take the most frequent trigrams for normal layouts, so count all of them
 config=$out/all_trigrams.toml
 sed 's/^trigram_precision.*/trigram_precision = 1000000/' "$repo/config.toml" > "$config"
-check "normal, ils" ils "$data" "$normal" -n $((seeds * 4))
+check "normal, ils" ils "$data" "$normal" -n $((seeds * 4)) --rounds 25
 check "normal, hill" hill "$data" "$normal" -n $((seeds * 16))
-check "normal, pins" ils "$data" "$normal" -n "$seeds" --pins 0,5,10,11,12,13
+check "normal, pins" ils "$data" "$normal" -n "$seeds" --rounds 25 --pins 0,5,10,11,12,13
 config=$repo/config.toml
-check "fixed rules, ils" ils "$data" "$magic" -n $((seeds * 4))
+check "fixed rules, ils" ils "$data" "$magic" -n $((seeds * 4)) --rounds 25
 check "fixed rules, hill" hill "$data" "$magic" -n $((seeds * 16))
 check "rule search" rules "$data" "$magic" -n $((seeds * 2))
 check "rule search, pins" rules "$data" "$magic" -n "$seeds" -s 1000 --pins 2,10,11,12,13

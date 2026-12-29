@@ -960,7 +960,7 @@ async fn load_corpus(
 
 /// Generates one batch of layouts with the selected search algorithm.
 /// Defaults follow the empirically tuned parameters from the bench suite
-/// (see oxeylyzer-bench): ils (5, 25), sa (0.9997, 50k), lahc (1000, 100k).
+/// (see oxeylyzer-bench): ils (5, 200), sa (0.9997, 50k), lahc (1000, 100k).
 fn generate_batch(
     engine: &Oxeylyzer,
     algorithm: &str,

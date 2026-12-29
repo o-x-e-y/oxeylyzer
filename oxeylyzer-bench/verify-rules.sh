@@ -29,7 +29,7 @@ check() {
 
 opal=$layouts/opal_adaptive.dof
 neon=$layouts/neon.dof
-check "fixed swaps, ils" "$swaps" ils "$data" "$opal" -n $((seeds * 8))
+check "fixed swaps, ils" "$swaps" ils "$data" "$opal" -n $((seeds * 8)) --rounds 25
 check "fixed swaps, rule search" "$swaps" rules "$data" "$opal" -n "$seeds" -s 1000
 check "swap search" "$swaps" swaps "$data" "$opal" -n "$seeds" -s 2000
 check "swap and rule search" "$swaps" both "$data" "$opal" -n "$seeds" -s 3000
