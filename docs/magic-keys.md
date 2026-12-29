@@ -143,6 +143,13 @@ otherwise, unlike the REPL.
 
 All 813 normal layouts in `data-files` that load have exactly the same scores and stats as on `main`.
 
+### What limits it now
+
+A search with rules spends about 40% of its time on updating counts after a rule changes, a third on
+the estimates and 15% on the exact effect of the best ones. All of that is spread over many small
+steps. With adaptive swaps, a third of the time goes to the end, where 12,600
+swaps are tried in the place of each current one. Each of those takes 4 µs.
+
 ### Tried without a gain
 
 - Continuing from a slightly worse layout (up to 0.1-5% at first, going down to 0), instead of always
@@ -152,6 +159,12 @@ All 813 normal layouts in `data-files` that load have exactly the same scores an
 - Only using trigrams that are at least 1 in 15,000 for estimates, instead of 1 in 50,000: 7% more
   layouts per second, but not better ones in the same time.
 
+- Removing one or two random rules or swaps each time that keys are moved randomly: 5-10% fewer
+  layouts, no difference in the best ones.
+- Replacing the first adaptive swap for which something better is found, instead of comparing all of
+  them first: 4% more layouts, no difference in the best ones.
+- Building for the exact CPU (`target-cpu=native`): 4% slower for normal layouts, 5% faster with rules
+  and swaps.
 - Estimating the 64 best changes, also uncommon ones, before the last climb tries everything: 1-3%
   more layouts per second for swaps, nothing for rules.
 - Adding up the estimates row by row instead of 8 columns at a time: 30% slower than not keeping any
