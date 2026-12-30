@@ -1,6 +1,6 @@
 # Finger travel
 
-`off_home` and `bottom_row` replace `max_finger_use`. They are the only metrics that look at single keys.
+`off_home` and `bottom_row` replace `max_finger_use`. Together with [`skbs`](same-key-bigrams.md) they are the only metrics that look at single keys.
 Everything else is about pairs and trigrams, so a finger that keeps moving, or a common letter on the
 bottom row, cost nothing as long as the pairs it's in are rare.
 

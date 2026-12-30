@@ -97,6 +97,7 @@ export async function saveCustomLayout(
 export type WeightsDto = {
   lateral_penalty: number;
   sfbs: number;
+  skbs: number;
   sfs: number;
   stretches: number;
   pinky_ring_bigrams: number;

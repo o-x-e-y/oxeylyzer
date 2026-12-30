@@ -1,5 +1,6 @@
 export type LayoutStats = {
   sfb: number;
+  skb: number;
   dsfb: number;
   fspeed: number;
   finger_speed: number[];

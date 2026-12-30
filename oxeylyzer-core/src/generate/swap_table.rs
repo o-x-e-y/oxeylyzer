@@ -32,6 +32,8 @@ const THUMBS: [usize; 2] = [Finger::LT as usize, Finger::RT as usize];
 
 /// The kinds of pair costs: finger speed, stretches and pinky-ring bigrams.
 const COSTS: usize = 3;
+/// The kinds of costs that only depend on where a single key is: presses and same-key bigrams.
+const KEY_COSTS: usize = 2;
 
 /// The kinds of trigrams with one key twice, see [`PatternScores::repeated`].
 const REPEATED_KINDS: usize = 6;
@@ -303,10 +305,10 @@ pub(crate) struct SwapTable {
     neighbors: [Neighbors; COSTS],
     /// How often a pair of keys is used, weighted, by both keys.
     pairs: [Box<[f64]>; COSTS],
-    /// How often each key is used.
-    counts: Box<[f64]>,
-    /// The cost of each press of the key at each position.
-    press_costs: Box<[f64]>,
+    /// How often each key is used, and how often twice in a row, weighted.
+    counts: [Box<[f64]>; KEY_COSTS],
+    /// What each of those costs for the key at each position.
+    key_costs: [Box<[f64]>; KEY_COSTS],
     patterns: Arc<PatternScores>,
     /// Trigrams of three different keys, by the key at each place and then the other two in order.
     distinct: [SparseTable; 3],
@@ -560,8 +562,9 @@ impl SwapTable {
             near,
             neighbors,
             pairs: [(); COSTS].map(|_| vec![0.0; len * len].into()),
-            counts: vec![0.0; len].into(),
-            press_costs: press_costs(analyzer, layout).map(|c| c as f64).collect(),
+            counts: [(); KEY_COSTS].map(|_| vec![0.0; len].into()),
+            key_costs: key_costs(analyzer, layout)
+                .map(|costs| costs.into_iter().map(|c| c as f64).collect()),
             patterns: PatternScores::get(analyzer, &used_fingers),
             distinct: [(); 3].map(|_| SparseTable::new(len * len, len)),
             lists: None,
@@ -586,7 +589,7 @@ impl SwapTable {
         let chars = table.chars.clone();
         table.change_counts(
             &chars,
-            |c| data.get_char_u(c),
+            |c| [data.get_char_u(c), data.get_same_key_weighted_bigram_u(c)],
             |a, b| {
                 [
                     data.get_same_finger_weighted_bigram_u([a, b]),
@@ -634,24 +637,28 @@ impl SwapTable {
         });
         let patterns = analyzer.trigram_patterns.iter();
         let trigrams = highest(&mut patterns.map(|p| analyzer.pattern_weight(*p))) * chars;
-        let presses = highest(&mut press_costs(analyzer, layout)) * chars;
+        let key_counts = [chars, sum(&data.same_key_weighted_bigrams)];
+        let keys = key_costs(analyzer, layout)
+            .into_iter()
+            .zip(key_counts)
+            .map(|(costs, count)| highest(&mut costs.into_iter()) * count);
 
         // No sum has everything in it more than 16 times
         let fits_in_table = highest(&mut data.trigrams.iter().copied()) <= u32::MAX as f64;
         fits_in_table
-            && 16.0 * (pairs.sum::<f64>() + trigrams + presses)
+            && 16.0 * (pairs.sum::<f64>() + trigrams + keys.sum::<f64>())
                 < (1u64 << f64::MANTISSA_DIGITS) as f64
     }
 
-    /// Changes the counts that the score is based on: how often each of these characters is used, how
-    /// often any other one is used together with them for each kind of cost, and how often trigrams
+    /// Changes the counts that the score is based on: how often each of these characters is used for
+    /// each kind of cost, how often any other one is used together with them, and how often trigrams
     /// are used. Trigrams that don't count anymore have a count of 0.
     ///
     /// Without an arrangement to update, use [`Self::set_up_to_date`] with one that already is.
     pub fn change_counts(
         &mut self,
         changed_chars: &[u8],
-        char_count: impl Fn(u8) -> i64,
+        key_counts: impl Fn(u8) -> [i64; KEY_COSTS],
         pair_counts: impl Fn(u8, u8) -> [i64; COSTS],
         trigrams: impl Iterator<Item = ([u8; 3], i64)>,
         mut arrangement: Option<&mut Arrangement>,
@@ -667,11 +674,11 @@ impl SwapTable {
             let Some(key) = self.key_of[c as usize] else {
                 continue;
             };
-            let count = char_count(c);
-            self.is_used[key as usize] = count != 0;
+            let counts = key_counts(c);
+            self.is_used[key as usize] = counts[0] != 0;
             self.change_pairs(
                 key as usize,
-                count,
+                counts,
                 &pair_counts,
                 arrangement.as_deref_mut(),
             );
@@ -699,16 +706,19 @@ impl SwapTable {
     fn change_pairs(
         &mut self,
         key: usize,
-        count: i64,
+        counts: [i64; KEY_COSTS],
         pair_counts: impl Fn(u8, u8) -> [i64; COSTS],
         mut arrangement: Option<&mut Arrangement>,
     ) {
         let len = self.len;
-        let added = count as f64 - std::mem::replace(&mut self.counts[key], count as f64);
-        if let Some(arrangement) = arrangement.as_deref_mut() {
-            let costs = arrangement.costs.chunks_exact_mut(len);
-            for (costs, press_cost) in costs.zip(&self.press_costs) {
-                costs[key] += added * press_cost;
+        let kinds = self.counts.iter_mut().zip(&self.key_costs).zip(counts);
+        for ((counts, key_costs), count) in kinds {
+            let added = count as f64 - std::mem::replace(&mut counts[key], count as f64);
+            if let Some(arrangement) = arrangement.as_deref_mut() {
+                let costs = arrangement.costs.chunks_exact_mut(len);
+                for (costs, key_cost) in costs.zip(key_costs) {
+                    costs[key] += added * key_cost;
+                }
             }
         }
 
@@ -1201,10 +1211,12 @@ impl SwapTable {
         self.update_trigram_scores(arrangement);
         let Arrangement { keys, costs, .. } = arrangement;
 
-        let presses = keys
-            .iter()
-            .zip(&self.press_costs)
-            .map(|(key, cost)| self.counts[*key as usize] * cost)
+        let kinds = self.counts.iter().zip(&self.key_costs);
+        let single_keys = kinds
+            .flat_map(|(counts, costs)| {
+                let costs = keys.iter().zip(costs);
+                costs.map(|(key, cost)| counts[*key as usize] * cost)
+            })
             .sum::<f64>();
         let costs = keys
             .iter()
@@ -1212,9 +1224,9 @@ impl SwapTable {
             .map(|(position, key)| costs[position * self.len + *key as usize])
             .sum::<f64>();
         // This has every pair twice, once from each side
-        let pairs = (costs - presses) / 2.0;
+        let pairs = (costs - single_keys) / 2.0;
 
-        arrangement.score = (pairs + presses + arrangement.trigrams.total) as i64;
+        arrangement.score = (pairs + single_keys + arrangement.trigrams.total) as i64;
     }
 }
 
@@ -1237,14 +1249,19 @@ fn pair_distances(analyzer: &Oxeylyzer, layout: &FastLayout) -> [Vec<(PosPair, i
     ]
 }
 
-/// The cost of each press of the key at each position.
-fn press_costs(analyzer: &Oxeylyzer, layout: &FastLayout) -> impl Iterator<Item = i64> {
-    let fingers = layout.fingers.iter().enumerate();
+/// See [`SwapTable::key_costs`].
+fn key_costs(analyzer: &Oxeylyzer, layout: &FastLayout) -> [Vec<i64>; KEY_COSTS] {
+    let weights = &analyzer.weights;
+    let usage = &layout.usage_indices;
+    let fingers = || layout.fingers.iter().map(|finger| *finger as usize);
 
-    fingers.map(|(i, &finger)| {
-        let usage = &layout.usage_indices;
-        analyzer.weights.press_cost(usage, finger as usize, i)
-    })
+    [
+        fingers()
+            .enumerate()
+            .map(|(i, finger)| weights.press_cost(usage, finger, i))
+            .collect(),
+        fingers().map(|f| weights.skb_distances[f]).collect(),
+    ]
 }
 
 /// How much more often two keys are used at the same time as themselves than as each other, which is

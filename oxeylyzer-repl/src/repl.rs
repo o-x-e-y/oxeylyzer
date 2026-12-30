@@ -224,8 +224,8 @@ impl Repl {
             OxeylyzerDirs::resolve()?
         };
 
-        dirs.ensure_data(|p| match p {
-            DownloadProgress::Connecting => print!("Connecting to download resources..."),
+        let print_progress = |p| match p {
+            DownloadProgress::Connecting => eprint!("Connecting to download resources..."),
             DownloadProgress::Downloading {
                 bytes_done,
                 bytes_total,
@@ -238,7 +238,11 @@ impl Repl {
             }
             DownloadProgress::Extracting => eprintln!("\nExtracting..."),
             DownloadProgress::Done => eprintln!("Done!"),
-        })?;
+        };
+        dirs.ensure_data(print_progress)?;
+        if let Err(e) = dirs.update_data(print_progress) {
+            println!("\nCould not update the language data: {e}");
+        }
 
         let mut env = Self::new(dirs)?;
 
@@ -1172,6 +1176,7 @@ impl Repl {
         }
 
         let any_set = cmd.sfbs.is_some()
+            || cmd.skbs.is_some()
             || cmd.sfs.is_some()
             || cmd.inrolls.is_some()
             || cmd.outrolls.is_some()
@@ -1194,6 +1199,9 @@ impl Repl {
             let w = &mut config.weights;
             if let Some(v) = cmd.sfbs {
                 w.sfbs = v;
+            }
+            if let Some(v) = cmd.skbs {
+                w.skbs = v;
             }
             if let Some(v) = cmd.sfs {
                 w.sfs = v;
@@ -1253,6 +1261,7 @@ impl Repl {
         let w = &config.weights;
         let mut buf = String::new();
         writeln!(buf, "sfbs:              {}", w.sfbs)?;
+        writeln!(buf, "skbs:              {}", w.skbs)?;
         writeln!(buf, "sfs:               {}", w.sfs)?;
         writeln!(buf, "inrolls:           {}", w.inrolls)?;
         writeln!(buf, "outrolls:          {}", w.outrolls)?;

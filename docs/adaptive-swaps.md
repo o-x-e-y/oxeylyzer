@@ -12,7 +12,7 @@ settings are used for speeds.
 - Only one leading character is supported, others give an error when loading.
 - In the REPL, `analyze`, `compare` and `swap` show the swaps and how often they are used. `generate`
   keeps the swaps of the layout, unless it's told to search for them with `-s`. That can be combined
-  with `-r` for magic rules, and uses at most `--max-swaps` swaps of two keys (default 4).
+  with `-r` for magic rules, and uses at most `--max-swaps` swaps of two keys (default 8).
 
 `opal_adaptive.dof` is Opal with its real swaps and fingering, from libdof. `opal.dof` doesn't have
 them, because the reference for magic keys doesn't know about swaps.

@@ -65,10 +65,12 @@ The existing file was made with 16.
 - The rule search refuses layouts with two keys for the same character. The normal scoring isn't
   consistent for those either, on `main` as well: the finger for such a character depends on earlier
   swaps, and climbing can fail a debug assertion. 14 of 816 layouts have one.
-- `data-files` only has the new tables for akl, bokmal, italian, monkeyracer and shai, which is why new
-  installs start with shai. Other languages need `load` for magic layouts, with the text of the corpus.
-  Existing installs keep the files they have, because data is only downloaded once.
-- PR #43 (rounding) isn't included. Magic tables are always exact, normal ones can be one too low.
+- `data-files` only has the new tables for akl, bokmal, english, italian, monkeyracer and shai. Other
+  languages need `load` for magic layouts, with the text of the corpus. Existing installs download the
+  data again when `DATA_VERSION` is raised, which only replaces older versions of the same corpora.
+- The references don't have the rounding fix of #43, so some of their normal counts are one too low.
+  Scores of normal layouts are up to 0.001% different because of that, so the normal checks of
+  `verify-magic.sh` need a reference that has the fix. Magic tables were always exact.
 
 ## Rule search
 
@@ -128,7 +130,7 @@ it says more how often that is found, or for swaps 23.172e9, in two runs of 45 s
 The default is 1000 rounds. More are a bit better for swaps, but then a single layout takes over 8 s of
 CPU time (this was before [generation-speed.md](generation-speed.md)). Trying 4 changes instead of 8 or updating rules every 1 or 2 swaps doesn't make a clear
 difference. Because every layout takes longer, `generate` makes 250 of them by default with `-r` or `-s`,
-which takes about 10 seconds.
+which takes about 10 seconds for rules and 20 with swaps.
 
 The last climb still calculates the effect of every rule, so the result can't be improved by any
 single one.

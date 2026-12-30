@@ -30,6 +30,7 @@ use tauri::{Emitter, Manager};
 #[derive(Serialize, Clone)]
 pub struct LayoutStatsDto {
     pub sfb: f64,
+    pub skb: f64,
     pub dsfb: f64,
     pub fspeed: f64,
     pub finger_speed: [f64; 10],
@@ -133,6 +134,9 @@ pub struct BackendStatusDto {
 pub struct WeightsDto {
     pub lateral_penalty: f64,
     pub sfbs: f64,
+    // Presets that were saved before this existed don't have it
+    #[serde(default)]
+    pub skbs: f64,
     pub sfs: f64,
     pub stretches: f64,
     pub pinky_ring_bigrams: f64,
@@ -233,6 +237,7 @@ fn stats_to_dto(stats: &LayoutStats, char_total: i64, finger_usage: [f64; 10]) -
     let t = &stats.trigram_stats;
     LayoutStatsDto {
         sfb: f(stats.sfb),
+        skb: f(stats.skb),
         dsfb: f(stats.dsfb),
         fspeed: f(stats.fspeed),
         finger_speed: stats.finger_speed.map(f),
@@ -1269,6 +1274,7 @@ fn config_to_dto(config: &Config) -> ConfigDto {
         weights: WeightsDto {
             lateral_penalty: w.lateral_penalty,
             sfbs: w.sfbs,
+            skbs: w.skbs,
             sfs: w.sfs,
             stretches: w.stretches,
             pinky_ring_bigrams: w.pinky_ring_bigrams,
@@ -1292,6 +1298,7 @@ fn dto_to_weights(w: &WeightsDto) -> Weights {
     Weights {
         lateral_penalty: w.lateral_penalty,
         sfbs: w.sfbs,
+        skbs: w.skbs,
         sfs: w.sfs,
         stretches: w.stretches,
         pinky_ring_bigrams: w.pinky_ring_bigrams,
@@ -1396,28 +1403,30 @@ fn load_weight_preset(
 fn init_backend(app: tauri::AppHandle, dirs: OxeylyzerDirs) {
     let mut errors = Vec::new();
 
-    if dirs.is_first_run() {
+    let emitter = app.clone();
+    let emit_progress = move |p| {
         use oxeylyzer_resources::DownloadProgress;
-        let emitter = app.clone();
-        let downloaded = dirs.ensure_data(move |p| {
-            let payload = match &p {
-                DownloadProgress::Connecting => serde_json::json!({"status": "connecting"}),
-                DownloadProgress::Downloading {
-                    bytes_done,
-                    bytes_total,
-                } => serde_json::json!({
-                    "status": "downloading",
-                    "bytesDone": bytes_done,
-                    "bytesTotal": bytes_total,
-                }),
-                DownloadProgress::Extracting => serde_json::json!({"status": "extracting"}),
-                DownloadProgress::Done => serde_json::json!({"status": "done"}),
-            };
-            let _ = emitter.emit("download-progress", payload);
-        });
-        if let Err(e) = downloaded {
+        let payload = match &p {
+            DownloadProgress::Connecting => serde_json::json!({"status": "connecting"}),
+            DownloadProgress::Downloading {
+                bytes_done,
+                bytes_total,
+            } => serde_json::json!({
+                "status": "downloading",
+                "bytesDone": bytes_done,
+                "bytesTotal": bytes_total,
+            }),
+            DownloadProgress::Extracting => serde_json::json!({"status": "extracting"}),
+            DownloadProgress::Done => serde_json::json!({"status": "done"}),
+        };
+        let _ = emitter.emit("download-progress", payload);
+    };
+    if dirs.is_first_run() {
+        if let Err(e) = dirs.ensure_data(emit_progress) {
             errors.push(format!("Failed to download the data files: {e}."));
         }
+    } else if let Err(e) = dirs.update_data(emit_progress) {
+        errors.push(format!("Failed to update the language data: {e}."));
     }
 
     // ensure_config is idempotent; ensure_data already calls it on first run,
