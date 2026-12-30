@@ -125,9 +125,9 @@ it says more how often that is found, or for swaps 23.172e9, in two runs of 45 s
 | rules and swaps | 3 | 10 | 14 |
 
 The default is 1000 rounds. More are a bit better for swaps, but then a single layout takes over 8 s of
-CPU time. Trying 4 changes instead of 8 or updating rules every 1 or 2 swaps doesn't make a clear
+CPU time (this was before [generation-speed.md](generation-speed.md)). Trying 4 changes instead of 8 or updating rules every 1 or 2 swaps doesn't make a clear
 difference. Because every layout takes longer, `generate` makes 250 of them by default with `-r` or `-s`,
-which takes about half a minute.
+which takes about 10 seconds.
 
 The last climb still calculates the effect of every rule, so the result can't be improved by any
 single one.
@@ -171,12 +171,7 @@ otherwise, unlike the REPL.
 
 All 813 normal layouts in `data-files` that load have exactly the same scores and stats as on `main`.
 
-### What limits it now
-
-A search with rules spends about 40% of its time on updating counts after a rule changes, a third on
-the estimates and 15% on the exact effect of the best ones. All of that is spread over many small
-steps. With adaptive swaps, about a quarter of the time goes to the end, where 12,600
-swaps are tried in the place of each current one. Each of those takes 4 µs.
+It got a lot faster after this, see [generation-speed.md](generation-speed.md) for how and what limits it now.
 
 ### Tried without a gain
 
