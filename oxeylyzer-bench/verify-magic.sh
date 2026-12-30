@@ -17,9 +17,10 @@ out=$(mktemp -d)
 config=$out/config.toml
 failed=0
 
-# Older versions need `max_finger_use`, and don't have the weights that replaced it
+# Older versions need `max_finger_use`, and don't have the weights that replaced it or `skbs`
 {
-    sed '/^\[weights.\(off_home\|bottom_row\)\]/,/^$/ s/= .*/= 0/' "$repo/config.toml"
+    sed -e '/^\[weights.\(off_home\|bottom_row\)\]/,/^$/ s/= .*/= 0/' -e 's/^skbs = .*/skbs = 0/' \
+        "$repo/config.toml"
     printf '\n[weights.max_finger_use]\npenalty = 0\n'
     printf '%s = 0\n' pinky ring middle index thumb
 } > "$config"

@@ -107,6 +107,10 @@ A metric that uses a preset heatmap to make sure high freq keys don't go into ve
 
 Short for finger speed, and is basically a weighted sum of sfbs, dsfbs, and some weaker versions of those (up to skipgrams with 3 chars inbetween) _accounting for distance and finger strength_. This is extremely useful because it allows you to more accurately assess how bad certain high speed movement is.
 
+#### Skbs
+
+Same-key bigrams, so pressing the same key twice in a row like `ll`. These count as an sfb with a distance of 1 key, also accounting for finger strength. See [docs/same-key-bigrams.md](docs/same-key-bigrams.md).
+
 #### Lateral Penalty
 
 A penalty multiplied directly by lateral distance in fspeed. Did not give the results I hoped for so it's 1.0 by default, which is no extra penalty.

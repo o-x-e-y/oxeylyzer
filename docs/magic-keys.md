@@ -130,7 +130,7 @@ it says more how often that is found, or for swaps 23.172e9, in two runs of 45 s
 The default is 1000 rounds. More are a bit better for swaps, but then a single layout takes over 8 s of
 CPU time (this was before [generation-speed.md](generation-speed.md)). Trying 4 changes instead of 8 or updating rules every 1 or 2 swaps doesn't make a clear
 difference. Because every layout takes longer, `generate` makes 250 of them by default with `-r` or `-s`,
-which takes about 10 seconds.
+which takes about 10 seconds for rules and 20 with swaps.
 
 The last climb still calculates the effect of every rule, so the result can't be improved by any
 single one.

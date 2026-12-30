@@ -9,6 +9,7 @@ max_cores = 32
 
 [weights]
 sfbs = -10.0
+skbs = -10.0
 sfs = -1.4
 lateral_penalty = 1.0
 stretches = -0.6

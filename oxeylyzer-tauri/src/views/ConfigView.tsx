@@ -285,6 +285,12 @@ export default function ConfigView() {
                 onChange={(v) => updateWeight("sfbs", v)}
               />
               <NumInput
+                label="skbs"
+                value={cfg().weights.skbs}
+                tooltip="Same-key bigram penalty, as if the finger moves by one key"
+                onChange={(v) => updateWeight("skbs", v)}
+              />
+              <NumInput
                 label="sfs (skip)"
                 value={cfg().weights.sfs}
                 tooltip="Same-finger skip penalty"

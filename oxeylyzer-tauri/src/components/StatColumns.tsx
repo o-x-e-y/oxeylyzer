@@ -107,6 +107,7 @@ type StatEntry =
 
 const LEFT: StatEntry[] = [
   { kind: "stat", label: "Sfb", getValue: (s) => pct(s.sfb), getNum: (s) => s.sfb },
+  { kind: "stat", label: "Skb", getValue: (s) => pct(s.skb), getNum: (s) => s.skb },
   { kind: "stat", label: "Dsfb", getValue: (s) => pct(s.dsfb), getNum: (s) => s.dsfb },
   {
     kind: "stat",
