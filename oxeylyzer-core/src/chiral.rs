@@ -32,15 +32,24 @@ pub fn typed_char(key: char, chiral: &[char]) -> char {
         .map_or(key, |i| chiral[i])
 }
 
+/// Whether a key becomes chiral when it's on both hands.
+pub fn can_be_chiral(key: char) -> bool {
+    !matches!(key, REPLACEMENT_CHAR | SPACE_CHAR | SHIFT_CHAR | REPEAT_KEY)
+}
+
 /// Finds the letters that are on the layout exactly twice with one on each hand, and marks the right
 /// one of each. The letters are sorted, so moving keys doesn't change their order.
 pub(crate) fn mark_right_keys(keys: &mut [char], fingers: &[Finger]) -> Vec<char> {
-    let is_letter =
-        |c: &char| !matches!(*c, REPLACEMENT_CHAR | SPACE_CHAR | SHIFT_CHAR | REPEAT_KEY);
     let on_right_hand = |i: usize| fingers[i].hand() == Hand::Right;
 
     let mut chiral = Vec::new();
-    for c in keys.iter().copied().filter(is_letter).sorted().dedup() {
+    for c in keys
+        .iter()
+        .copied()
+        .filter(|c| can_be_chiral(*c))
+        .sorted()
+        .dedup()
+    {
         let positions = keys.iter().positions(|key| *key == c).collect::<Vec<_>>();
 
         if let [a, b] = positions[..]

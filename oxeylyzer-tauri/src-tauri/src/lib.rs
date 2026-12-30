@@ -226,7 +226,7 @@ fn finger_usage_pct(engine: &Oxeylyzer, fl: &FastLayout) -> [f64; 10] {
     }
     for (i, &u) in fl.keys.iter().enumerate() {
         let finger = fl.fingers[i] as usize;
-        usage[finger] += engine.data.chars()[u as usize] as f64;
+        usage[finger] += engine.data.get_char_u(u) as f64;
     }
     usage.map(|v| v / total * 100.0)
 }
@@ -284,10 +284,28 @@ fn fast_layout_to_dto(
     }
 }
 
-fn layout_to_dto(engine: &Oxeylyzer, layout: &Layout) -> LayoutDto {
+/// The analyzer for how this layout is typed. If the language data doesn't support its rules, the
+/// layout is analyzed without them.
+fn engine_for(engine: &Arc<Oxeylyzer>, layout: &Layout) -> Arc<Oxeylyzer> {
+    // Edited layouts are only the characters on the keys, so there is no left or right key
+    let layout = layout.without_chiral();
+    match layout.has_rules().then(|| engine.for_layout(&layout)) {
+        Some(Ok(engine)) => Arc::new(engine),
+        _ => engine.clone(),
+    }
+}
+
+fn layout_to_dto(engine: &Arc<Oxeylyzer>, layout: &Layout) -> LayoutDto {
+    let engine = engine_for(engine, layout);
     let fast = engine.fast_layout(layout, &[]);
     let keys = fast.layout_str();
-    fast_layout_to_dto(engine, &fast, layout.name.clone(), keys, board_name(layout))
+    fast_layout_to_dto(
+        &engine,
+        &fast,
+        layout.name.clone(),
+        keys,
+        board_name(layout),
+    )
 }
 
 /// The named board (ortho, ansi, …), or "custom" for layouts with explicit key geometry.
@@ -434,20 +452,20 @@ fn custom_fast_layout(
     Ok(fl)
 }
 
-fn pin_positions(fast: &FastLayout, engine: &Oxeylyzer, pins: &str) -> Vec<usize> {
+fn pin_positions(fast: &FastLayout, pins: &str) -> Vec<usize> {
     let pin_set: std::collections::HashSet<char> = pins.chars().collect();
     fast.keys
         .iter()
-        .map(|&u| engine.mapping.get_c(u))
+        .map(|&u| fast.mapping.get_c(u))
         .enumerate()
         .filter_map(|(i, c)| pin_set.contains(&c).then_some(i))
         .collect()
 }
 
-fn bigram_str(engine: &Oxeylyzer, fl: &FastLayout, pair: &BigramPair) -> Option<String> {
+fn bigram_str(fl: &FastLayout, pair: &BigramPair) -> Option<String> {
     let u1 = fl.char(pair.pair.0)?;
     let u2 = fl.char(pair.pair.1)?;
-    Some(engine.mapping.map_us(&[u1, u2]).collect())
+    Some(fl.mapping.map_us(&[u1, u2]).collect())
 }
 
 fn list_languages_from_dir(dir: &Path) -> Vec<String> {
@@ -639,8 +657,8 @@ fn get_bigrams(
     disabled_indices: Option<Vec<usize>>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<BigramEntryDto>, String> {
-    let engine = state.engine.lock().unwrap().clone();
     let layout = get_layout(&state, &name)?;
+    let engine = engine_for(&state.engine.lock().unwrap().clone(), &layout);
     let fl = custom_fast_layout(
         &engine,
         &layout,
@@ -653,7 +671,7 @@ fn get_bigrams(
         pairs
             .iter()
             .filter_map(|pair| {
-                let bigram = bigram_str(&engine, &fl, pair)?;
+                let bigram = bigram_str(&fl, pair)?;
                 let raw = engine.pair_sfb(&fl, pair);
                 Some(BigramEntryDto {
                     bigram,
@@ -681,7 +699,7 @@ fn get_bigrams(
             .all
             .iter()
             .filter_map(|pair| {
-                let bigram = bigram_str(&engine, &fl, pair)?;
+                let bigram = bigram_str(&fl, pair)?;
                 let raw = engine.pair_fspeed(&fl, pair).abs();
                 Some(BigramEntryDto {
                     bigram,
@@ -694,7 +712,7 @@ fn get_bigrams(
             .all_pairs
             .iter()
             .filter_map(|pair| {
-                let bigram = bigram_str(&engine, &fl, pair)?;
+                let bigram = bigram_str(&fl, pair)?;
                 let raw = engine.pair_stretch(&fl, pair).abs();
                 Some(BigramEntryDto {
                     bigram,
@@ -721,8 +739,8 @@ fn get_trigrams(
 ) -> Result<Vec<TrigramEntryDto>, String> {
     use oxeylyzer_core::trigram_patterns::TrigramPattern;
 
-    let engine = state.engine.lock().unwrap().clone();
     let layout = get_layout(&state, &name)?;
+    let engine = engine_for(&state.engine.lock().unwrap().clone(), &layout);
     let fl = custom_fast_layout(
         &engine,
         &layout,
@@ -773,8 +791,8 @@ fn analyze_custom(
     disabled_indices: Vec<usize>,
     state: tauri::State<'_, AppState>,
 ) -> Result<LayoutDto, String> {
-    let engine = state.engine.lock().unwrap().clone();
     let layout = get_layout(&state, &name)?;
+    let engine = engine_for(&state.engine.lock().unwrap().clone(), &layout);
     let fl = custom_fast_layout(&engine, &layout, Some(&keys), &disabled_indices)?;
     Ok(fast_layout_to_dto(
         &engine,
@@ -1086,10 +1104,11 @@ async fn start_generate(
     let guard = GeneratingGuard(state.generating.clone());
     state.cancel_flag.store(false, Ordering::Relaxed);
 
-    let engine = state.engine.lock().unwrap().clone();
-    let base = engine.fast_layout(&get_layout(&state, &base_layout)?, &[]);
+    let layout = get_layout(&state, &base_layout)?;
+    let engine = engine_for(&state.engine.lock().unwrap().clone(), &layout);
+    let base = engine.fast_layout(&layout, &[]);
     let run = GenerateRun {
-        pins: pin_positions(&base, &engine, &pins),
+        pins: pin_positions(&base, &pins),
         engine,
         algorithm: algorithm.unwrap_or_else(|| "ils".to_string()),
         count,
@@ -1652,6 +1671,90 @@ mod tests {
         }
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Each has a letter that only its rules can type.
+    fn layouts_with_rules() -> [(&'static str, Layout); 2] {
+        let layout = |key: &str, rules: &str| {
+            let json = format!(
+                r#"{{
+                    "name": "rules", "board": "ortho", "fingering": "traditional",
+                    "layers": {{ "main": [
+                        "q w {key} r t  y u i o p", "a s d f g  h j k l ;", "z x c v b  n m , . /"
+                    ] }},
+                    {rules}
+                }}"#
+            );
+            serde_json::from_str::<Layout>(&json).unwrap()
+        };
+
+        [
+            ("▲", layout("&acc", r#""dead": { "acc": { "a": "e" } }"#)),
+            ("★", layout("&mgc", r#""magic": { "mgc": { "h": "e" } }"#)),
+        ]
+    }
+
+    #[test]
+    fn layouts_with_rules_are_analyzed_with_them() {
+        let text = "the tea he ate there. ".repeat(50);
+        let engine = Arc::new(Oxeylyzer::new(
+            Data::from(text.as_str()),
+            Config::with_defaults(),
+        ));
+
+        for (key, layout) in layouts_with_rules() {
+            let dto = layout_to_dto(&engine, &layout);
+            assert!(dto.keys.contains(key), "{}", dto.keys);
+            // The left middle finger only has this key and two that aren't in the text
+            assert!(dto.stats.finger_usage[2] > 1.0, "{key}");
+
+            let for_layout = engine_for(&engine, &layout);
+            let swapped = dto
+                .keys
+                .replace('t', "_")
+                .replace(key, "t")
+                .replace('_', key);
+            let fast = custom_fast_layout(&for_layout, &layout, Some(&swapped), &[]).unwrap();
+            let key_char = key.chars().next().unwrap();
+            assert_eq!(fast.mapping.get_c(fast.keys[4]), key_char);
+            assert_eq!(pin_positions(&fast, key), [4]);
+            let saved = Layout::from(fast.clone());
+            assert_eq!(
+                (saved.dead, saved.magic),
+                (layout.dead.clone(), layout.magic.clone())
+            );
+
+            for algorithm in ["hill", "ils", "sa", "lahc"] {
+                let run = GenerateRun {
+                    engine: for_layout.clone(),
+                    algorithm: algorithm.to_string(),
+                    count: 2,
+                    pins: vec![4],
+                    base: fast.clone(),
+                    max_cores: 0,
+                    cancel: Arc::default(),
+                };
+                let (results, _) = run_generation(&run, &|_| {}).unwrap();
+                assert!(
+                    results
+                        .iter()
+                        .all(|l| l.keys.chars().nth(4) == Some(key_char))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layouts_with_rules_still_work_with_old_language_data() {
+        let mut data = Data::from("the tea he ate there");
+        data.context_ngrams = None;
+        let engine = Arc::new(Oxeylyzer::new(data, Config::with_defaults()));
+
+        for (key, layout) in layouts_with_rules() {
+            let dto = layout_to_dto(&engine, &layout);
+            assert!(dto.keys.contains(key));
+            assert_eq!(dto.stats.finger_usage[2], 0.0);
+        }
     }
 
     #[test]

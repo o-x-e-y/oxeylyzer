@@ -71,6 +71,7 @@ The REPL supports the following main commands:
 - **compare** — Compare two layouts and see how their stats differ.
 - **rank** — Rank all loaded layouts by a specific metric.
 - **generate** (alias **improve**) — Generate new layouts. `generate semimak 1000` uses the keys, board and fingering of `semimak` as the base; its arrangement is shuffled first, so you get fresh layouts rather than tweaks of it. Without a name (`generate 1000`), the best-ranked loaded layout is the base. Run with `1000` iterations usually, though `500` gives pretty good results too.
+- **language** — Switch to another language, or to a mix: `language italian:70 english:30` counts 70% of the typed characters as Italian and 30% as English. The numbers don't have to add up to 100. Add `--save <name>` to keep the mix as a language of its own. See [docs/mix-languages.md](docs/mix-languages.md).
 - **load** — Load a language corpus. Use `--raw` to load without any corpus rules applied.
 - **config** — Edit analyzer weights from within the REPL.
 - **save** / **remove** — Save or remove a layout.
@@ -186,6 +187,8 @@ For example, for Icelandic:
 
 After that, `language icelandic` is enough. Layouts are saved separately for each language, use `include` to add those of another one. There already are configs for a lot of languages in `static/corpus_configs/provided/`, and for those you only need the text.
 
+To combine languages, make data for each of them and mix those with `language`, instead of putting the texts in one folder. That way the size of the texts doesn't matter, and each language keeps its own rules.
+
 If you want to use what you type yourself, any log works as long as it's a file with the text you typed, without things like timestamps and key names.
 
 ### Corpus config files
@@ -216,7 +219,7 @@ This basically does what `punct_unshifted` does, except it doesn't add the shift
 
 #### multiple
 
-This takes a `list` attribute which is an array `[]` of arrays. The arrays inside contain two elements: a single character, and the sequence of keys this character should be converted into. This is very useful for languages like Spanish or French where you can use an accent key (denoted by `*` in those languages) to collapse all kinds of accented keys into a single key + letter. You don't need to change the corpus for this at all, it's purely handled within these corpus rules. On a layout, the accent key is a `*` on the main layer.
+This takes a `list` attribute which is an array `[]` of arrays. The arrays inside contain two elements: a single character, and the sequence of keys this character should be converted into. For accents it's usually better to keep the letters as they are with `letters_to_lowercase` and put a [dead key](#accents-and-dead-keys) on the layout, because then you can change how they're typed without making the data again. Languages like Spanish and French still use `multiple` to turn accented letters into an accent key (denoted by `*`) + letter. On a layout, that accent key is a `*` on the main layer.
 
 This also takes an optional argument `uppercase_versions`, which takes a `true/false` value. This is false by default, but when set to true it will also generate uppercase versions of these sequences. For example, if you have an `["ç", "*c"]` rule, you will get `["Ç", "*c"]` completely for free which is useful for these alphabetic conversions. This doesn't add a shift press.
 
@@ -224,13 +227,28 @@ This also takes an optional argument `uppercase_versions`, which takes a `true/f
 
 Having made rules for a lot of languages at this point, I've found a decent workflow to create good corpus rules, even if you know very little about a language. This takes a few steps:
 
+#### Accents and dead keys
+
+If a language has accented letters that don't all get their own key, add them to `letters_to_lowercase` like any other letter. The layout then says how to type them, with `dead` in its `.dof` file:
+
+```json
+"layers": {
+    "main": ["q m p c g  &acc , o u j", "..."]
+},
+"dead": {
+    "acc": { "a": "à", "e": "è", "r": "é" }
+}
+```
+
+Here `&acc` and then `e` types `è`. The letter doesn't have to look like the accented one, so `r` can type `é`. A dead key can also lead to another one for sequences of three keys, with `"n": "&acute"` in `acc` and `"acute": { "e": "é" }`. If a letter has its own key on the main layer, that one is used. `analyze` shows how much every rule is used and what the layout can't type. See [docs/dead-keys.md](docs/dead-keys.md) for the details.
+
 #### Latin languages
 
 1. Run `load <language> --raw`. This will create a data file in `static/language_data` with all control keys removed. It will however maintain everything else. It has the same name as the normal data, so run `load <language>` again when you're done.
 
 2. Once you have this file, you use it to get an idea on what keys are common, what keys should get a dedicated key on main layer, if you maybe want an accent key and for what keys, that kinda stuff.
 
-(Accent key specific:)
+(Accent key specific, both for dead keys and for `*` rules:)
 3. If you do think you need an accent key, you need to figure out how it should work. Not all accents are equal: some accented characters might actually require their own key, like `é` in French, which occurs about 2.3% - much more common than some other letters of the 'regular' alphabet. For languages like Spanish which only have one instance of accents, using a format of `<accented letter> -> <accent key><letter>` is enough, but for French for example, which has a _lot_ of different accents, I still use a single accent key (denoted further with `*`).
 
 The way I do this is have the most common set of accents act like this (for French this is `^`), but have the rest simulate a keypress inbetween the accent key and the actual letter. For example, `ú` becomes `* u`. This means that, with an accent key on the same hand as the keys that are supposed to be accented, you can pretend the whole sequence is alternated, where the 'space' is a key on homerow on the opposite hand. You go `*`->`<key on opposite hand>`->`<letter>`. This is fine because the rest is extremely low freq, so having three (comfortable!) presses to type them is super convenient.
@@ -239,7 +257,7 @@ You could theoretically use two accent keys, but I think this is only useful if 
 
 4. If you know some double keys are very common, you can consider using them as dedicated keys as well. This has to be done as corpus preprocessing with your own script, and cannot be set by these rules. I do have plans to change this however.
 
-5. Once you have this figured out, this is _usually_ enough to create a full ruleset. You use `inherits = ["../provided/default.toml"]`, add the non-default alphabet keys that you think deserve a dedicated key to `letters_to_lowercase`, and create a list `multiple` for keys that require the accent key.
+5. Once you have this figured out, this is _usually_ enough to create a full ruleset. You use `inherits = ["../provided/default.toml"]`, add the non-default alphabet keys that you think deserve a dedicated key to `letters_to_lowercase`, also add the letters that you type with a dead key, and put the dead key on your layouts.
 
 #### Non-latin languages
 

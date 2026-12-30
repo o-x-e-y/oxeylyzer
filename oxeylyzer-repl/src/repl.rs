@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use oxeylyzer_core::corpus_cleaner::CorpusCleaner;
-use oxeylyzer_core::data::Data;
+use oxeylyzer_core::data::{Data, mix::MAX_SHARE};
 use oxeylyzer_core::{OxeylyzerError, OxeylyzerResultExt};
 use oxeylyzer_core::{
-    chiral::typed_char,
+    chiral::{can_be_chiral, typed_char},
+    dead::DEAD_CHARS,
     fast_layout::*,
     generate::{Oxeylyzer, ils::IteratedLocalSearch, magic_search::MagicSearch},
     layout::{Layout, PosPair},
@@ -76,6 +77,20 @@ pub enum ReplError {
     MissingLanguageFlag,
     #[error("Could not serialize layout:\n{}\n", .0.formatted_string())]
     CouldNotSerializeLayout(Box<FastLayout>),
+    #[error("'{0}' needs a share when mixing languages, like `{0}:50`")]
+    MissingShare(String),
+    #[error("The share in '{0}' has to be a number above 0 and at most {MAX_SHARE}")]
+    InvalidShare(String),
+    #[error("'{0}' is in the mix more than once")]
+    RepeatedLanguage(String),
+    #[error("`--save` is for mixes, so it needs more than one language")]
+    NoMixToSave,
+    #[error("Can't save the mix as '{0}', because that is one of the languages in it")]
+    MixReplacesLanguage(String),
+    #[error(
+        "'{0}' can't be used as the name of a language, because it has one of these in it: : . / \\"
+    )]
+    InvalidLanguageName(String),
     #[error("Could not find corpus config for corpus '{0}'")]
     CouldNotFindCorpusConfig(String),
     #[error(
@@ -161,7 +176,8 @@ impl ReplResponse {
 }
 
 pub struct Repl {
-    language: String,
+    /// With their shares. Layouts are saved in the folder of the first one.
+    languages: Vec<(String, f64)>,
     layout_gen: Arc<Oxeylyzer>,
     saved: HashMap<String, Layout>,
     temp_generated: Vec<Layout>,
@@ -206,7 +222,7 @@ impl Repl {
 
         Ok(Self {
             saved,
-            language,
+            languages: vec![(language, 1.0)],
             layout_gen: Arc::new(layout_gen),
             temp_generated: Vec::new(),
             temp_command_layouts: HashMap::new(),
@@ -304,7 +320,7 @@ impl Repl {
         self.temp_command_layouts.clear();
     }
 
-    /// The analyzer for this layout's magic rules.
+    /// The analyzer for this layout's rules.
     fn analyzer_for(&self, layout: &Layout) -> Result<Arc<Oxeylyzer>> {
         match layout.has_rules() {
             false => Ok(self.layout_gen.clone()),
@@ -413,9 +429,10 @@ impl Repl {
             .enumerate()
             .filter_map(|(i, k)| {
                 let is_magic = MAGIC_CHARS[..layout.magic.len()].contains(&k);
+                let is_dead = layout.dead.chars().contains(&k);
 
                 let k = typed_char(k, &layout.chiral);
-                (m.contains(&k) || is_magic && m.contains(&'*')).then_some(i)
+                (m.contains(&k) || (is_magic || is_dead) && m.contains(&'*')).then_some(i)
             })
             .collect()
     }
@@ -481,7 +498,11 @@ impl Repl {
         let response = if max_rules.is_none() && max_swaps.is_none() && layout.chiral.is_empty() {
             let ils = IteratedLocalSearch::tuned(&analyzer);
             // Repeated keys can end up on different hands, which makes them chiral
-            let has_repeated_key = !layout.keys.iter().filter(|key| **key != 0).all_unique();
+            let keys = layout.keys.iter().map(|key| layout.mapping.get_c(*key));
+            let has_repeated_key = !keys.filter(|key| can_be_chiral(*key)).all_unique();
+            if has_repeated_key && !layout.dead.is_empty() {
+                return Err(OxeylyzerError::UnsupportedWithDeadKeys("repeated keys").into());
+            }
             let same_analyzer = |l: &FastLayout| match has_repeated_key {
                 true => prepare(l),
                 false => Ok((analyzer.clone(), l.clone())),
@@ -509,12 +530,13 @@ impl Repl {
     }
 
     /// The first four keys of the home row and a number, then `-` and which of `m`agic,
-    /// `a`daptive and `c`hiral keys the layout has, if any.
+    /// `a`daptive, `c`hiral and `d`ead keys the layout has, if any.
     fn placeholder_name(&self, layout: &FastLayout) -> Result<String> {
         let features = [
             ('m', !layout.magic.is_empty()),
             ('a', !layout.adaptive.is_empty()),
             ('c', !layout.chiral.is_empty()),
+            ('d', !layout.dead.is_empty()),
         ];
         let features = features.iter().filter(|(_, used)| *used).map(|(c, _)| c);
         let mut suffix = features.collect::<String>();
@@ -535,6 +557,7 @@ impl Repl {
                 .collect::<String>()
                 .replace('*', "-")
                 .replace(MAGIC_CHARS, "-")
+                .replace(DEAD_CHARS, "-")
                 + &suffix;
 
             if !self.saved.contains_key(&new_name) {
@@ -559,9 +582,12 @@ impl Repl {
         let path = self
             .dirs
             .layouts_dir()
-            .join(&self.language)
+            .join(&self.languages[0].0)
             .join(name_path)
             .with_extension("dof");
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).path_context(folder)?;
+        }
 
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -605,7 +631,7 @@ impl Repl {
         let path = self
             .dirs
             .layouts_dir()
-            .join(&self.language)
+            .join(&self.languages[0].0)
             .join(&name_path)
             .with_extension("dof");
         if path.exists() {
@@ -650,11 +676,15 @@ impl Repl {
         let (_, mut layout) = self.layout(name)?;
         let position = |layout: &FastLayout, c: char| {
             let mut keys = layout.keys.iter().map(|u| layout.mapping.get_c(*u));
+            let first_special = match layout.magic.is_empty() {
+                true => DEAD_CHARS[0],
+                false => MAGIC_CHARS[0],
+            };
             keys.position(|k| {
                 // The right one of two keys for the same letter is written in uppercase
                 let is_right = typed_char(k, &layout.chiral) != k;
                 k == c
-                    || (c == '*' && k == MAGIC_CHARS[0])
+                    || (c == '*' && k == first_special)
                     || (is_right && c.to_lowercase().eq([typed_char(k, &layout.chiral)]))
             })
         };
@@ -872,26 +902,58 @@ impl Repl {
         Ok(ReplResponse::no_layout(buf))
     }
 
-    pub fn language<P: AsRef<Path>>(&mut self, language: Option<P>) -> Result<ReplResponse> {
-        let language = match language {
-            Some(l) => l,
-            None => {
-                println!("Current language: {}", self.language);
-                return Ok(ReplResponse::Nothing);
-            }
-        };
+    pub fn language(&mut self, languages: &[String], save: Option<String>) -> Result<ReplResponse> {
+        if languages.is_empty() && save.is_none() {
+            println!("Current language: {}", describe_languages(&self.languages));
+            return Ok(ReplResponse::Nothing);
+        }
 
-        let language = language.as_ref().display().to_string();
-        match self.reset_with_language(&language) {
+        match self.set_languages(languages, save) {
             Ok(_) => println!(
                 "Set language to {}. Sfr: {:.2}%",
-                language,
+                describe_languages(&self.languages),
                 self.sfr_freq() * 100.0
             ),
             Err(e) => println!("Failed to set language: {}", e),
         }
 
         Ok(ReplResponse::Nothing)
+    }
+
+    fn set_languages(&mut self, languages: &[String], save: Option<String>) -> Result<()> {
+        let languages = parse_languages(languages)?;
+        let Some(name) = save else {
+            return self.reset_with_languages(languages);
+        };
+
+        if languages.len() < 2 {
+            return Err(ReplError::NoMixToSave);
+        }
+        // Everything after a `.` is left out of the file name
+        if name.contains([':', '.', '/', '\\']) {
+            return Err(ReplError::InvalidLanguageName(name));
+        }
+        // These are the same file on Windows and macOS
+        if languages.iter().any(|(l, _)| l.eq_ignore_ascii_case(&name)) {
+            return Err(ReplError::MixReplacesLanguage(name));
+        }
+
+        let folder = self.dirs.data_dir().join(&self.language_data);
+        let mix = Data {
+            name: name.clone(),
+            ..load_languages(&folder, &languages)?
+        };
+        mix.save(folder)?;
+        println!("Saved {} as {name}", describe_languages(&languages));
+        if !mix.missing_context.is_empty() {
+            println!(
+                "It can't be used for magic, adaptive, chiral and dead keys, because these languages have \
+                no data for them: {}",
+                mix.missing_context.join(", ")
+            );
+        }
+
+        self.reset_with_languages(vec![(name, 1.0)])
     }
 
     pub fn include<P: AsRef<Path>>(&mut self, languages: &[P]) -> Result<ReplResponse> {
@@ -1048,7 +1110,7 @@ impl Repl {
                 println!("loading data for {language}...");
 
                 self.load_one_with_cleaner(&language, cleaner, &sources)?;
-                self.language(Some(language))?;
+                self.language(&[language], None)?;
             }
         };
 
@@ -1115,7 +1177,7 @@ impl Repl {
         Ok(ReplResponse::no_layout(buf))
     }
 
-    fn reset_with_language(&mut self, language: &str) -> Result<()> {
+    fn reset_with_languages(&mut self, languages: Vec<(String, f64)>) -> Result<()> {
         let config = Config::with_loaded_weights(self.dirs.config_file())?;
         let corpus_configs = config.corpus_configs.clone();
         let language_data = config
@@ -1123,14 +1185,7 @@ impl Repl {
             .parent()
             .ok_or_else(|| ReplError::FailedToGetCorpusPath(config.corpus.clone()))?
             .to_path_buf();
-        let corpus_path = self
-            .dirs
-            .data_dir()
-            .join(&language_data)
-            .join(language)
-            .with_extension("json");
-
-        let data = Data::load(corpus_path)?;
+        let data = load_languages(&self.dirs.data_dir().join(&language_data), &languages)?;
 
         let saved = config
             .layouts
@@ -1149,7 +1204,7 @@ impl Repl {
         self.language_data = language_data;
         self.corpus_configs = corpus_configs;
         self.layout_gen = Arc::new(generator);
-        self.language = language.to_string();
+        self.languages = languages;
         self.saved = saved;
         self.temp_generated
             .iter_mut()
@@ -1279,10 +1334,70 @@ impl Repl {
     }
 
     pub fn reload(&mut self) -> Result<ReplResponse> {
-        self.reset_with_language(&self.language.clone())?;
+        self.reset_with_languages(self.languages.clone())?;
 
         Ok(ReplResponse::Nothing)
     }
+}
+
+/// Languages with their share, like `italian:70`. Only a language on its own can go without one.
+fn parse_languages(languages: &[String]) -> Result<Vec<(String, f64)>> {
+    if let [language] = languages
+        && !language.contains(':')
+    {
+        return Ok(vec![(language.clone(), 1.0)]);
+    }
+
+    let languages = languages
+        .iter()
+        .map(|language| {
+            let (name, share) = language
+                .rsplit_once(':')
+                .ok_or_else(|| ReplError::MissingShare(language.clone()))?;
+            match share.parse::<f64>() {
+                Ok(share) if share > 0.0 && share <= MAX_SHARE => Ok((name.to_string(), share)),
+                _ => Err(ReplError::InvalidShare(language.clone())),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    match languages.iter().map(|(name, _)| name).duplicates().next() {
+        Some(name) => Err(ReplError::RepeatedLanguage(name.clone())),
+        None => Ok(languages),
+    }
+}
+
+fn load_languages(folder: &Path, languages: &[(String, f64)]) -> Result<Data> {
+    let load = |language: &String| Data::load(folder.join(language).with_extension("json"));
+
+    if let [(language, _)] = languages {
+        return Ok(load(language)?);
+    }
+
+    let languages = languages
+        .iter()
+        .map(|(language, share)| {
+            let data = Data {
+                name: language.clone(),
+                ..load(language)?
+            };
+            Ok((data, *share))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(Data::mix(&languages)?)
+}
+
+fn describe_languages(languages: &[(String, f64)]) -> String {
+    if let [(language, _)] = languages {
+        return language.clone();
+    }
+
+    let total = languages.iter().map(|(_, share)| share).sum::<f64>();
+    languages
+        .iter()
+        .map(|(language, share)| format!("{language} ({:.1}%)", share / total * 100.0))
+        .join(", ")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1399,6 +1514,79 @@ mod tests {
             repl.generate(Some("gust"), Some(1), None, Some(10), None),
             Err(ReplError::NoMagicKeys)
         ));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn languages_can_be_mixed() {
+        let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oxeylyzer-core/static");
+        let root = std::env::temp_dir().join(format!("oxeylyzer-repl-mix-{}", std::process::id()));
+        let data_dir = root.join("static/language_data");
+        for (name, text) in [
+            ("italian", "ciao mondo"),
+            ("english", "hello"),
+            ("c", "ccc"),
+        ] {
+            let data = Data {
+                name: name.to_string(),
+                ..text.replace(' ', "␣").as_str().into()
+            };
+            data.save(&data_dir).unwrap();
+        }
+        let config = Config {
+            corpus: "static/language_data/english.json".into(),
+            layouts: vec![core.join("layouts/gust.dof")],
+            ..Default::default()
+        };
+        std::fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+        let mut repl = Repl::new(OxeylyzerDirs::with_override(root.clone())).unwrap();
+        let to_strings = |languages: &[&str]| languages.iter().map(|l| l.to_string()).collect_vec();
+        let usage = |repl: &Repl, c| {
+            let data = &repl.layout_gen.data;
+            data.get_char(c) as f64 / data.char_total as f64
+        };
+
+        repl.set_languages(&to_strings(&["italian:10", "english:45"]), None)
+            .unwrap();
+        assert_eq!(
+            describe_languages(&repl.languages),
+            "italian (18.2%), english (81.8%)"
+        );
+        // A fifth of "hello", and none of the italian text
+        let h = usage(&repl, 'h');
+        assert!((h - 45.0 / 55.0 / 5.0).abs() < 1e-6, "{h}");
+
+        repl.reload().unwrap();
+        assert_eq!(usage(&repl, 'h'), h);
+        repl.save("gust", Some("mixed".into())).unwrap();
+        assert!(root.join("static/layouts/italian/mixed.dof").exists());
+
+        for (languages, save) in [
+            (&["italian", "english:1"][..], None),
+            (&["italian:0", "english:1"], None),
+            (&["italian:a", "english:1"], None),
+            (&["english:1", "english:2"], None),
+            (&["english:1", "missing:2"], None),
+            (&["english"], Some("copy")),
+            (&["italian:1", "english:1"], Some("english")),
+            (&["italian:1", "english:1"], Some("a:b")),
+            (&["italian:1", "english:1"], Some("english.v2")),
+            (&["italian:1", "english:1"], Some("./english")),
+            (&["italian:1", "english:1"], Some("English")),
+            (&["italian:1e308", "english:1e308"], None),
+        ] {
+            let result = repl.set_languages(&to_strings(languages), save.map(String::from));
+            assert!(result.is_err(), "{languages:?} {save:?}");
+            assert_eq!(usage(&repl, 'h'), h);
+        }
+
+        let mix = to_strings(&["english:1", "c:1"]);
+        repl.set_languages(&mix, Some("saved".into())).unwrap();
+        assert_eq!(repl.languages, [("saved".to_string(), 1.0)]);
+        assert_eq!(repl.layout_gen.language, "saved");
+        assert!((usage(&repl, 'c') - 0.5).abs() < 1e-6);
+        assert!(repl.layout_gen.supports_rules());
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1539,6 +1727,100 @@ mod tests {
         all.chiral = neon.chiral.clone();
         assert_eq!(repl.placeholder_name(&all).unwrap(), "nstd1-mac");
         assert_eq!(REPL.placeholder_name(&QWERTY).unwrap(), "asdf1");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn layouts_with_dead_keys_can_be_analyzed_generated_and_saved() {
+        let root = std::env::temp_dir().join(format!("oxeylyzer-dead-{}", std::process::id()));
+        let layouts = root.join("static/layouts/dead");
+        std::fs::create_dir_all(&layouts).unwrap();
+        let dof = r#"{
+            "name": "dead", "board": "ortho", "fingering": "traditional",
+            "layers": { "main": [
+                "q w e r t  y u i o p",
+                "a s d f g  h j k l &acc",
+                "z x c v b  n m , . '"
+            ] },
+            "dead": { "acc": { "e": "è", "a": "à", "n": "&acute" }, "acute": { "e": "é" } }
+        }"#;
+        std::fs::write(layouts.join("dead.dof"), dof).unwrap();
+        let repeated = dof.replace("\"dead\", \"board", "\"repeated\", \"board");
+        let repeated = repeated.replace("q w e r t", "q w e r a");
+        std::fs::write(layouts.join("repeated.dof"), repeated).unwrap();
+        let two_shifts = dof.replace("\"dead\", \"board", "\"two-shifts\", \"board");
+        let two_shifts = two_shifts.replace("z x", "sft x").replace(". '", ". sft");
+        std::fs::write(layouts.join("two_shifts.dof"), two_shifts).unwrap();
+
+        let text = "è più là perché così la città è bella"
+            .replace(' ', "␣")
+            .repeat(20);
+        let data = Data {
+            name: "dead".to_string(),
+            ..text.as_str().into()
+        };
+        data.save(root.join("static/language_data")).unwrap();
+        let config = Config {
+            corpus: "static/language_data/dead.json".into(),
+            layouts: vec!["static/layouts/dead/*.dof".into()],
+            ..Default::default()
+        };
+        std::fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+        let mut repl = Repl::new(OxeylyzerDirs::with_override(root.clone())).unwrap();
+
+        let ReplResponse::SingleLayout { printable, .. } = repl.analyze("dead").unwrap() else {
+            panic!("analyze returns a layout")
+        };
+        let (_, dead) = repl.layout("dead").unwrap();
+        for shown in [
+            "Dead key ▲ (acc): 13.514%",
+            "e -> è 5.405%",
+            "a -> à 5.405%",
+            "n e -> é 2.703%",
+            "Can't be typed: 5.405%",
+            "ì 2.703%   ù 2.703%",
+        ] {
+            assert!(printable.contains(shown), "{shown} is not in {printable}");
+        }
+        repl.compare("dead", "dead").unwrap();
+        repl.rank().unwrap();
+
+        assert_eq!(repl.pin_positions(&dead, "*a".into()), [10, 19]);
+        assert_eq!(repl.pin_positions(&dead, "▲".into()), [19]);
+        let ReplResponse::SingleLayout { layout, .. } = repl.swap("dead", &["p*".into()]).unwrap()
+        else {
+            panic!("swap returns a layout")
+        };
+        assert_eq!(layout.keys[9], '▲');
+
+        repl.generate(Some("dead"), Some(2), Some("*".into()), None, None)
+            .unwrap();
+        repl.save("0", None).unwrap();
+        repl.generate(Some("two-shifts"), Some(1), None, None, None)
+            .unwrap();
+        let name = repl
+            .saved
+            .keys()
+            .find(|name| name.ends_with("1-d"))
+            .unwrap();
+        let saved = Repl::new(repl.dirs.clone()).unwrap();
+        let (_, saved) = saved.layout(name).unwrap();
+        assert_eq!(saved.dead, dead.dead);
+        assert_eq!(saved.mapping.get_c(saved.keys[19]), '▲');
+
+        for (max_rules, max_swaps) in [(None, Some(2)), (None, None)] {
+            let name = match max_swaps {
+                Some(_) => "dead",
+                None => "repeated",
+            };
+            let error = repl.generate(Some(name), Some(1), None, max_rules, max_swaps);
+            let error = error.unwrap_err().to_string();
+            assert!(
+                error.contains("Dead keys can't be used together with"),
+                "{error}"
+            );
+        }
 
         std::fs::remove_dir_all(root).unwrap();
     }

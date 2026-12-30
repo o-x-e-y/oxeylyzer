@@ -1283,7 +1283,11 @@ mod tests {
     use nanorand::{Rng, WyRand};
 
     use super::*;
-    use crate::generate::test_util;
+    use crate::{
+        data::{Data, mix::MAX_CHARS},
+        generate::test_util,
+        weights::Config,
+    };
 
     /// Compares every swap with `score_swap_cached` while making random swaps.
     fn assert_scores_match(analyzer: &Oxeylyzer, layout: &FastLayout) {
@@ -1341,6 +1345,27 @@ mod tests {
 
         analyzer.data.chars[1] = 1 << 50;
         assert!(SwapTable::new(&analyzer, test_util::qwerty()).is_none());
+    }
+
+    #[test]
+    fn scores_are_exact_for_the_largest_corpora() {
+        let base = concat!(std::env!("CARGO_MANIFEST_DIR"), "/../");
+        let config = Config::with_loaded_weights(format!("{base}config.toml")).unwrap();
+        let mut data = Data::load(format!("{base}static/language_data/shai.json")).unwrap();
+        for total in [
+            &mut data.char_total,
+            &mut data.bigram_total,
+            &mut data.skipgram_total,
+            &mut data.skipgram2_total,
+            &mut data.skipgram3_total,
+            &mut data.trigram_total,
+        ] {
+            *total *= 100;
+        }
+
+        let analyzer = Oxeylyzer::new(data, config);
+        assert_eq!(analyzer.data.char_total, MAX_CHARS);
+        assert!(SwapTable::is_exact(&analyzer, test_util::qwerty()));
     }
 
     #[test]

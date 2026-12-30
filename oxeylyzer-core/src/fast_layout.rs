@@ -10,6 +10,7 @@ use crate::{
     adaptive::AdaptiveSwaps,
     char_mapping::CharMapping,
     chiral::typed_char,
+    dead::DeadKeys,
     layout::{LayoutMetadata, Pos, PosPair},
     magic::MagicKey,
     utility::*,
@@ -73,6 +74,8 @@ pub struct FastLayout {
     pub adaptive: Arc<AdaptiveSwaps>,
     /// The letters with a key on both hands, see [`Layout::chiral`](crate::layout::Layout::chiral).
     pub chiral: Arc<[char]>,
+    /// The dead keys on the layout, see [`Layout::dead`](crate::layout::Layout::dead).
+    pub dead: Arc<DeadKeys>,
 }
 
 impl FastLayout {

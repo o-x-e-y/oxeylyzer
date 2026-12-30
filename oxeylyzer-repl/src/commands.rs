@@ -101,7 +101,7 @@ impl Repl {
             Scissors(s) => self.scissors(&s.name, s.count),
             Lsbs(s) => self.lsbs(&s.name, s.count),
             Pinkyring(s) => self.pinky_ring(&s.name, s.count),
-            Language(l) => self.language(l.language),
+            Language(l) => self.language(&l.languages, l.save),
             Include(l) => self.include(&l.languages),
             Languages(_) => self.languages(),
             Load(l) => self.load(l.language, l.all, l.raw),

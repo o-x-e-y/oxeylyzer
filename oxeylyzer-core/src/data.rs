@@ -12,6 +12,8 @@ use crate::{
     *,
 };
 
+pub mod mix;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod exclude_wasm {
     pub use std::{
@@ -115,6 +117,9 @@ pub struct Data {
     /// from before magic keys were supported don't have these.
     #[serde(default)]
     pub context_ngrams: Option<ContextNgrams>,
+    /// The languages in a mix because of which it has no `context_ngrams`.
+    #[serde(skip)]
+    pub missing_context: Vec<String>,
 }
 
 impl Data {
@@ -600,6 +605,7 @@ impl From<IntermediateData> for Data {
             trigram_total,
 
             context_ngrams: Some(ContextNgrams::new(data.contexts)),
+            missing_context: Vec::new(),
         }
     }
 }
