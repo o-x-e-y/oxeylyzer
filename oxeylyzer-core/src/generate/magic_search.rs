@@ -22,7 +22,7 @@ use crate::{
         engine::{Engine, filtered_swaps},
         ils::TUNED_PERTURB_SWAPS,
         rule_index::{BothWays, Pair, RuleIndex, Window},
-        swap_table::{Arrangement, Scratch, SwapTable},
+        swap_table::{Arrangement, Scratch, SwapTable, Swaps},
     },
     layout::{Layout, PosPair},
     magic::{KeyTable, MagicKey, can_be_in_rule},
@@ -307,7 +307,7 @@ impl MagicSearch {
 
 impl Engine for MagicSearch {
     fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
-        let swaps = filtered_swaps(based_on, pins);
+        let swaps = Swaps::from(filtered_swaps(based_on, pins));
         let mut rng = WyRand::new_seed(seed);
         let mut layout = based_on.random_with_pins_from(pins, &mut rng);
         self.put_on_right_hands(&mut layout, pins, &mut rng);
@@ -904,7 +904,7 @@ impl<'a> State<'a> {
         }
     }
 
-    fn perturb(&mut self, swaps: &[PosPair], amount: usize, rng: &mut WyRand) {
+    fn perturb(&mut self, swaps: &Swaps, amount: usize, rng: &mut WyRand) {
         let mut applied = 0;
 
         for _ in 0..amount * 10 {
@@ -1000,7 +1000,7 @@ impl<'a> State<'a> {
     }
 
     /// Climbs once more while trying everything, also what is unlikely to be an improvement.
-    fn finish(&mut self, swaps: &[PosPair]) {
+    fn finish(&mut self, swaps: &Swaps) {
         self.try_all_rules();
         self.climb(swaps);
 
@@ -1011,7 +1011,7 @@ impl<'a> State<'a> {
 
     /// Tries changing rules and swaps with every default for chiral keys. Returns whether that
     /// improved the score.
-    fn improve_with_other_defaults(&mut self, swaps: &[PosPair]) -> bool {
+    fn improve_with_other_defaults(&mut self, swaps: &Swaps) -> bool {
         let searches = self.search.max_rules.is_some() || self.search.max_swaps.is_some();
         if self.chiral.keys.is_empty() || !searches {
             return false;
@@ -1047,7 +1047,7 @@ impl<'a> State<'a> {
 
     /// With chiral keys, tries every swap with every default. Without those `climb_swaps` already
     /// does. Returns whether that improved the score.
-    fn improve_with_any_swap(&mut self, swaps: &[PosPair]) -> bool {
+    fn improve_with_any_swap(&mut self, swaps: &Swaps) -> bool {
         if self.chiral.keys.is_empty() {
             return false;
         }
@@ -1061,7 +1061,7 @@ impl<'a> State<'a> {
             self.chiral.defaults = defaults;
             self.update_chiral_keys();
 
-            for &swap in swaps {
+            for &swap in swaps.iter() {
                 let new_score = self.score_with_chiral(swap);
                 if new_score.is_some_and(|new| new > score) && self.try_swap(swap, score) {
                     self.use_group_scores(had_scores);
@@ -1135,7 +1135,7 @@ impl<'a> State<'a> {
 
     /// [`Self::climb_swaps`] for layouts with chiral keys. Swaps between hands change how often the
     /// keys are used, so their scores are only an estimate until they have been tried.
-    fn climb_swaps_with_chiral(&mut self, swaps: &[PosPair]) -> bool {
+    fn climb_swaps_with_chiral(&mut self, swaps: &Swaps) -> bool {
         let mut accepted = 0;
 
         loop {
@@ -1166,7 +1166,7 @@ impl<'a> State<'a> {
     }
 
     /// Improves the layout until no single swap and no single rule change improves it further.
-    fn climb(&mut self, swaps: &[PosPair]) {
+    fn climb(&mut self, swaps: &Swaps) {
         loop {
             let no_better_swap = self.climb_swaps(swaps);
             let no_better_rule = !self.update_rules();
@@ -1180,7 +1180,7 @@ impl<'a> State<'a> {
 
     /// Accepts swaps until the rules should be updated. Returns whether no swaps are left that
     /// improve the score.
-    fn climb_swaps(&mut self, swaps: &[PosPair]) -> bool {
+    fn climb_swaps(&mut self, swaps: &Swaps) -> bool {
         if !self.chiral.keys.is_empty() {
             return self.climb_swaps_with_chiral(swaps);
         }
@@ -2996,7 +2996,7 @@ mod tests {
         for trigram_precision in [1000, 20, 0, usize::MAX] {
             search.analyzer.trigram_precision = trigram_precision;
             let layout = search.analyzer.fast_layout(layout, &[]);
-            let swaps = layout.possible_swaps.clone();
+            let swaps = Swaps::from(layout.possible_swaps.to_vec());
             let mut state = State::new(&search, layout);
             let mut rng = WyRand::new_seed(trigram_precision as u64);
             assert_matches_fresh_analysis(&mut state);
@@ -3067,7 +3067,7 @@ mod tests {
         for layout in [test_util::neon(), neon_with_magic()] {
             let search = search(&layout, None, None);
             let basis = search.analyzer.fast_layout(&layout, &[]);
-            let swaps = basis.possible_swaps.clone();
+            let swaps = Swaps::from(basis.possible_swaps.to_vec());
             let mut state = State::new(&search, basis);
             let mut rng = WyRand::new_seed(1);
             assert_matches_fresh_analysis(&mut state);
@@ -3161,7 +3161,8 @@ mod tests {
             let mut state = State::new(&search, generated.clone());
             if max_rules.is_none() {
                 assert_eq!(state.score(), best_score);
-                assert!(!state.improve_with_any_swap(&generated.possible_swaps));
+                let swaps = Swaps::from(generated.possible_swaps.to_vec());
+                assert!(!state.improve_with_any_swap(&swaps));
             }
         }
     }
@@ -3241,7 +3242,7 @@ mod tests {
             };
             search.analyzer.trigram_precision = trigram_precision;
             let layout = search.analyzer.fast_layout(&test_util::opal(), &[]);
-            let swaps = layout.possible_swaps.clone();
+            let swaps = Swaps::from(layout.possible_swaps.to_vec());
             let mut state = State::new(&search, layout);
             state.climb(&swaps);
             state.measure_distances();
@@ -3382,7 +3383,7 @@ mod tests {
         for layout in [opal_with_two_magic_keys(), test_util::opal_adaptive()] {
             let search = search(&layout, Some(10), Some(4));
             let layout = search.analyzer.fast_layout(&layout, &[]);
-            let swaps = layout.possible_swaps.clone();
+            let swaps = Swaps::from(layout.possible_swaps.to_vec());
             let mut state = State::new(&search, layout);
             let mut rng = WyRand::new_seed(1);
 
@@ -3450,7 +3451,7 @@ mod tests {
                 .unwrap();
             let cache = analyzer.initialize_cache(&generated);
             let score = cache.total_score();
-            let swaps = generated.possible_swaps.clone();
+            let swaps = Swaps::from(generated.possible_swaps.to_vec());
             let (swap, _) =
                 analyzer.best_swap_cached(&mut generated.clone(), &cache, &swaps, Some(score));
             assert_eq!(swap, None);
@@ -3509,7 +3510,7 @@ mod tests {
 
             for seed in 0..8 {
                 let layout = basis.random_with_pins_from(&[], &mut WyRand::new_seed(seed));
-                let swaps = layout.possible_swaps.clone();
+                let swaps = Swaps::from(layout.possible_swaps.to_vec());
                 let mut state = State::new(&search, layout);
                 state.climb(&swaps);
                 state.finish(&swaps);

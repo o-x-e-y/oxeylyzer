@@ -11,6 +11,7 @@ use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
 use crate::generate::climber::{Climber, Position};
 use crate::generate::engine::{Engine, filtered_swaps};
+use crate::generate::swap_table::Swaps;
 use crate::layout::PosPair;
 
 /// Finds the best move of either one swap or two consecutive swaps.
@@ -22,11 +23,11 @@ use crate::layout::PosPair;
 pub(crate) fn best_double_swap(
     climber: &mut Climber,
     position: &mut Position,
-    swaps: &[PosPair],
+    swaps: &Swaps,
 ) -> Option<(PosPair, Option<PosPair>, i64)> {
     let mut best: Option<(PosPair, Option<PosPair>, i64)> = None;
 
-    for &a in swaps {
+    for &a in swaps.iter() {
         let Some(single) = climber.score_swap(position, a) else {
             continue;
         };
@@ -59,7 +60,7 @@ pub struct DepthTwoHillClimber<'a> {
 
 impl Engine for DepthTwoHillClimber<'_> {
     fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
-        let swaps = filtered_swaps(based_on, pins);
+        let swaps = Swaps::from(filtered_swaps(based_on, pins));
         let layout = based_on.random_with_pins_from(pins, &mut WyRand::new_seed(seed));
 
         if swaps.is_empty() {
@@ -96,7 +97,7 @@ pub struct VariableNeighborhoodDescent<'a> {
 
 impl Engine for VariableNeighborhoodDescent<'_> {
     fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
-        let swaps = filtered_swaps(based_on, pins);
+        let swaps = Swaps::from(filtered_swaps(based_on, pins));
         let layout = based_on.random_with_pins_from(pins, &mut WyRand::new_seed(seed));
 
         if swaps.is_empty() {
@@ -140,7 +141,7 @@ mod tests {
         let analyzer = test_util::analyzer();
         let mut layout = test_util::qwerty().clone();
         let mut cache = analyzer.initialize_cache(&layout);
-        let swaps = layout.possible_swaps.clone();
+        let swaps = Swaps::from(layout.possible_swaps.to_vec());
         let current = cache.total_score();
 
         let (mut climber, mut position) = Climber::new(analyzer, layout.clone());
@@ -191,7 +192,7 @@ mod tests {
 
         // no single swap may improve the result (it ends with a climb)
         let cache = analyzer.initialize_cache(&generated);
-        let swaps = generated.possible_swaps.clone();
+        let swaps = Swaps::from(generated.possible_swaps.to_vec());
         let (swap, _) =
             analyzer.best_swap_cached(&mut generated, &cache, &swaps, Some(cache.total_score()));
         assert!(swap.is_none());

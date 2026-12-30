@@ -4,7 +4,8 @@ use crate::{
     fast_layout::FastLayout,
     generate::{
         LayoutCache, Oxeylyzer, SMALLEST_SCORE,
-        swap_table::{Arrangement, Scratch, SwapTable},
+        swap_table::{Arrangement, Climbed, Scratch, SwapTable, Swaps},
+        visited::Visited,
     },
     layout::PosPair,
 };
@@ -14,14 +15,30 @@ pub(crate) struct Climber<'a> {
     analyzer: &'a Oxeylyzer,
     layout: FastLayout,
     table: Option<(SwapTable, Scratch)>,
+    visited: Visited,
 }
 
 /// An arrangement of the keys of a [`Climber`]'s layout.
-#[derive(Clone)]
 pub(crate) enum Position {
     Table(Arrangement),
     /// For layouts that [`SwapTable`] doesn't support.
     Cached(Box<FastLayout>, LayoutCache),
+}
+
+impl Clone for Position {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Table(arrangement) => Self::Table(arrangement.clone()),
+            Self::Cached(layout, cache) => Self::Cached(layout.clone(), cache.clone()),
+        }
+    }
+
+    fn clone_from(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Table(arrangement), Self::Table(other)) => arrangement.clone_from(other),
+            (position, other) => *position = other.clone(),
+        }
+    }
 }
 
 impl Position {
@@ -50,20 +67,50 @@ impl<'a> Climber<'a> {
             analyzer,
             layout,
             table,
+            visited: Visited::default(),
         };
         (climber, position)
     }
 
     /// See [`Oxeylyzer::climb`].
-    pub fn climb(&mut self, position: &mut Position, swaps: &[PosPair], max_swaps: usize) {
+    pub fn climb(&mut self, position: &mut Position, swaps: &Swaps, max_swaps: usize) {
         match (position, &mut self.table) {
             (Position::Table(arrangement), Some((table, scratch))) => {
-                table.climb(arrangement, scratch, swaps, max_swaps)
+                table.climb(arrangement, scratch, swaps, max_swaps, |_| true);
             }
             (Position::Cached(layout, cache), _) => {
                 self.analyzer.climb(layout, cache, swaps, max_swaps)
             }
             (Position::Table(_), None) => unreachable!("made together with a table"),
+        }
+    }
+
+    /// The same as [`Self::climb`], but stops when it gets to where an earlier climb of this kind has
+    /// been, since it would end in the same place from there. Returns whether it didn't.
+    pub fn climb_to_new(
+        &mut self,
+        position: &mut Position,
+        swaps: &Swaps,
+        max_swaps: usize,
+    ) -> bool {
+        let (Position::Table(arrangement), Some((table, scratch))) =
+            (&mut *position, &mut self.table)
+        else {
+            self.climb(position, swaps, max_swaps);
+            return true;
+        };
+
+        let visited = &mut self.visited;
+        match table.climb(arrangement, scratch, swaps, max_swaps, |keys| {
+            visited.insert(keys)
+        }) {
+            Climbed::ToTop => true,
+            Climbed::Stopped => false,
+            Climbed::MaxSwaps => {
+                // Another climb could get further from the same place
+                visited.clear();
+                true
+            }
         }
     }
 
@@ -79,11 +126,7 @@ impl<'a> Climber<'a> {
     }
 
     /// The first swap with the highest score, even if that is lower than it is now.
-    pub fn best_swap(
-        &mut self,
-        position: &mut Position,
-        swaps: &[PosPair],
-    ) -> Option<(PosPair, i64)> {
+    pub fn best_swap(&mut self, position: &mut Position, swaps: &Swaps) -> Option<(PosPair, i64)> {
         match (position, &mut self.table) {
             (Position::Table(arrangement), Some((table, scratch))) => {
                 table.best_swap(arrangement, scratch, swaps, SMALLEST_SCORE)

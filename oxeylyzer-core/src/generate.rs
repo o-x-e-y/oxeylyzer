@@ -1272,7 +1272,7 @@ where {
         let possible_swaps = std::mem::take(&mut layout.possible_swaps);
         let (mut climber, mut position) = Climber::new(self, layout);
 
-        climber.climb(&mut position, &possible_swaps, 200);
+        climber.climb(&mut position, &possible_swaps.to_vec().into(), 200);
 
         let mut layout = climber.into_layout(position);
         layout.possible_swaps = possible_swaps;
@@ -1356,6 +1356,7 @@ pub mod magic_search;
 mod climber;
 mod rule_index;
 mod swap_table;
+mod visited;
 
 mod obsolete;
 
