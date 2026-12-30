@@ -7,18 +7,21 @@ use zip::ZipArchive;
 
 use crate::ResourceError;
 
-/// Raise this when existing installs should get the language data in `DATA_URL` again.
-const DATA_VERSION: &str = "1.2.0";
+/// The commit on the `data-files` branch with the data for this version. Existing installs update
+/// their language data when this changes.
+const DATA_COMMIT: &str = "64b0674d4a658bcb55e57e2209470baa51addba3";
 const VERSION_FILE: &str = ".data-version";
 
 /// The amount of characters in each `english` that was in the data files before it became a mix.
 /// Both were made from the shai corpus.
 const OLD_ENGLISH_TOTALS: [i64; 2] = [449763627, 449763611];
 
-const DATA_URL: &str = "https://github.com/o-x-e-y/oxeylyzer/archive/refs/heads/data-files.zip";
+const ARCHIVE_URL: &str = "https://github.com/o-x-e-y/oxeylyzer/archive";
 
-// GitHub archive zip puts all files under a root folder named "{repo}-{branch}/"
-const ZIP_INNER_PREFIX: &str = "oxeylyzer-data-files/";
+/// The folder that everything in the zip is in.
+fn zip_folder() -> String {
+    format!("oxeylyzer-{DATA_COMMIT}/")
+}
 
 pub enum DownloadProgress {
     Connecting,
@@ -35,7 +38,7 @@ pub fn is_downloaded(dest: &Path) -> bool {
 }
 
 pub fn is_up_to_date(dest: &Path) -> bool {
-    fs::read_to_string(dest.join(VERSION_FILE)).is_ok_and(|version| version == DATA_VERSION)
+    fs::read_to_string(dest.join(VERSION_FILE)).is_ok_and(|version| version == DATA_COMMIT)
 }
 
 pub fn download_and_extract<F>(dest: &Path, progress: F) -> Result<(), ResourceError>
@@ -43,6 +46,7 @@ where
     F: Fn(DownloadProgress) + Send + 'static,
 {
     let mut archive = download(&progress)?;
+    let folder = zip_folder();
 
     progress(DownloadProgress::Extracting);
 
@@ -50,7 +54,7 @@ where
         let mut file = archive.by_index(i).map_err(extraction_error)?;
 
         let raw_name = file.name().to_string();
-        let stripped = match raw_name.strip_prefix(ZIP_INNER_PREFIX) {
+        let stripped = match raw_name.strip_prefix(&folder) {
             Some(s) => s,
             None => &raw_name,
         };
@@ -71,7 +75,7 @@ where
         }
     }
 
-    fs::write(dest.join(VERSION_FILE), DATA_VERSION)?;
+    fs::write(dest.join(VERSION_FILE), DATA_COMMIT)?;
 
     progress(DownloadProgress::Done);
     Ok(())
@@ -86,7 +90,7 @@ where
 
     progress(DownloadProgress::Extracting);
     update_language_data(&mut archive, &dest.join("static/language_data"))?;
-    fs::write(dest.join(VERSION_FILE), DATA_VERSION)?;
+    fs::write(dest.join(VERSION_FILE), DATA_COMMIT)?;
 
     progress(DownloadProgress::Done);
     Ok(())
@@ -98,7 +102,7 @@ fn update_language_data<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     dir: &Path,
 ) -> Result<(), ResourceError> {
-    let prefix = format!("{ZIP_INNER_PREFIX}static/language_data/");
+    let prefix = format!("{}static/language_data/", zip_folder());
     fs::create_dir_all(dir)?;
 
     for i in 0..archive.len() {
@@ -136,7 +140,13 @@ fn is_older_version(old: &Path, new: &Path) -> bool {
     }
 
     // Counts depend a tiny bit on the number of CPU cores
-    let is_same_corpus = (old.char_total - new.char_total).abs() <= new.char_total / 1_000_000;
+    let is_same_total = (old.char_total - new.char_total).abs() <= new.char_total / 1_000_000;
+    // All mixes have the same total
+    let is_same_corpus = is_same_total
+        && old.chars.iter().all(|(c, percentage)| {
+            let new_percentage = new.get_char(*c).copied().unwrap_or(0.0);
+            (percentage - new_percentage).abs() < 0.01
+        });
 
     is_same_corpus && old.context_ngrams.is_none() && new.context_ngrams.is_some()
 }
@@ -150,7 +160,7 @@ fn download(
 ) -> Result<ZipArchive<Cursor<Vec<u8>>>, ResourceError> {
     progress(DownloadProgress::Connecting);
 
-    let resp = ureq::get(DATA_URL)
+    let resp = ureq::get(&format!("{ARCHIVE_URL}/{DATA_COMMIT}.zip"))
         .call()
         .map_err(|e| ResourceError::Download(e.to_string()))?;
 
@@ -214,11 +224,11 @@ mod tests {
 
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for name in ["old", "own", "current", "added", "unsupported"] {
-            let path = format!("{ZIP_INNER_PREFIX}static/language_data/{name}.json");
+            let path = format!("{}static/language_data/{name}.json", zip_folder());
             zip.start_file(path, SimpleFileOptions::default()).unwrap();
             zip.write_all(&read(&new, name)).unwrap();
         }
-        let layout = format!("{ZIP_INNER_PREFIX}static/layouts/english/qwerty.dof");
+        let layout = format!("{}static/layouts/english/qwerty.dof", zip_folder());
         zip.start_file(layout, SimpleFileOptions::default())
             .unwrap();
         let mut archive = ZipArchive::new(zip.finish().unwrap()).unwrap();
@@ -260,8 +270,23 @@ mod tests {
                 &mix
             ));
         }
-        let [shai, new_shai] = ["installed", "new"].map(|dir| save(dir, "shai", 449763611));
-        assert!(!is_older_version(&shai, &new_shai));
+        let shai = save("installed", "shai", 449763611);
+        assert!(!is_older_version(&shai, &save("new", "shai", 449763611)));
+        assert!(!is_older_version(
+            &shai,
+            &save("new", "shai", 1_000_000_000)
+        ));
+
+        // Every mix has the same total
+        let own = Data {
+            name: "english".to_string(),
+            char_total: 1_000_000_000,
+            context_ngrams: None,
+            ..Data::from("jumps over the lazy dog")
+        };
+        own.save(root.join("installed")).unwrap();
+        let own = root.join("installed/english.json");
+        assert!(!is_older_version(&own, &mix));
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -5,7 +5,7 @@ the typed characters, so they don't have to add up to 100 and the size of each c
 The mix is made from the finished language data, so every language keeps its own corpus rules and the
 texts aren't needed. Switching languages in the middle of a sentence isn't counted.
 
-- Every language in a mix needs a number above 0, and can only be in there once.
+- Every language in a mix needs a number above 0 and at most a million, and can only be in there once.
 - Layouts are saved in the folder of the first language, since `:` isn't allowed in file names on Windows.
 - `--save <name>` writes the mix as normal language data and switches to it. `corpus` in `config.toml` can
   point to that file. It replaces a language that already has that name, but not one that's in the mix.
@@ -27,7 +27,7 @@ ends up lower than the trigrams it's in gives negative counts. Only parts that d
 
 All characters, bigrams, skipgrams and trigrams are sums of those. The tables for distance 3 and 4 give the
 two longer skipgrams. The running total is rounded instead of each count, so rare n-grams don't all
-disappear or all become 1.
+disappear or all become 1. A character that would disappear itself gets a count of 1.
 
 ## Large corpora
 
@@ -55,5 +55,12 @@ score of the best generated layout for each corpus when it's used for the others
 
 (The best ones were found with `config.toml`, and scored with the slightly different default weights.)
 
-Existing installs get the new `english` when `DATA_VERSION` is raised, but only if theirs is one of the two
-that were in the data files before. Those are recognized by their number of characters.
+Existing installs only get the new `english` if theirs is one of the two that were in the data files
+before. Those are recognized by their number of characters.
+
+## Releasing new data
+
+`DATA_COMMIT` in `download.rs` is the commit with the data that a version uses, so new data doesn't change
+what older versions download. Installs update when it changes. Push that commit to `data-files` before the
+release: until it's online new installs don't work, and existing ones keep their data and try again at the
+next start. Versions 0.3.0 and 0.3.1 always download the newest commit on the branch.

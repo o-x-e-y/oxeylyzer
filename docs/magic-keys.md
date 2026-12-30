@@ -67,7 +67,7 @@ The existing file was made with 16.
   swaps, and climbing can fail a debug assertion. 14 of 816 layouts have one.
 - `data-files` only has the new tables for akl, bokmal, english, italian, monkeyracer, reddit and shai. Other
   languages need `load` for magic layouts, with the text of the corpus. Existing installs download the
-  data again when `DATA_VERSION` is raised, which only replaces older versions of the same corpora and
+  data again when `DATA_COMMIT` changes, which only replaces older versions of the same corpora and
   the `english` from before it was a [mix](mix-languages.md).
 - The references don't have the rounding fix of #43, so some of their normal counts are one too low.
   Scores of normal layouts are up to 0.001% different because of that, so the normal checks of
