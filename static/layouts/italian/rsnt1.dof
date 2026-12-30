@@ -3,10 +3,13 @@
     "board": "ortho",
     "layers": {
         "main": [
-            "q m p c g  * , o u j",
+            "q m p c g  &acc , o u j",
             "r s n t b  . l a e i",
             "' z v d w  f h x k y"
         ]
+    },
+    "dead": {
+        "acc": { "a": "à", "e": "è", "r": "é", "i": "ì", "o": "ò", "u": "ù" }
     },
     "fingering": "traditional"
 }

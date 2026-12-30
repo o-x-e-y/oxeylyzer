@@ -5,8 +5,11 @@
         "main": [
             "j k o . v  b g p s q",
             "i e a m u  d t n l r",
-            "y w x , h  f c * z '"
+            "y w x , h  f c &acc z '"
         ]
+    },
+    "dead": {
+        "acc": { "a": "à", "e": "è", "r": "é", "i": "ì", "o": "ò", "u": "ù" }
     },
     "fingering": "traditional"
 }
