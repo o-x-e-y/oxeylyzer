@@ -12,7 +12,7 @@ use crate::{
     *,
 };
 
-pub(crate) mod mix;
+pub mod mix;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod exclude_wasm {

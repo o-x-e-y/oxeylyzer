@@ -11,6 +11,8 @@ use crate::{
 /// The rule search stores counts as `i32`, and no count is higher than the amount of characters.
 pub(crate) const MAX_CHARS: i64 = 2_000_000_000;
 const MIXED_CHARS: f64 = 1e9;
+/// The highest share a language in a mix can have.
+pub const MAX_SHARE: f64 = 1e6;
 
 impl Data {
     /// Mixes languages, where each number is that language's share of the typed characters. Shares
@@ -27,7 +29,7 @@ impl Data {
     /// ```
     pub fn mix(languages: &[(Data, f64)]) -> Result<Self> {
         for (data, share) in languages {
-            if !share.is_finite() || *share <= 0.0 {
+            if !(*share > 0.0 && *share <= MAX_SHARE) {
                 return Err(OxeylyzerError::InvalidShare(data.name.clone(), *share));
             }
             if data.char_total == 0 {
@@ -151,6 +153,11 @@ fn combine_parts(languages: &[(&Data, &ContextNgrams, f64)]) -> Data {
             add(skipgrams, [ngram[1], ngram[3]], count);
             add(map, ngram, count);
         }
+    }
+
+    // A rare character can be rounded away while it's still part of an n-gram
+    for c in languages.iter().flat_map(|(data, ..)| data.chars.keys()) {
+        result.chars.entry(*c).or_insert(1);
     }
 
     result.contexts = maps;
@@ -498,10 +505,22 @@ mod tests {
     }
 
     #[test]
+    fn every_character_stays_in_a_mix() {
+        let [large, _] = languages();
+        let mut rare = Data::from("ab".repeat(100_000) + "éaébéa");
+        rare.name = "rare".to_string();
+
+        let mix = Data::mix(&[(rare, 1.0), (large, 1e6)]).unwrap();
+
+        assert!(mix.chars.contains_key(&'é'));
+        assert!(mix.char_total <= MAX_CHARS);
+    }
+
+    #[test]
     fn a_mix_needs_shares_and_text() {
         let [large, small] = languages();
 
-        for share in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for share in [0.0, -1.0, 1e308, f64::NAN, f64::INFINITY] {
             let mix = Data::mix(&[(large.clone(), 1.0), (small.clone(), share)]);
             assert!(matches!(mix, Err(OxeylyzerError::InvalidShare(name, _)) if name == "small"));
         }

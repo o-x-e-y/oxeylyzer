@@ -129,8 +129,8 @@ pub enum OxeylyzerError {
         .0.join("' and '"), .0.join("` and `load ")
     )]
     MissingContextNgrams(Vec<String>),
-    /// The share of a language in a mix isn't above 0.
-    #[error("The share of '{0}' has to be a number above 0, not {1}.")]
+    /// The share of a language in a mix is too low or too high.
+    #[error("The share of '{0}' has to be above 0 and at most {max}, not {1}.", max = data::mix::MAX_SHARE)]
     InvalidShare(String, f64),
     /// A language without any characters can't be part of a mix.
     #[error("The data for language '{0}' is empty.")]
