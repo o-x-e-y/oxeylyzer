@@ -961,22 +961,23 @@ impl SwapTable {
         Some((best?, current + best_gain as i64))
     }
 
-    /// Calls the function with the score after each swap that could change anything.
-    pub fn score_swaps(
+    /// All swaps with a higher score than now, with that score.
+    pub fn better_swaps(
         &self,
         arrangement: &mut Arrangement,
         scratch: &mut Scratch,
         swaps: &[PosPair],
-        mut f: impl FnMut(PosPair, i64),
-    ) {
+    ) -> Vec<(i64, PosPair)> {
         self.calculate_gains(arrangement, scratch);
 
+        let mut better = Vec::new();
         for &swap in swaps {
             let (gain, a, b) = self.gain(arrangement, scratch, swap);
-            if self.can_swap(swap, a, b) {
-                f(swap, arrangement.score + gain as i64);
+            if gain > 0.0 && self.can_swap(swap, a, b) {
+                better.push((arrangement.score + gain as i64, swap));
             }
         }
+        better
     }
 
     /// The score after a swap, if it could change anything.

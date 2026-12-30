@@ -653,6 +653,8 @@ impl<'a> State<'a> {
             weighed_key_pairs: search.weighed_key_pairs.clone(),
             pairs_with_key: search.index.pairs_with_char.clone(),
             tracked_pairs: match search.candidates {
+                // Only a few of them ever move then
+                _ if !search.can_change_rules() => 0,
                 Some(_) => search.index.common_amount,
                 None => search.index.pair_amount(),
             },
@@ -771,7 +773,9 @@ impl<'a> State<'a> {
 
     fn try_all_rules(&mut self) {
         if self.candidates.take().is_some() {
-            self.track_all_pairs();
+            if self.search.can_change_rules() {
+                self.track_all_pairs();
+            }
             self.settled = None;
         }
         let has_swaps = self.search.max_swaps.is_some();
@@ -1063,17 +1067,9 @@ impl<'a> State<'a> {
 
         loop {
             let score = self.score();
-            let mut better_swaps = Vec::new();
-            self.table.score_swaps(
-                &mut self.arrangement,
-                &mut self.scratch,
-                swaps,
-                |swap, new_score| {
-                    if new_score > score {
-                        better_swaps.push((new_score, swap));
-                    }
-                },
-            );
+            let mut better_swaps =
+                self.table
+                    .better_swaps(&mut self.arrangement, &mut self.scratch, swaps);
             better_swaps.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
 
             let mut better_swaps = better_swaps.into_iter();
