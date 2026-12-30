@@ -8,8 +8,12 @@ use zip::ZipArchive;
 use crate::ResourceError;
 
 /// Raise this when existing installs should get the language data in `DATA_URL` again.
-const DATA_VERSION: &str = "1.1.0";
+const DATA_VERSION: &str = "1.2.0";
 const VERSION_FILE: &str = ".data-version";
+
+/// The amount of characters in each `english` that was in the data files before it became a mix.
+/// Both were made from the shai corpus.
+const OLD_ENGLISH_TOTALS: [i64; 2] = [449763627, 449763611];
 
 const DATA_URL: &str = "https://github.com/o-x-e-y/oxeylyzer/archive/refs/heads/data-files.zip";
 
@@ -120,11 +124,17 @@ fn update_language_data<R: Read + Seek>(
     Ok(())
 }
 
-/// Whether `old` is the same corpus as `new`, but from before magic keys were supported.
+/// Whether `old` is the same corpus as `new`, but from before magic keys were supported, or the
+/// `english` from before it was a mix.
 fn is_older_version(old: &Path, new: &Path) -> bool {
     let (Ok(old), Ok(new)) = (Data::load(old), Data::load(new)) else {
         return false;
     };
+    let is_old = |data: &Data| OLD_ENGLISH_TOTALS.contains(&data.char_total);
+    if new.name == "english" && is_old(&old) && !is_old(&new) {
+        return true;
+    }
+
     // Counts depend a tiny bit on the number of CPU cores
     let is_same_corpus = (old.char_total - new.char_total).abs() <= new.char_total / 1_000_000;
 
@@ -221,6 +231,37 @@ mod tests {
         assert_eq!(read(&installed, "own"), own);
         assert_eq!(read(&installed, "current"), current);
         assert_eq!(fs::read_dir(&installed).unwrap().count(), 5);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_the_old_english_is_replaced_by_the_mix() {
+        let root = std::env::temp_dir().join(format!("oxeylyzer-english-{}", std::process::id()));
+        let save = |dir: &str, name: &str, char_total: i64| {
+            let data = Data {
+                name: name.to_string(),
+                char_total,
+                ..Data::from("the quick brown fox")
+            };
+            data.save(root.join(dir)).unwrap();
+            root.join(dir).join(name).with_extension("json")
+        };
+
+        let mix = save("new", "english", 1_000_000_000);
+        for total in OLD_ENGLISH_TOTALS {
+            let old = save("installed", "english", total);
+            assert!(is_older_version(&old, &mix));
+            assert!(!is_older_version(&old, &old));
+        }
+        for total in [449763612, 1_000_000_000] {
+            assert!(!is_older_version(
+                &save("installed", "english", total),
+                &mix
+            ));
+        }
+        let [shai, new_shai] = ["installed", "new"].map(|dir| save(dir, "shai", 449763611));
+        assert!(!is_older_version(&shai, &new_shai));
 
         fs::remove_dir_all(root).unwrap();
     }

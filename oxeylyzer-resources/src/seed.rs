@@ -45,7 +45,7 @@ pub fn ensure_config(dirs: &OxeylyzerDirs) -> Result<(), ResourceError> {
 /// pointing into the data root for this installation.
 fn default_config_toml(dirs: &OxeylyzerDirs) -> Result<String, ResourceError> {
     let config = Config {
-        corpus: dirs.language_data_dir().join("shai.json"),
+        corpus: dirs.language_data_dir().join("english.json"),
         layouts: vec![
             dirs.layouts_dir().join("english").join("*.dof"),
             dirs.layouts_dir().join("shai").join("*.dof"),
