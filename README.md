@@ -28,12 +28,12 @@ oxeylyzer --repl   starts the REPL
 
 The GUI provides a visual interface for all the core analyzer features:
 
-- **Analyze** — Select any loaded layout to see a full stats breakdown. The keyboard is displayed with a color-coded heatmap. You can dig into bigram lists (SFBs, dSFBs, skipgrams, etc.) and click any entry to highlight the involved keys. Individual keys can be disabled on the fly to explore how a layout would score without a given key contributing.
+- **Analyze** — Select any loaded layout to see a full stats breakdown, with how much its magic, dead and chiral keys and adaptive swaps are used. The keyboard is displayed with a color-coded heatmap. You can dig into bigram lists (SFBs, dSFBs, skipgrams, etc.) and click any entry to highlight the involved keys. Individual keys can be disabled on the fly to explore how a layout would score without a given key contributing.
 - **Compare** — Pick two layouts side by side and see their stats rendered in a diff-style view so differences jump out immediately.
-- **Generate** — Run the generator from the GUI with a configurable iteration count. Keys can be pinned to lock them in place during generation, which dramatically speeds up the search if you already know your vowel block or other anchors. Results stream in as they're found and can be saved directly.
+- **Generate** — Run the generator from the GUI with a configurable iteration count. Keys can be pinned to lock them in place during generation, which dramatically speeds up the search if you already know your vowel block or other anchors. It can also search for magic rules and adaptive swaps. Results can be saved directly.
 - **Edit** — Inspect and edit the raw DOF JSON for any layout. You can rename layouts, swap keys interactively, or fork a layout under a new name.
-- **Layouts** — Browse all currently loaded layouts at a glance.
-- **Language** — Switch the active language corpus and load new ones.
+- **Layouts** — Browse all currently loaded layouts at a glance, and include those of other languages.
+- **Language** — Switch to another language or to a mix of them, and make data from your own texts with a [corpus config](#making-your-own-language-data).
 - **Config** — Edit all analyzer weights in a form UI. Presets can be saved and loaded so you can quickly switch between different scoring profiles without touching config files.
 
 ### Building the GUI from source
@@ -183,7 +183,7 @@ For example, for Icelandic:
    inherits = ["../provided/default.toml"]
    letters_to_lowercase = "áðéíóúýþæö"
    ```
-3. Run `load icelandic` in the REPL. This makes `static/language_data/icelandic.json` and switches to it.
+3. Run `load icelandic` in the REPL, or load it on the Language screen of the desktop app. This makes `static/language_data/icelandic.json` and switches to it.
 
 After that, `language icelandic` is enough. Layouts are saved separately for each language, use `include` to add those of another one. There already are configs for a lot of languages in `static/corpus_configs/provided/`, and for those you only need the text.
 

@@ -83,6 +83,10 @@ The key that types a character is a function of that character and the one befor
 
 `Oxeylyzer::generate_n_iter(n, basis)` → Rayon parallel iterator. Each task: randomly shuffle unpinned keys → greedy hill-climb via `best_swap_cached` until no improving swap exists (up to 200 swaps). All shared data is `Arc`-wrapped; no locks needed.
 
+### Shared by the REPL and the GUI
+
+Both have to give the same results, and the REPL leads. `Oxeylyzer::prepare` gives the analyzer and `FastLayout` for a layout with any rules, `rule_usage.rs` how much those rules are used, `generate/search.rs` generates from any base layout, and `oxeylyzer-repl/src/languages.rs` loads and mixes languages. The test `everything_is_the_same_as_in_the_repl` in the Tauri crate compares them, for all layouts in a data folder with `OXEYLYZER_PARITY_DATA=<folder>`.
+
 ### Search algorithms (`Engine` trait)
 
 `oxeylyzer-core/src/generate/engine.rs` defines the `Engine` trait: one required method `generate_with_pins`, with default `generate` / `generate_n_iter` / `generate_n_with_pins_iter` (rayon) implementations. The RPIT iterator methods make it **not dyn-compatible** — `oxeylyzer-bench` dispatches via the `AlgorithmKind` enum instead. `Oxeylyzer` itself implements `Engine` (note: its inherent methods shadow the trait methods at call sites; use `Engine::generate(...)` UFCS to hit the trait).
