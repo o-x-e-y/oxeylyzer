@@ -65,8 +65,9 @@ The existing file was made with 16.
 - The rule search refuses layouts with two keys for the same character. The normal scoring isn't
   consistent for those either, on `main` as well: the finger for such a character depends on earlier
   swaps, and climbing can fail a debug assertion. 14 of 816 layouts have one.
-- `data-files` still has the old `shai.json`, so a new install can't analyze magic layouts until it is
-  replaced or `load shai` is used.
+- `data-files` only has the new tables for akl, bokmal, italian, monkeyracer and shai, which is why new
+  installs start with shai. Other languages need `load` for magic layouts, with the text of the corpus.
+  Existing installs keep the files they have, because data is only downloaded once.
 - PR #43 (rounding) isn't included. Magic tables are always exact, normal ones can be one too low.
 
 ## Rule search
