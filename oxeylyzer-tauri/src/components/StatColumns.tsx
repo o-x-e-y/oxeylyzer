@@ -105,6 +105,8 @@ type StatEntry =
       dim?: boolean;
     };
 
+const perFinger = (values: number[]) => values.reduce((a, b) => a + b, 0);
+
 const LEFT: StatEntry[] = [
   { kind: "stat", label: "Sfb", getValue: (s) => pct(s.sfb), getNum: (s) => s.sfb },
   { kind: "stat", label: "Skb", getValue: (s) => pct(s.skb), getNum: (s) => s.skb },
@@ -138,6 +140,19 @@ const LEFT: StatEntry[] = [
     label: "Pinky-Ring",
     getValue: (s) => pct(s.pinky_ring),
     getNum: (s) => s.pinky_ring,
+  },
+  { kind: "sep" },
+  {
+    kind: "stat",
+    label: "Off Home",
+    getValue: (s) => pct(perFinger(s.off_home)),
+    getNum: (s) => perFinger(s.off_home),
+  },
+  {
+    kind: "stat",
+    label: "Bottom Row",
+    getValue: (s) => pct(perFinger(s.bottom_row)),
+    getNum: (s) => perFinger(s.bottom_row),
   },
 ];
 

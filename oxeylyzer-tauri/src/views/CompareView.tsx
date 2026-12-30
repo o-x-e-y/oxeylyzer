@@ -1,6 +1,7 @@
 import { createEffect, createSignal, Show } from "solid-js";
 import LayoutSearch from "../components/LayoutSearch";
 import KeyboardDisplay from "../components/KeyboardDisplay";
+import RuleList from "../components/RuleList";
 import { CompareStatColumns } from "../components/StatColumns";
 import { appStore, dataVersion } from "../store";
 import { analyzeLayout } from "../api";
@@ -62,23 +63,25 @@ export default function CompareView() {
           <div class="flex flex-col gap-6">
             {/* Keyboards */}
             <div class="flex gap-8 items-start">
-              <div class="flex flex-col gap-2 w-96">
+              <div class="flex flex-col gap-2 w-96 shrink-0">
                 <div class="font-mono text-neutral-200">{l1.name}</div>
                 <KeyboardDisplay
                   keys={l1.keys}
                   keyboard={l1.keyboard}
                   shape={l1.shape}
-                  heatmap={appStore.charFrequencies}
+                  heatmap={l1.key_usage}
                 />
+                <RuleList rules={l1.rules} />
               </div>
-              <div class="flex flex-col gap-2 w-96">
+              <div class="flex flex-col gap-2 w-96 shrink-0">
                 <div class="font-mono text-neutral-200">{l2.name}</div>
                 <KeyboardDisplay
                   keys={l2.keys}
                   keyboard={l2.keyboard}
                   shape={l2.shape}
-                  heatmap={appStore.charFrequencies}
+                  heatmap={l2.key_usage}
                 />
+                <RuleList rules={l2.rules} />
               </div>
             </div>
 

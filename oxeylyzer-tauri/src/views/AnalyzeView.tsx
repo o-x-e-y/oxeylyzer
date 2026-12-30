@@ -1,10 +1,17 @@
-import { batch, createEffect, createSignal, For, on, Show, untrack } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, on, Show, untrack } from "solid-js";
 import KeyboardDisplay from "../components/KeyboardDisplay";
 import BigramList from "../components/BigramList";
 import LayoutSearch from "../components/LayoutSearch";
 import FingerStats from "../components/FingerStats";
+import RuleList from "../components/RuleList";
 import { AnalyzeStatColumns } from "../components/StatColumns";
-import { NGRAM_TABS, type Layout, type BigramEntry, type LayoutStats } from "../types";
+import {
+  NGRAM_TABS,
+  type Layout,
+  type BigramEntry,
+  type LayoutStats,
+  type RuleUsage,
+} from "../types";
 import { appStore, dataVersion, heatScheme, setHeatScheme, type HeatScheme } from "../store";
 import { heatStyleFor } from "../heat";
 import Dropdown from "../components/Dropdown";
@@ -24,6 +31,8 @@ export default function AnalyzeView(props: Props) {
   const [keys, setKeys] = createSignal("");
   // Disabled positions move with their keys when keys are swapped.
   const [disabled, setDisabled] = createSignal<Set<number>>(new Set());
+  const [keyUsage, setKeyUsage] = createSignal<number[]>([]);
+  const [rules, setRules] = createSignal<RuleUsage | null>(null);
   const [stats, setStats] = createSignal<LayoutStats | null>(null);
   const [previousStats, setPreviousStats] = createSignal<LayoutStats | null>(null);
 
@@ -63,6 +72,13 @@ export default function AnalyzeView(props: Props) {
     }
   }
 
+  function setAnalysis(l: Layout) {
+    setKeys(l.keys);
+    setKeyUsage(l.key_usage);
+    setRules(l.rules);
+    setStats(l.stats);
+  }
+
   /** Shows a saved layout, dropping swaps and disabled keys. */
   function show(name: string) {
     const s = nextSeq();
@@ -71,9 +87,8 @@ export default function AnalyzeView(props: Props) {
       applyIfCurrent(s, () => {
         batch(() => {
           setBase(l);
-          setKeys(l.keys);
+          setAnalysis(l);
           setDisabled(new Set<number>());
-          setStats(l.stats);
           setPreviousStats(null);
           setSaveMsg(null);
         });
@@ -99,7 +114,7 @@ export default function AnalyzeView(props: Props) {
       applyIfCurrent(s, () =>
         batch(() => {
           setBase(fresh);
-          setStats(result.stats);
+          setAnalysis(result);
           setPreviousStats(fromRefresh ? null : before);
         }),
       );
@@ -123,7 +138,9 @@ export default function AnalyzeView(props: Props) {
   // Modified arrangements pass their keys/disabled positions so the lists
   // describe what's on screen, not the original saved layout.
   let ngramSeq = 0;
+  const fetched = createMemo(() => Math.max(50, count()));
   createEffect(() => {
+    const amount = fetched();
     const b = base();
     const tab = activeTab();
     const k = keys();
@@ -136,8 +153,8 @@ export default function AnalyzeView(props: Props) {
     const disabledArg = d.length > 0 ? d : undefined;
     const request =
       tab.kind === "bigram"
-        ? getBigrams(b.name, tab.id, 50, customKeys, disabledArg)
-        : getTrigrams(b.name, tab.id, 50, customKeys, disabledArg).then((entries) =>
+        ? getBigrams(b.name, tab.id, amount, customKeys, disabledArg)
+        : getTrigrams(b.name, tab.id, amount, customKeys, disabledArg).then((entries) =>
             entries.map((e) => ({ bigram: e.trigram, percent: e.percent })),
           );
     request
@@ -148,11 +165,14 @@ export default function AnalyzeView(props: Props) {
   function handleSwap(fromIdx: number, toIdx: number) {
     const arr = Array.from(keys());
     [arr[fromIdx], arr[toIdx]] = [arr[toIdx], arr[fromIdx]];
+    const usage = [...keyUsage()];
+    [usage[fromIdx], usage[toIdx]] = [usage[toIdx], usage[fromIdx]];
     const prev = disabled();
     const moved = new Set<number>();
     for (const idx of prev) moved.add(idx === fromIdx ? toIdx : idx === toIdx ? fromIdx : idx);
     batch(() => {
       setKeys(arr.join(""));
+      setKeyUsage(usage);
       setDisabled(moved);
     });
     analyzeCurrent();
@@ -173,10 +193,9 @@ export default function AnalyzeView(props: Props) {
 
   async function handleSaveAs() {
     const b = base();
-    const name = saveName().trim();
-    if (!b || !name) return;
+    if (!b) return;
     try {
-      const saved = await saveCustomLayout(b.name, keys(), name);
+      const saved = await saveCustomLayout(b.name, keys(), saveName());
       setSaveName("");
       await show(saved.name);
       setSaveMsg({ text: `Saved as "${saved.name}".`, ok: true });
@@ -209,18 +228,17 @@ export default function AnalyzeView(props: Props) {
             ↩ Reset
           </button>
           <input
-            class="bg-neutral-800 border border-neutral-600 text-neutral-100 font-mono text-xs px-2 py-0.5 w-32"
-            placeholder="save as…"
+            class="bg-neutral-800 border border-neutral-600 text-neutral-100 font-mono text-xs px-2 py-0.5 w-36"
+            placeholder="name (optional)"
             value={saveName()}
             onInput={(e) => setSaveName(e.currentTarget.value)}
-            onKeyDown={(e) => e.key === "Enter" && saveName().trim() && handleSaveAs()}
+            onKeyDown={(e) => e.key === "Enter" && handleSaveAs()}
           />
           <button
-            class="border border-neutral-600 text-xs font-mono px-2 py-0.5 hover:bg-neutral-700 disabled:opacity-40"
-            disabled={!saveName().trim()}
+            class="border border-neutral-600 text-xs font-mono px-2 py-0.5 hover:bg-neutral-700"
             onClick={handleSaveAs}
           >
-            Save
+            Save as new
           </button>
         </Show>
         <Show when={saveMsg()}>
@@ -265,7 +283,7 @@ export default function AnalyzeView(props: Props) {
                 keys={keys()}
                 keyboard={b().keyboard}
                 shape={b().shape}
-                heatmap={appStore.charFrequencies}
+                heatmap={keyUsage()}
                 highlight={highlightedKeys().length > 0 ? highlightedKeys() : undefined}
                 draggable={true}
                 onSwap={handleSwap}
@@ -284,6 +302,8 @@ export default function AnalyzeView(props: Props) {
                 <span class="ml-1.5">{maxFreq().toFixed(1)}%</span>
               </div>
             </div>
+
+            <Show when={rules()}>{(r) => <RuleList rules={r()} />}</Show>
 
             {/* ── Stat columns + finger load ───────────────────── */}
             <Show when={stats()}>
@@ -317,11 +337,10 @@ export default function AnalyzeView(props: Props) {
                     class="bg-neutral-800 border border-neutral-600 text-sm px-2 py-1 w-16 text-right"
                     value={count()}
                     min={1}
-                    max={50}
                     onInput={(e) => {
                       // Leave an empty or partial field alone while typing; blur restores it.
                       const n = parseInt(e.currentTarget.value);
-                      if (n >= 1) setCount(Math.min(n, 50));
+                      if (n >= 1) setCount(n);
                     }}
                     onBlur={(e) => (e.currentTarget.value = String(count()))}
                   />
@@ -331,6 +350,7 @@ export default function AnalyzeView(props: Props) {
                 <BigramList
                   entries={displayBigrams()}
                   columns={2}
+                  bothWays={activeTab().kind === "bigram"}
                   unit={activeTabId() === "fspeed" || activeTabId() === "stretches" ? "" : "%"}
                   onHoverBigram={(chars) => setHighlightedKeys(chars)}
                   onLeave={() => setHighlightedKeys([])}

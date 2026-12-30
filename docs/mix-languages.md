@@ -61,6 +61,7 @@ before. Those are recognized by their number of characters.
 ## Releasing new data
 
 `DATA_COMMIT` in `download.rs` is the commit with the data that a version uses, so new data doesn't change
-what older versions download. Installs update when it changes. Push that commit to `data-files` before the
-release: until it's online new installs don't work, and existing ones keep their data and try again at the
-next start. Versions 0.3.0 and 0.3.1 always download the newest commit on the branch.
+what older versions download. Installs update when it changes. Push that commit to a branch of its own before
+the release: until it's online new installs don't work, and existing ones keep their data and try again at
+the next start. Don't push it to `data-files`. Versions 0.3.0 to 0.3.2 always download the newest commit
+there, and can't use layouts with dead keys.

@@ -24,6 +24,7 @@ pub mod generate;
 /// Layout representation and evaluation.
 pub mod layout;
 pub mod magic;
+pub mod rule_usage;
 /// Trigram pattern analysis.
 pub mod trigram_patterns;
 /// Miscellaneous utility functions.
@@ -141,6 +142,9 @@ pub enum OxeylyzerError {
     /// A layout has multiple keys for the same character, which the rule search doesn't support.
     #[error("Searching for magic rules needs a layout with only one key for '{0}'.")]
     RepeatedKey(char),
+    /// The layout has no magic key to search rules for.
+    #[error("This layout has no magic key to search rules for. Add one to its .dof as `&name`.")]
+    NoMagicKeys,
     /// The data of these languages is too old to analyze magic keys with.
     #[error(
         "The data for language '{}' doesn't contain what is needed to analyze magic keys, \

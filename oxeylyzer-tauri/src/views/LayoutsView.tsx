@@ -1,8 +1,8 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Show } from "solid-js";
 import KeyboardDisplay from "../components/KeyboardDisplay";
 import Dropdown from "../components/Dropdown";
 import { appStore, refreshStore } from "../store";
-import { setLanguage, deleteLayout } from "../api";
+import { setLanguage, deleteLayout, includeLayouts, listLayoutLanguages, reload } from "../api";
 
 type Props = {
   onAnalyze?: (_layoutName: string) => void;
@@ -35,9 +35,17 @@ export default function LayoutsView(props: Props) {
   const [expandedLayout, setExpandedLayout] = createSignal<string | null>(null);
   const [changingLanguage, setChangingLanguage] = createSignal(false);
   const [languageError, setLanguageError] = createSignal("");
-  const [pendingLang, setPendingLang] = createSignal(appStore.currentLanguage || "english");
+  const [pendingLang, setPendingLang] = createSignal("english");
   // Follow switches made from the Language view.
-  createEffect(() => setPendingLang(appStore.currentLanguage));
+  const currentName = createMemo(() => appStore.language.languages[0]?.[0] ?? "english");
+  createEffect(() => setPendingLang(currentName()));
+  const [layoutLanguages] = createResource(listLayoutLanguages);
+  const included = () => appStore.language.included;
+  const notIncluded = () =>
+    (layoutLanguages() ?? []).filter(
+      (l) => !included().includes(l) && l !== appStore.language.languages[0]?.[0],
+    );
+  const [showSkipped, setShowSkipped] = createSignal(false);
   const [confirmDelete, setConfirmDelete] = createSignal<string | null>(null);
   const [deleteError, setDeleteError] = createSignal("");
 
@@ -92,11 +100,11 @@ export default function LayoutsView(props: Props) {
     setExpandedLayout((prev) => (prev === name ? null : name));
   };
 
-  async function handleSetLanguage() {
+  async function change(work: () => Promise<unknown>) {
     setChangingLanguage(true);
     setLanguageError("");
     try {
-      await setLanguage(pendingLang());
+      await work();
       await refreshStore();
     } catch (e) {
       setLanguageError(String(e));
@@ -123,13 +131,49 @@ export default function LayoutsView(props: Props) {
             <button
               class="border border-neutral-600 font-mono text-sm px-2 py-1 hover:bg-neutral-700 disabled:opacity-40"
               disabled={changingLanguage()}
-              onClick={handleSetLanguage}
+              onClick={() => change(() => setLanguage([[pendingLang(), 1]]))}
             >
               {changingLanguage() ? "…" : "Set"}
             </button>
-            <span class="text-xs text-neutral-500">current: {appStore.currentLanguage}</span>
+            <span class="text-xs text-neutral-500">current: {appStore.language.description}</span>
           </div>
         </div>
+
+        {/* Layouts of other languages */}
+        <div class="flex flex-col gap-1">
+          <label class="text-xs text-neutral-400 font-mono uppercase tracking-widest">
+            Also show layouts for
+          </label>
+          <div class="flex gap-1 items-center flex-wrap">
+            <Dropdown
+              value=""
+              onChange={(lang) => lang && change(() => includeLayouts([...included(), lang]))}
+            >
+              <option value="">add a language…</option>
+              <For each={notIncluded()}>{(lang) => <option value={lang}>{lang}</option>}</For>
+            </Dropdown>
+            <For each={included()}>
+              {(lang) => (
+                <button
+                  class="border border-neutral-600 font-mono text-xs px-2 py-1 hover:bg-neutral-700"
+                  title="Stop showing these"
+                  onClick={() => change(() => includeLayouts(included().filter((l) => l !== lang)))}
+                >
+                  {lang} ✕
+                </button>
+              )}
+            </For>
+          </div>
+        </div>
+
+        <button
+          class="border border-neutral-600 font-mono text-sm px-2 py-1 hover:bg-neutral-700 disabled:opacity-40"
+          disabled={changingLanguage()}
+          title="Read config.toml and all layouts again"
+          onClick={() => change(reload)}
+        >
+          Reload
+        </button>
 
         {/* Board type filter */}
         <div class="flex flex-col gap-1">
@@ -194,6 +238,33 @@ export default function LayoutsView(props: Props) {
       </Show>
       <Show when={languageError()}>
         <div class="text-red-400 text-xs font-mono">{languageError()}</div>
+      </Show>
+
+      <Show when={appStore.skipped.length > 0}>
+        <div class="border border-neutral-700 px-3 py-2 text-xs font-mono text-neutral-400">
+          <button class="hover:text-neutral-200" onClick={() => setShowSkipped((v) => !v)}>
+            {showSkipped() ? "▲" : "▼"} {appStore.skipped.length}{" "}
+            {appStore.skipped.length === 1 ? "layout" : "layouts"} can't be loaded or analyzed
+          </button>
+          <Show when={showSkipped()}>
+            <For each={appStore.skipped}>
+              {(s) => (
+                <div class="mt-1 break-words">
+                  <span class="text-neutral-200">{s.name}</span>: {s.error}
+                  <Show when={s.is_loaded}>
+                    <button
+                      class="ml-2 border border-neutral-700 px-1.5 text-neutral-500 hover:bg-neutral-700 hover:text-red-400"
+                      onClick={() => handleDelete(s.name)}
+                      onMouseLeave={() => setConfirmDelete(null)}
+                    >
+                      {confirmDelete() === s.name ? "really delete?" : "Delete"}
+                    </button>
+                  </Show>
+                </div>
+              )}
+            </For>
+          </Show>
+        </div>
       </Show>
 
       {/* Layout list */}
@@ -268,7 +339,7 @@ export default function LayoutsView(props: Props) {
                     keys={layout.keys}
                     keyboard={layout.keyboard}
                     shape={layout.shape}
-                    heatmap={appStore.charFrequencies}
+                    heatmap={layout.key_usage}
                   />
                   <div class="mt-2 flex gap-4 text-xs font-mono text-neutral-400">
                     <span>inrolls: {layout.stats.inrolls.toFixed(1)}%</span>

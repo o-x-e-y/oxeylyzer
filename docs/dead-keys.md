@@ -35,8 +35,8 @@ the README of [libdof](https://github.com/o-x-e-y/libdof) for the format.
   than one with a dead key for it.
 - `generate` keeps the rules. Dead keys together with `-r`, `-s` or a letter that is on the layout twice
   aren't supported yet and give an error.
-- The desktop app analyzes and generates with the rules too, but doesn't show them. If the language data
-  is too old for that, it leaves them out.
+- The desktop app does all of this in the same way. Layouts that can't be analyzed because the language
+  data is too old are left out of the list, with the reason above it.
 - Layouts with `*` and corpus rules with `*` work the same as before.
 
 ## Analysis

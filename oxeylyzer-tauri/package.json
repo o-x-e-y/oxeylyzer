@@ -15,7 +15,7 @@
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
     "@thisbeyond/solid-dnd": "^0.7.5",
-    "libdof": "^0.25.0",
+    "libdof": "^0.27.0",
     "solid-js": "^1.9.3"
   },
   "devDependencies": {

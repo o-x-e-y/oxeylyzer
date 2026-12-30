@@ -5,7 +5,9 @@ use std::{
 };
 
 use itertools::Itertools;
-use oxeylyzer_core::{OxeylyzerResultExt, SHIFT_CHAR, corpus_cleaner::CorpusCleaner};
+use oxeylyzer_core::{
+    OxeylyzerError, OxeylyzerResultExt, SHIFT_CHAR, corpus_cleaner::CorpusCleaner, data::Data,
+};
 use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, serde_conv};
 
@@ -149,6 +151,20 @@ impl CorpusConfig {
 
     pub fn sources(&self) -> &[PathBuf] {
         &self.sources
+    }
+
+    /// Processes the texts of this config into data for a language.
+    pub fn make_data(self, language: &str, raw: bool) -> Result<Data, ReplError> {
+        let sources = self.sources.clone();
+        let cleaner = match raw {
+            true => CorpusCleaner::raw(),
+            false => self.into(),
+        };
+
+        match Data::from_paths(&sources, language, &cleaner)? {
+            data if data.char_total == 0 => Err(OxeylyzerError::EmptyData(language.into()).into()),
+            data => Ok(data),
+        }
     }
 
     pub fn new_cleaner<P: AsRef<Path>>(path: P) -> CorpusCleaner {

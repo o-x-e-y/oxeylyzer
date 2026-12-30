@@ -7,6 +7,8 @@ type Props = {
   columns?: 1 | 2;
   /** Suffix after each value; fspeed and stretch lists are weighted scores, not percentages. */
   unit?: string;
+  /** The numbers are for the keys in both orders */
+  bothWays?: boolean;
   onHoverBigram?: (_chars: string[]) => void;
   onLeave?: () => void;
 };
@@ -26,7 +28,7 @@ function Entry(props: {
       onMouseLeave={props.onMouseLeave}
     >
       <span class="text-neutral-500 w-5 text-right shrink-0">{props.n}.</span>
-      <span class="w-8 shrink-0">{props.bigram}</span>
+      <span class="w-12 shrink-0">{props.bigram}</span>
       <span>
         {props.percent.toFixed(3)}
         {props.unit}
@@ -47,7 +49,11 @@ export default function BigramList(props: Props) {
   const renderEntry = (entry: BigramEntry, n: number) => (
     <Entry
       n={n}
-      bigram={entry.bigram}
+      bigram={
+        props.bothWays
+          ? `${entry.bigram}/${Array.from(entry.bigram).reverse().join("")}`
+          : entry.bigram
+      }
       percent={entry.percent}
       unit={props.unit ?? "%"}
       onMouseEnter={() => handleEnter(entry.bigram)}
