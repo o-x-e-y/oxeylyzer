@@ -39,6 +39,10 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
+          if git diff --quiet; then
+            echo "already up to date"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "update the nix package to ${TAG#oxeylyzer-v}" nix/package.nix

@@ -111,7 +111,13 @@ jobs:
           $children | Format-Table Name, CommandLine
           if ($repl.HasExited) { throw 'the REPL exited' }
           if ($children.Name -notcontains 'conhost.exe') { throw 'the REPL has no console' }
-          Stop-Process $repl
+
+          # After an error it also waits for input, but then the exit code is 1
+          $null = $repl.Handle
+          $shell = New-Object -ComObject WScript.Shell
+          $shell.SendKeys('quit{ENTER}')
+          if (-not $repl.WaitForExit(10000)) { throw 'the REPL did not quit' }
+          if ($repl.ExitCode -ne 0) { throw "the REPL failed with exit code $($repl.ExitCode)" }
 
       - uses: actions/upload-artifact@v7
         with:
@@ -144,6 +150,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(jq -r .version oxeylyzer-tauri/src-tauri/tauri.conf.json)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but the version is $version"
+            exit 1
+          fi
           find installers -type f -print0 | xargs -0 gh release create "oxeylyzer-v$version" \
             --draft \
             --target "$GITHUB_SHA" \
