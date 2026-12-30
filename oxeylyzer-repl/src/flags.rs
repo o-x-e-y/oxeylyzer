@@ -84,9 +84,13 @@ xflags::xflags! {
             required name: String
             optional -c, --count count: usize
             }
-        /// Set a language to be used for analysis. Tries to load corpus when not present.
+        /// Set a language to be used for analysis, or a mix with a share for each language:
+        /// language italian:70 english:30 -> 70% of the characters are italian, 30% english
+        /// Shares don't have to add up to 100.
         cmd language l lang {
-            optional language: PathBuf
+            repeated languages: String
+            /// Save the mix as a new language with this name, and switch to that.
+            optional --save name: String
         }
         /// Include layouts stored under a different language
         cmd include {

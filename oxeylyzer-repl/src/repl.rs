@@ -76,6 +76,18 @@ pub enum ReplError {
     MissingLanguageFlag,
     #[error("Could not serialize layout:\n{}\n", .0.formatted_string())]
     CouldNotSerializeLayout(Box<FastLayout>),
+    #[error("'{0}' needs a share when mixing languages, like `{0}:50`")]
+    MissingShare(String),
+    #[error("The share in '{0}' has to be a number above 0")]
+    InvalidShare(String),
+    #[error("'{0}' is in the mix more than once")]
+    RepeatedLanguage(String),
+    #[error("`--save` is for mixes, so it needs more than one language")]
+    NoMixToSave,
+    #[error("Can't save the mix as '{0}', because that is one of the languages in it")]
+    MixReplacesLanguage(String),
+    #[error("'{0}' can't be used as the name of a language, because it has a ':' in it")]
+    InvalidLanguageName(String),
     #[error("Could not find corpus config for corpus '{0}'")]
     CouldNotFindCorpusConfig(String),
     #[error(
@@ -161,7 +173,8 @@ impl ReplResponse {
 }
 
 pub struct Repl {
-    language: String,
+    /// With their shares. Layouts are saved in the folder of the first one.
+    languages: Vec<(String, f64)>,
     layout_gen: Arc<Oxeylyzer>,
     saved: HashMap<String, Layout>,
     temp_generated: Vec<Layout>,
@@ -206,7 +219,7 @@ impl Repl {
 
         Ok(Self {
             saved,
-            language,
+            languages: vec![(language, 1.0)],
             layout_gen: Arc::new(layout_gen),
             temp_generated: Vec::new(),
             temp_command_layouts: HashMap::new(),
@@ -559,9 +572,12 @@ impl Repl {
         let path = self
             .dirs
             .layouts_dir()
-            .join(&self.language)
+            .join(&self.languages[0].0)
             .join(name_path)
             .with_extension("dof");
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).path_context(folder)?;
+        }
 
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -605,7 +621,7 @@ impl Repl {
         let path = self
             .dirs
             .layouts_dir()
-            .join(&self.language)
+            .join(&self.languages[0].0)
             .join(&name_path)
             .with_extension("dof");
         if path.exists() {
@@ -872,26 +888,56 @@ impl Repl {
         Ok(ReplResponse::no_layout(buf))
     }
 
-    pub fn language<P: AsRef<Path>>(&mut self, language: Option<P>) -> Result<ReplResponse> {
-        let language = match language {
-            Some(l) => l,
-            None => {
-                println!("Current language: {}", self.language);
-                return Ok(ReplResponse::Nothing);
-            }
-        };
+    pub fn language(&mut self, languages: &[String], save: Option<String>) -> Result<ReplResponse> {
+        if languages.is_empty() && save.is_none() {
+            println!("Current language: {}", describe_languages(&self.languages));
+            return Ok(ReplResponse::Nothing);
+        }
 
-        let language = language.as_ref().display().to_string();
-        match self.reset_with_language(&language) {
+        match self.set_languages(languages, save) {
             Ok(_) => println!(
                 "Set language to {}. Sfr: {:.2}%",
-                language,
+                describe_languages(&self.languages),
                 self.sfr_freq() * 100.0
             ),
             Err(e) => println!("Failed to set language: {}", e),
         }
 
         Ok(ReplResponse::Nothing)
+    }
+
+    fn set_languages(&mut self, languages: &[String], save: Option<String>) -> Result<()> {
+        let languages = parse_languages(languages)?;
+        let Some(name) = save else {
+            return self.reset_with_languages(languages);
+        };
+
+        if languages.len() < 2 {
+            return Err(ReplError::NoMixToSave);
+        }
+        if languages.iter().any(|(language, _)| *language == name) {
+            return Err(ReplError::MixReplacesLanguage(name));
+        }
+        if name.contains(':') {
+            return Err(ReplError::InvalidLanguageName(name));
+        }
+
+        let folder = self.dirs.data_dir().join(&self.language_data);
+        let mix = Data {
+            name: name.clone(),
+            ..load_languages(&folder, &languages)?
+        };
+        mix.save(folder)?;
+        println!("Saved {} as {name}", describe_languages(&languages));
+        if !mix.missing_context.is_empty() {
+            println!(
+                "It can't be used for magic, adaptive and chiral keys, because these languages have \
+                no data for them: {}",
+                mix.missing_context.join(", ")
+            );
+        }
+
+        self.reset_with_languages(vec![(name, 1.0)])
     }
 
     pub fn include<P: AsRef<Path>>(&mut self, languages: &[P]) -> Result<ReplResponse> {
@@ -1048,7 +1094,7 @@ impl Repl {
                 println!("loading data for {language}...");
 
                 self.load_one_with_cleaner(&language, cleaner, &sources)?;
-                self.language(Some(language))?;
+                self.language(&[language], None)?;
             }
         };
 
@@ -1115,7 +1161,7 @@ impl Repl {
         Ok(ReplResponse::no_layout(buf))
     }
 
-    fn reset_with_language(&mut self, language: &str) -> Result<()> {
+    fn reset_with_languages(&mut self, languages: Vec<(String, f64)>) -> Result<()> {
         let config = Config::with_loaded_weights(self.dirs.config_file())?;
         let corpus_configs = config.corpus_configs.clone();
         let language_data = config
@@ -1123,14 +1169,7 @@ impl Repl {
             .parent()
             .ok_or_else(|| ReplError::FailedToGetCorpusPath(config.corpus.clone()))?
             .to_path_buf();
-        let corpus_path = self
-            .dirs
-            .data_dir()
-            .join(&language_data)
-            .join(language)
-            .with_extension("json");
-
-        let data = Data::load(corpus_path)?;
+        let data = load_languages(&self.dirs.data_dir().join(&language_data), &languages)?;
 
         let saved = config
             .layouts
@@ -1149,7 +1188,7 @@ impl Repl {
         self.language_data = language_data;
         self.corpus_configs = corpus_configs;
         self.layout_gen = Arc::new(generator);
-        self.language = language.to_string();
+        self.languages = languages;
         self.saved = saved;
         self.temp_generated
             .iter_mut()
@@ -1279,10 +1318,70 @@ impl Repl {
     }
 
     pub fn reload(&mut self) -> Result<ReplResponse> {
-        self.reset_with_language(&self.language.clone())?;
+        self.reset_with_languages(self.languages.clone())?;
 
         Ok(ReplResponse::Nothing)
     }
+}
+
+/// Languages with their share, like `italian:70`. Only a language on its own can go without one.
+fn parse_languages(languages: &[String]) -> Result<Vec<(String, f64)>> {
+    if let [language] = languages
+        && !language.contains(':')
+    {
+        return Ok(vec![(language.clone(), 1.0)]);
+    }
+
+    let languages = languages
+        .iter()
+        .map(|language| {
+            let (name, share) = language
+                .rsplit_once(':')
+                .ok_or_else(|| ReplError::MissingShare(language.clone()))?;
+            match share.parse::<f64>() {
+                Ok(share) if share > 0.0 && share.is_finite() => Ok((name.to_string(), share)),
+                _ => Err(ReplError::InvalidShare(language.clone())),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    match languages.iter().map(|(name, _)| name).duplicates().next() {
+        Some(name) => Err(ReplError::RepeatedLanguage(name.clone())),
+        None => Ok(languages),
+    }
+}
+
+fn load_languages(folder: &Path, languages: &[(String, f64)]) -> Result<Data> {
+    let load = |language: &String| Data::load(folder.join(language).with_extension("json"));
+
+    if let [(language, _)] = languages {
+        return Ok(load(language)?);
+    }
+
+    let languages = languages
+        .iter()
+        .map(|(language, share)| {
+            let data = Data {
+                name: language.clone(),
+                ..load(language)?
+            };
+            Ok((data, *share))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(Data::mix(&languages)?)
+}
+
+fn describe_languages(languages: &[(String, f64)]) -> String {
+    if let [(language, _)] = languages {
+        return language.clone();
+    }
+
+    let total = languages.iter().map(|(_, share)| share).sum::<f64>();
+    languages
+        .iter()
+        .map(|(language, share)| format!("{language} ({:.1}%)", share / total * 100.0))
+        .join(", ")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1399,6 +1498,75 @@ mod tests {
             repl.generate(Some("gust"), Some(1), None, Some(10), None),
             Err(ReplError::NoMagicKeys)
         ));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn languages_can_be_mixed() {
+        let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oxeylyzer-core/static");
+        let root = std::env::temp_dir().join(format!("oxeylyzer-repl-mix-{}", std::process::id()));
+        let data_dir = root.join("static/language_data");
+        for (name, text) in [
+            ("italian", "ciao mondo"),
+            ("english", "hello"),
+            ("c", "ccc"),
+        ] {
+            let data = Data {
+                name: name.to_string(),
+                ..text.replace(' ', "␣").as_str().into()
+            };
+            data.save(&data_dir).unwrap();
+        }
+        let config = Config {
+            corpus: "static/language_data/english.json".into(),
+            layouts: vec![core.join("layouts/gust.dof")],
+            ..Default::default()
+        };
+        std::fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+        let mut repl = Repl::new(OxeylyzerDirs::with_override(root.clone())).unwrap();
+        let to_strings = |languages: &[&str]| languages.iter().map(|l| l.to_string()).collect_vec();
+        let usage = |repl: &Repl, c| {
+            let data = &repl.layout_gen.data;
+            data.get_char(c) as f64 / data.char_total as f64
+        };
+
+        repl.set_languages(&to_strings(&["italian:10", "english:45"]), None)
+            .unwrap();
+        assert_eq!(
+            describe_languages(&repl.languages),
+            "italian (18.2%), english (81.8%)"
+        );
+        // A fifth of "hello", and none of the italian text
+        let h = usage(&repl, 'h');
+        assert!((h - 45.0 / 55.0 / 5.0).abs() < 1e-6, "{h}");
+
+        repl.reload().unwrap();
+        assert_eq!(usage(&repl, 'h'), h);
+        repl.save("gust", Some("mixed".into())).unwrap();
+        assert!(root.join("static/layouts/italian/mixed.dof").exists());
+
+        for (languages, save) in [
+            (&["italian", "english:1"][..], None),
+            (&["italian:0", "english:1"], None),
+            (&["italian:a", "english:1"], None),
+            (&["english:1", "english:2"], None),
+            (&["english:1", "missing:2"], None),
+            (&["english"], Some("copy")),
+            (&["italian:1", "english:1"], Some("english")),
+            (&["italian:1", "english:1"], Some("a:b")),
+        ] {
+            let result = repl.set_languages(&to_strings(languages), save.map(String::from));
+            assert!(result.is_err(), "{languages:?} {save:?}");
+            assert_eq!(usage(&repl, 'h'), h);
+        }
+
+        let mix = to_strings(&["english:1", "c:1"]);
+        repl.set_languages(&mix, Some("saved".into())).unwrap();
+        assert_eq!(repl.languages, [("saved".to_string(), 1.0)]);
+        assert_eq!(repl.layout_gen.language, "saved");
+        assert!((usage(&repl, 'c') - 0.5).abs() < 1e-6);
+        assert!(repl.layout_gen.supports_rules());
 
         std::fs::remove_dir_all(root).unwrap();
     }
