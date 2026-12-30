@@ -182,6 +182,8 @@ impl TryFrom<Dof> for Layout {
                     .zip(MAGIC_CHARS)
                     .find(|(key, _)| key.label == *label)
                     .map_or(REPLACEMENT_CHAR, |(_, c)| c),
+                // There is no layer below the main one, and corpora use `*` for the accent key
+                Key::Transparent => '*',
                 _ => REPLACEMENT_CHAR,
             })
             .collect::<Vec<_>>();
@@ -376,5 +378,30 @@ impl std::fmt::Display for Layout {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_star_on_the_main_layer_is_the_accent_key() {
+        let dof = r#"{
+            "name": "accents",
+            "board": "ortho",
+            "layers": { "main": [
+                "' p d g v  . f o u q",
+                "r n t s y  , l a e i",
+                "z b k c w  m h ~ * j"
+            ] },
+            "fingering": "traditional"
+        }"#;
+        let layout = serde_json::from_str::<Layout>(dof).unwrap();
+        assert_eq!(layout.keys[27..], [REPLACEMENT_CHAR, '*', 'j']);
+
+        let saved = serde_json::to_string(&Dof::from(layout.clone())).unwrap();
+        let loaded = serde_json::from_str::<Layout>(&saved).unwrap();
+        assert_eq!(loaded.keys, layout.keys);
     }
 }
