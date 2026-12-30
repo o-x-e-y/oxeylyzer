@@ -137,6 +137,8 @@ pub struct TrigramStats {
 pub struct LayoutStats {
     /// Total same-finger bigram penalty.
     pub sfb: f64,
+    /// How often the same key is pressed twice in a row.
+    pub skb: f64,
     /// Disjoint same-finger bigram penalty (distance 1).
     pub dsfb: f64,
     /// Disjoint same-finger bigram penalty (distance 2).
@@ -556,6 +558,9 @@ where {
     /// ```
     pub fn get_layout_stats(&self, layout: &FastLayout) -> LayoutStats {
         let sfb = self.bigram_percent(layout, self.data.bigrams(), self.data.bigram_total);
+        let same_key_bigrams = layout.keys.iter().unique();
+        let same_key_bigrams = same_key_bigrams.map(|&c| self.data.get_bigram_u([c, c]));
+        let skb = same_key_bigrams.sum::<i64>() as f64 / self.data.bigram_total as f64 * 100.0;
         let dsfb = self.bigram_percent(layout, self.data.skipgrams(), self.data.skipgram_total);
         let dsfb2 = self.bigram_percent(layout, self.data.skipgrams2(), self.data.skipgram2_total);
         let dsfb3 = self.bigram_percent(layout, self.data.skipgrams3(), self.data.skipgram3_total);
@@ -596,6 +601,7 @@ where {
 
         LayoutStats {
             sfb,
+            skb,
             dsfb,
             dsfb2,
             dsfb3,
@@ -952,11 +958,14 @@ where {
 
     fn finger_usage(&self, layout: &FastLayout, finger: Finger) -> i64 {
         let usage = &layout.usage_indices;
+        let skb_distance = self.weights.skb_distances[finger as usize];
         let positions = usage.get(finger).iter();
         positions
             .map(|&i| {
+                let c = layout.keys[i];
                 let cost = self.weights.press_cost(usage, finger as usize, i);
-                cost * self.data.get_char_u(layout.keys[i])
+                cost * self.data.get_char_u(c)
+                    + skb_distance * self.data.get_same_key_weighted_bigram_u(c)
             })
             .sum()
     }
@@ -1537,6 +1546,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn same_key_bigrams_cost_as_much_as_a_distance_of_1() {
+        let base = PathBuf::from(concat!(std::env!("CARGO_MANIFEST_DIR"), "/.."));
+        let mut config = Config::with_loaded_weights(base.join("config.toml")).unwrap();
+        config.weights.skbs = 0.0;
+        let data = Data::load(base.join(&config.corpus)).unwrap();
+        let without = Oxeylyzer::new(data, config);
+
+        let weights = &GEN.config_weights;
+        assert_eq!(weights.skbs, weights.sfbs);
+        let ratio = weights.sfs / weights.sfbs;
+        let cost = |c: u8| {
+            let i = c as usize * GEN.data.len() + c as usize;
+            let [b, s, s2, s3] = GEN.data.pair_counts(i).map(|count| count as f64);
+            let count = b + s * ratio + s2 * ratio.powi(2) + s3 * ratio.powi(3);
+            count * weights.sfbs * 100.0
+        };
+
+        let added = |layout: &FastLayout| (GEN.score(layout) - without.score(layout)) as f64;
+        let [f, a] = ['f', 'a'].map(|c| GEN.mapping.get_u(c));
+        let position = |c: u8| QWERTY.keys.iter().position(|key| *key == c).unwrap() as u8;
+        let mut swapped = QWERTY.clone();
+        swapped.swap_pair(&PosPair(position(f), position(a)));
+
+        // From index to pinky, and the other way around
+        let pinky_penalty = weights.finger_weights.li / weights.finger_weights.lp - 1.0;
+        let expected = (cost(f) - cost(a)) * pinky_penalty;
+        let actual = added(&swapped) - added(&QWERTY);
+        assert!(
+            (actual / expected - 1.0).abs() < 0.01,
+            "{actual} {expected}"
+        );
+
+        let [stats, other] = [&GEN, &without].map(|analyzer| analyzer.get_layout_stats(&QWERTY));
+        assert_eq!(stats.sfb, other.sfb);
+        assert_eq!(stats.fspeed, other.fspeed);
+        let repeats = QWERTY.keys.iter().map(|&c| GEN.data.get_bigram_u([c, c]));
+        let repeats = repeats.sum::<i64>() as f64 / GEN.data.bigram_total as f64;
+        assert_eq!(stats.skb, repeats * 100.0);
     }
 
     #[test]

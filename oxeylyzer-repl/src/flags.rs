@@ -115,6 +115,7 @@ xflags::xflags! {
             /// Open the config file in $EDITOR (or $VISUAL, vi, notepad as fallbacks).
             optional --edit
             optional --sfbs sfbs: f64
+            optional --skbs skbs: f64
             optional --sfs sfs: f64
             optional --inrolls inrolls: f64
             optional --outrolls outrolls: f64

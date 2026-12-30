@@ -46,6 +46,10 @@ pub struct Weights {
     pub lateral_penalty: f64,
     /// Penalty for same-finger bigrams.
     pub sfbs: f64,
+    /// Penalty for same-key bigrams, for a finger with the highest finger weight. The same as what
+    /// `sfbs` is for two keys that are 1 apart.
+    #[serde(default)]
+    pub skbs: f64,
     /// Penalty for same-finger skips.
     pub sfs: f64,
     /// Penalty for finger stretches.
@@ -123,6 +127,9 @@ pub struct AnalyzerWeights {
     pub off_home: [i64; 10],
     /// Scaled bottom row penalty for each finger.
     pub bottom_row: [i64; 10],
+    /// The distance that each finger is seen as moving when it presses the same key again, scaled
+    /// like [`BigramPair::dist`](crate::fast_layout::BigramPair::dist).
+    pub skb_distances: [i64; 10],
 }
 
 impl AnalyzerWeights {
@@ -140,6 +147,9 @@ impl From<Weights> for AnalyzerWeights {
         let scale = |float| (float * 100.0) as i64;
 
         let per_finger = |weight: WeightPerFinger| Finger::FINGERS.map(|f| scale(weight.get(f)));
+        let max_finger_weight = weights.finger_weights.max();
+        let skb_distances =
+            Finger::FINGERS.map(|f| scale(max_finger_weight / weights.finger_weights.get(f)));
 
         Self {
             lateral_penalty: scale(weights.lateral_penalty),
@@ -159,6 +169,7 @@ impl From<Weights> for AnalyzerWeights {
             finger_weights: weights.finger_weights,
             off_home: per_finger(weights.off_home),
             bottom_row: per_finger(weights.bottom_row),
+            skb_distances,
         }
     }
 }
@@ -202,6 +213,7 @@ impl Default for Config {
             weights: Weights {
                 lateral_penalty: 1.3,
                 sfbs: -10.0,
+                skbs: -10.0,
                 sfs: -1.4,
                 stretches: -0.6,
                 pinky_ring_bigrams: -0.2,

@@ -235,12 +235,13 @@ pub fn get_print_layout_stats(stats: &LayoutStats, data: &AnalyzerData) -> Resul
     writeln!(
         &mut buf,
         concat!(
-            "Sfb:  {:.3}%\nDsfb: {:.3}%\n\nFinger Speed: {:.3}\n",
+            "Sfb:  {:.3}%\nSkb:  {:.3}%\nDsfb: {:.3}%\n\nFinger Speed: {:.3}\n",
             "{}\nStretches: {:.3}%\nScissors: {:.3}%\nLsbs: {:.3}%\n",
             "Pinky Ring Bigrams: {:.3}%\n\n",
             "Off Home: {:.3}%\n{}\nBottom Row: {:.3}%\n{}",
         ),
         stats.sfb,
+        stats.skb,
         stats.dsfb,
         stats.fspeed,
         format_per_finger(&stats.finger_speed.map(|v| v * 10.0)),
@@ -336,6 +337,7 @@ pub fn get_print_compare_stats(
         concat!(
             "\n",
             "Sfb:                {: <11} Sfb:                {:.3}%\n",
+            "Skb:                {: <11} Skb:                {:.3}%\n",
             "Dsfb:               {: <11} Dsfb:               {:.3}%\n",
             "Finger Speed:       {: <11} Finger Speed:       {:.3}\n",
             "Stretches:          {: <11} Stretches:          {:.3}\n",
@@ -362,6 +364,8 @@ pub fn get_print_compare_stats(
         ),
         format!("{:.3}%", s1.sfb),
         s2.sfb,
+        format!("{:.3}%", s1.skb),
+        s2.skb,
         format!("{:.3}%", s1.dsfb),
         s2.dsfb,
         format!("{:.3}", s1.fspeed),

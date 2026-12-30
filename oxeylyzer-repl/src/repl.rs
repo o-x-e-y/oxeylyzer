@@ -1172,6 +1172,7 @@ impl Repl {
         }
 
         let any_set = cmd.sfbs.is_some()
+            || cmd.skbs.is_some()
             || cmd.sfs.is_some()
             || cmd.inrolls.is_some()
             || cmd.outrolls.is_some()
@@ -1194,6 +1195,9 @@ impl Repl {
             let w = &mut config.weights;
             if let Some(v) = cmd.sfbs {
                 w.sfbs = v;
+            }
+            if let Some(v) = cmd.skbs {
+                w.skbs = v;
             }
             if let Some(v) = cmd.sfs {
                 w.sfs = v;
@@ -1253,6 +1257,7 @@ impl Repl {
         let w = &config.weights;
         let mut buf = String::new();
         writeln!(buf, "sfbs:              {}", w.sfbs)?;
+        writeln!(buf, "skbs:              {}", w.skbs)?;
         writeln!(buf, "sfs:               {}", w.sfs)?;
         writeln!(buf, "inrolls:           {}", w.inrolls)?;
         writeln!(buf, "outrolls:          {}", w.outrolls)?;

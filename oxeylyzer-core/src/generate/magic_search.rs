@@ -1675,6 +1675,14 @@ impl<'a> State<'a> {
                 costs.extend(with_cost.filter(|(_, cost)| *cost != 0.0));
                 costs.sort_unstable_by_key(|(other, _)| *other);
             }
+
+            let skb_distance = self.skb_distance(key as u8) as f64;
+            let cost = (weights.skbs * skb_distance) as f32;
+            if cost != 0.0 {
+                let costs = &mut self.key_costs[number];
+                let place = costs.partition_point(|(other, _)| *other < number);
+                costs.insert(place, (number, cost));
+            }
         }
 
         let weights = &self.search.analyzer.weights;
@@ -2037,6 +2045,48 @@ impl<'a> State<'a> {
             .sum()
     }
 
+    /// The distance that pressing a key again counts as.
+    fn skb_distance(&self, key: u8) -> i64 {
+        let distances = &self.search.analyzer.weights.skb_distances;
+        let finger = self.fingers[key as usize] as usize;
+        distances.get(finger).copied().unwrap_or(0)
+    }
+
+    /// The gain from pressing this key multiple times in a row more or less often.
+    fn same_key_gain(&self, key: u8, moves: &[Move]) -> i64 {
+        let index = &self.search.index;
+        let number = index.number(key);
+        let old = same_key_counts(index, &self.key_pairs, key);
+        let mut new = old;
+        let mut add = |sign: i64, changes: [i32; 4]| {
+            for (count, change) in new.iter_mut().zip(changes) {
+                *count += sign * i64::from(change);
+            }
+        };
+
+        for (m, with_key) in moves.iter().zip(self.pair_rows.chunks_exact(index.size())) {
+            let [after, before] = halves(&with_key[number]);
+            add(m.sign(key), after);
+            add(m.sign(key), before);
+        }
+        // Both presses can be from pairs that move
+        for a in moves {
+            for b in moves {
+                let sign = a.sign(key) * b.sign(key);
+                if sign != 0 {
+                    let i =
+                        index.pair_number(b.pair) * index.pair_amount() + index.pair_number(a.pair);
+                    let [together, _] = halves(&index.pairs_together[i]);
+                    add(sign, together);
+                }
+            }
+        }
+
+        let weight = self.search.analyzer.config_weights.skbs;
+        let [new, old] = [new, old].map(|counts| self.pair_weights.weigh(counts, weight));
+        (new - old) * self.skb_distance(key)
+    }
+
     /// Puts how often these pairs are next to each key in `pair_rows`.
     fn update_pair_rows(&mut self, moves: &[Move]) {
         let index = &self.search.index;
@@ -2072,7 +2122,7 @@ impl<'a> State<'a> {
         }
     }
 
-    /// The gain from finger speed, stretches and pinky-ring bigrams.
+    /// The gain from finger speed, stretches, pinky-ring bigrams and same-key bigrams.
     fn pair_gain(&self, moves: &[Move]) -> i64 {
         let index = &self.search.index;
         let weights = &self.search.analyzer.config_weights;
@@ -2091,6 +2141,7 @@ impl<'a> State<'a> {
 
         for (i, &key) in affected[..amount].iter().enumerate() {
             let number = index.number(key);
+            gain += self.same_key_gain(key, moves);
 
             for neighbor in &self.neighbors[key as usize] {
                 let other = neighbor.key;
@@ -2425,6 +2476,18 @@ impl<'a> State<'a> {
             ]
         };
 
+        let skb_weight = self.search.analyzer.config_weights.skbs;
+        let key_counts = |c: u8| {
+            let same_key = match index.has_number(c) {
+                true => {
+                    let counts = same_key_counts(index, &self.key_pairs, c);
+                    self.pair_weights.weigh(counts, skb_weight)
+                }
+                false => 0,
+            };
+            [self.chars[c as usize], same_key]
+        };
+
         self.changed_keys.sort_unstable();
         self.changed_keys.dedup();
         let trigrams = self
@@ -2432,7 +2495,7 @@ impl<'a> State<'a> {
             .take_selection_changes(&self.search.layout_chars);
         self.table.change_counts(
             &self.changed_keys,
-            |c| self.chars[c as usize],
+            key_counts,
             pair_counts,
             trigrams.into_iter(),
             update_arrangement.then_some(&mut self.arrangement),
@@ -2484,6 +2547,13 @@ fn weigh_key_pairs(index: &RuleIndex, data: &AnalyzerData) -> [Box<[i64]>; 2] {
             .map(|(&a, &b)| counts[a as usize * data.len() + b as usize])
             .collect()
     })
+}
+
+/// How often a key is used together with itself, given [`State::key_pairs`].
+fn same_key_counts(index: &RuleIndex, key_pairs: &[BothWays], key: u8) -> [i64; 4] {
+    let number = index.number(key);
+    let [counts, _] = halves(&key_pairs[number * index.size() + number]);
+    counts.map(i64::from)
 }
 
 /// Updates how often the first `amount` pairs are next to each key after typing a pair with a

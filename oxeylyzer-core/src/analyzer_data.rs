@@ -15,6 +15,8 @@ pub struct AnalyzerData {
     pub(crate) gen_trigrams: Vec<([u8; 3], i64)>,
     pub(crate) same_finger_weighted_bigrams: Box<[i64]>,
     pub(crate) stretch_weighted_bigrams: Box<[i64]>,
+    /// By character.
+    pub(crate) same_key_weighted_bigrams: Box<[i64]>,
     /// Total number of characters in the corpus.
     pub char_total: i64,
     /// Total number of bigrams in the corpus.
@@ -280,6 +282,11 @@ impl AnalyzerData {
                 })
                 .collect::<Vec<_>>()
         };
+        let same_key_weighted_bigrams = (0..len)
+            .map(|u| u * len + u)
+            .map(|i| [bigrams[i], skipgrams[i], skipgrams2[i], skipgrams3[i]])
+            .map(|counts| pair_weights.weigh(counts, weights.skbs))
+            .collect();
         let sfwb = weigh_all(weights.sfbs);
         let swb = weigh_all(weights.stretches);
 
@@ -311,6 +318,7 @@ impl AnalyzerData {
             gen_trigrams,
             same_finger_weighted_bigrams,
             stretch_weighted_bigrams,
+            same_key_weighted_bigrams,
             mapping: Arc::new(mapping),
             ..Self::default()
         }
@@ -647,6 +655,24 @@ impl AnalyzerData {
         } else {
             0
         }
+    }
+
+    /// Returns the weighted frequency of typing a character twice in a row by its internal byte
+    /// representation, including skipgrams.
+    ///
+    /// # Examples:
+    /// ```
+    /// # use oxeylyzer_core::analyzer_data::AnalyzerData;
+    ///
+    /// let analyzer_data = AnalyzerData::default();
+    /// assert_eq!(analyzer_data.get_same_key_weighted_bigram_u(0), 0);
+    /// ```
+    #[inline]
+    pub fn get_same_key_weighted_bigram_u(&self, c: u8) -> i64 {
+        self.same_key_weighted_bigrams
+            .get(c as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Returns the weighted frequency of a bigram for stretch analysis by its internal byte representations.
