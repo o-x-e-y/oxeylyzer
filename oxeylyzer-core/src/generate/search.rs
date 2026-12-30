@@ -1,6 +1,6 @@
 //! Generating layouts from any base layout, whatever rules it has.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use itertools::Itertools;
 use rayon::iter::ParallelIterator;
@@ -121,6 +121,15 @@ impl<'a> Search<'a> {
             },
             same_presses: !has_repeated_key,
         })
+    }
+
+    /// Lets a search for rules stop early when the flag is set, with the best layout it has by then.
+    /// The other algorithms are fast enough to wait for.
+    pub fn with_cancel_flag(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        if let SearchEngine::Rules(search) = &mut self.engine {
+            search.cancelled = cancelled;
+        }
+        self
     }
 
     /// The analyzer for the rules of a generated layout, and the layout for that analyzer.

@@ -6,7 +6,10 @@
 //! Changing a rule changes the n-gram counts, so every search has its own copy of those. What a
 //! change does to the score is looked up from counts in [`RuleIndex`], see [`State::gain`].
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use itertools::Itertools;
 use libdof::prelude::{Finger, Hand};
@@ -114,6 +117,8 @@ pub struct MagicSearch {
     pub perturb_swaps: usize,
     /// The amount of times to perturb and climb again.
     pub rounds: usize,
+    /// Once this is set, a search returns the best layout it found so far.
+    pub cancelled: Arc<AtomicBool>,
 }
 
 impl MagicSearch {
@@ -297,6 +302,7 @@ impl MagicSearch {
                 (None, None) => DEFAULT_ROUNDS_WITH_FIXED_RULES,
                 _ => DEFAULT_ROUNDS,
             },
+            cancelled: Arc::default(),
         })
     }
 
@@ -371,6 +377,9 @@ impl Engine for MagicSearch {
 
         let mut best = state.save();
         for _ in 0..self.rounds {
+            if state.is_cancelled() {
+                return state.into_layout();
+            }
             state.perturb(&swaps, self.perturb_swaps, &mut rng);
             // Every state that a climb has been in leads to one that wasn't better than the best
             let is_new = state.climb_to_new(&swaps);
@@ -958,9 +967,15 @@ impl<'a> State<'a> {
         self.try_all_rules();
         self.climb(swaps);
 
-        while self.improve_with_any_swap(swaps) || self.improve_with_other_defaults(swaps) {
+        while !self.is_cancelled()
+            && (self.improve_with_any_swap(swaps) || self.improve_with_other_defaults(swaps))
+        {
             self.climb(swaps);
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.search.cancelled.load(Ordering::Relaxed)
     }
 
     /// Tries changing rules and swaps with every default for chiral keys. Returns whether that
@@ -1151,7 +1166,7 @@ impl<'a> State<'a> {
         mut should_continue: impl FnMut(&mut Self, usize) -> bool,
     ) -> bool {
         loop {
-            if !should_continue(self, 0) {
+            if self.is_cancelled() || !should_continue(self, 0) {
                 return false;
             }
             let no_better_swap = match self.climb_swaps(swaps, &mut should_continue) {
@@ -1222,10 +1237,11 @@ impl<'a> State<'a> {
                 return true;
             }
         } else {
-            while self.improve_rules()
-                || self.move_rule()
-                || self.replace_rule()
-                || self.improve_swaps()
+            while !self.is_cancelled()
+                && (self.improve_rules()
+                    || self.move_rule()
+                    || self.replace_rule()
+                    || self.improve_swaps())
             {
                 any_changed = true;
             }
@@ -1304,6 +1320,9 @@ impl<'a> State<'a> {
         let mut best = (0, None);
 
         for swap in self.rules.swaps.clone() {
+            if self.is_cancelled() {
+                return false;
+            }
             let removal = [Change::RemoveSwap(swap)];
             let loss = self.gain(&removal);
 
