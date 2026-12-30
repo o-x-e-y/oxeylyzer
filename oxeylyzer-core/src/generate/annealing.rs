@@ -7,6 +7,7 @@ use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
 use crate::generate::climber::Climber;
 use crate::generate::engine::{Engine, filtered_swaps};
+use crate::generate::swap_table::Swaps;
 
 /// Simulated annealing over the swap neighborhood.
 pub struct SimulatedAnnealing<'a> {
@@ -20,7 +21,7 @@ pub struct SimulatedAnnealing<'a> {
 
 impl Engine for SimulatedAnnealing<'_> {
     fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
-        let swaps = filtered_swaps(based_on, pins);
+        let swaps = Swaps::from(filtered_swaps(based_on, pins));
         let mut rng = WyRand::new_seed(seed);
         let layout = based_on.random_with_pins_from(pins, &mut rng);
 

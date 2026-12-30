@@ -7,6 +7,7 @@ use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
 use crate::generate::climber::Climber;
 use crate::generate::engine::{Engine, filtered_swaps};
+use crate::generate::swap_table::Swaps;
 
 /// Empirically tuned perturbation size — see oxeylyzer-bench tuning
 /// (best optimum-hits/min, confirmed across english/finnish/hebrew).
@@ -41,7 +42,7 @@ impl<'a> IteratedLocalSearch<'a> {
 impl Engine for IteratedLocalSearch<'_> {
     fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let analyzer = self.analyzer;
-        let swaps = filtered_swaps(based_on, pins);
+        let swaps = Swaps::from(filtered_swaps(based_on, pins));
         let mut rng = WyRand::new_seed(seed);
         let layout = based_on.random_with_pins_from(pins, &mut rng);
 
@@ -50,17 +51,19 @@ impl Engine for IteratedLocalSearch<'_> {
         }
 
         let (mut climber, mut best) = Climber::new(analyzer, layout);
-        climber.climb(&mut best, &swaps, 200);
+        climber.climb_to_new(&mut best, &swaps, 200);
 
+        let mut candidate = best.clone();
         for _ in 0..self.rounds {
-            let mut candidate = best.clone();
+            candidate.clone_from(&best);
             climber.perturb(&mut candidate, self.perturb_swaps, || {
                 swaps[rng.generate_range(0..swaps.len())]
             });
-            climber.climb(&mut candidate, &swaps, 200);
 
-            if candidate.score() > best.score() {
-                best = candidate;
+            // Every place that a climb has been leads to something that wasn't better than the best
+            let is_new = climber.climb_to_new(&mut candidate, &swaps, 200);
+            if is_new && candidate.score() > best.score() {
+                std::mem::swap(&mut best, &mut candidate);
             }
         }
 

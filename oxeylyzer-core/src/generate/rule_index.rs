@@ -1,9 +1,12 @@
 //! Counts that are needed to find out what changing a magic rule does. These are the same for every
 //! search, so they are made once for a layout and then only read.
 
-use crate::{OxeylyzerError, Result, analyzer_data::AnalyzerData, magic::ContextCounts};
+use crate::{
+    OxeylyzerError, Result, analyzer_data::AnalyzerData, generate::trigram_counts::CHUNK,
+    magic::ContextCounts,
+};
 use itertools::Itertools;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 /// Two characters in a row. A rule `a -> b` is about the pair `(a, b)`.
 pub(crate) type Pair = (u8, u8);
@@ -19,62 +22,28 @@ const NO_PAIR: u16 = u16::MAX;
 /// in [`RuleIndex::common_windows`].
 const COMMON_WINDOW_FRACTION: i64 = 50_000;
 
-/// N-grams grouped by one of the pairs in them.
-pub(crate) struct Groups<const N: usize> {
-    len: usize,
-    starts: Box<[u32]>,
-    ngrams: Box<[([u8; N], i64)]>,
-}
-
-impl<const N: usize> Groups<N> {
-    fn new(mut ngrams: Vec<([u8; N], i64)>, len: usize, pair: impl Fn(&[u8; N]) -> Pair) -> Self {
-        let index = |ngram: &[u8; N]| {
-            let (a, b) = pair(ngram);
-            a as usize * len + b as usize
-        };
-
-        // Most frequent first, so it's possible to stop early
-        ngrams.sort_by_key(|(ngram, count)| (index(ngram), std::cmp::Reverse(*count)));
-
-        let mut starts = vec![0; len * len + 1];
-        for (ngram, _) in &ngrams {
-            starts[index(ngram) + 1] += 1;
-        }
-        for i in 1..starts.len() {
-            starts[i] += starts[i - 1];
-        }
-
-        Self {
-            len,
-            starts: starts.into(),
-            ngrams: ngrams.into(),
-        }
-    }
-
-    pub fn get(&self, (a, b): Pair) -> &[([u8; N], i64)] {
-        let i = a as usize * self.len + b as usize;
-        &self.ngrams[self.starts[i] as usize..self.starts[i + 1] as usize]
-    }
-}
-
-/// The other characters around a pair in a trigram and the one before it, and how often that is.
+/// A trigram with the character before it, seen from one of the three pairs in that, and how often it
+/// occurs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Window {
-    pub others: [u8; 2],
+    /// The other two pairs in order, as the index of the first character times the amount of
+    /// characters plus the second one.
+    pub others: [u16; 2],
     pub count: f32,
 }
 
-pub(crate) struct CommonWindows {
-    starts: Vec<u32>,
-    windows: Vec<Window>,
+/// Lists with something for each numbered pair.
+pub(crate) struct ByPair<T> {
+    starts: Box<[u32]>,
+    items: Box<[T]>,
 }
 
-impl CommonWindows {
-    fn new(mut windows: Vec<(usize, Window)>, pair_amount: usize) -> Self {
-        windows.sort_by_key(|(pair, _)| *pair);
+impl<T> ByPair<T> {
+    fn new(mut items: Vec<(usize, T)>, pair_amount: usize) -> Self {
+        items.sort_by_key(|(pair, _)| *pair);
 
         let mut starts = vec![0; pair_amount + 1];
-        for (pair, _) in &windows {
+        for (pair, _) in &items {
             starts[pair + 1] += 1;
         }
         for i in 1..starts.len() {
@@ -82,33 +51,31 @@ impl CommonWindows {
         }
 
         Self {
-            starts,
-            windows: windows.into_iter().map(|(_, window)| window).collect(),
+            starts: starts.into(),
+            items: items.into_iter().map(|(_, item)| item).collect(),
         }
     }
 
-    pub fn get(&self, pair_number: usize) -> &[Window] {
+    pub fn get(&self, pair_number: usize) -> &[T] {
         let range = self.starts[pair_number] as usize..self.starts[pair_number + 1] as usize;
-        &self.windows[range]
+        &self.items[range]
     }
 }
 
 /// N-grams are written as `[p, a, q, c]`, where `p` and `q` come directly before `a` and `c`.
 pub(crate) struct RuleIndex {
     pub context_counts: Arc<ContextCounts>,
-    /// `[p, a, b]` by `(p, a)` and by `(a, b)`.
-    pub bigrams: [Groups<3>; 2],
-    /// `[p, a, q, c]` by `(p, a)` and by `(q, c)`, for each distance between `a` and `c`.
-    pub skipgrams: [[Groups<4>; 2]; 3],
-    /// `[p, a, b, c]` by `(a, b)`.
-    pub trigram_middles: Groups<4>,
-    /// Trigrams `[a, b, c]` by `(a, b)` and by `(b, c)`.
-    pub trigrams: [Groups<3>; 2],
+    /// Which characters come directly after each pair, with another one after that. Also the highest of
+    /// [`Self::windows_with`] for those.
+    pub followers: ByPair<(u8, i32)>,
+    /// How often each character comes directly after a pair, by the number of the pair and then the
+    /// character.
+    after: Box<[i32]>,
+    /// How often each character comes directly before a pair.
+    pub before: ByPair<(u8, i32)>,
 
     /// The amount of characters in the corpus, without magic keys.
     len: usize,
-    /// How often each trigram occurs, by its three characters.
-    trigram_counts: Box<[u32]>,
     /// Characters are numbered by where they are in here, for tables that only have those that are
     /// on the layout.
     pub chars: Box<[u8]>,
@@ -116,15 +83,24 @@ pub(crate) struct RuleIndex {
     /// Pairs that a rule, swap or chiral key can be about are numbered too, by both characters.
     pair_numbers: Box<[u16]>,
     pair_amount: usize,
+    /// The first ones are the common ones, in order of their second character.
+    pub common_amount: usize,
+    /// The common pairs with each second character.
+    common_with_second: Vec<Range<usize>>,
     /// How often `[p, a, b, c]` occurs, by the pair `(p, a)` and then `b` and `c`.
-    windows: Box<[u32]>,
+    windows: Box<[i32]>,
+    /// How long the part of `windows` for each `b` is.
+    row_len: usize,
     /// Most of the trigrams that each pair is in, by the number of the pair. By which place the pair
     /// is typed in, so its second character is the first, second or third key of the trigram.
-    pub common_windows: [CommonWindows; 3],
+    pub common_windows: [ByPair<Window>; 3],
+    /// Which common pairs have a window with each other pair in it, by the index of that pair in
+    /// [`Window::others`]. As a bit for each common pair.
+    window_users: Box<[u64]>,
     /// How often two pairs occur together, by the one that is not in question and then the one that
     /// is.
     pub pairs_together: Box<[BothWays]>,
-    /// How often a pair occurs together with each character, by the pair and then the character.
+    /// How often a pair occurs together with each character, by the character and then the pair.
     pub pairs_with_char: Box<[BothWays]>,
 }
 
@@ -132,11 +108,13 @@ impl RuleIndex {
     /// `chars` are all characters that keys, rules or swaps on the layout are about including magic
     /// keys, without duplicates.
     ///
-    /// `chiral` are the letters of which the key can change after every other character.
+    /// `chiral` are the letters of which the key can change after every other character. Pairs that
+    /// occur at least `common_count` times are the first ones in every table.
     pub fn new(
         context_counts: &Arc<ContextCounts>,
         chars: Box<[u8]>,
         chiral: &[u8],
+        common_count: i64,
     ) -> Result<Self> {
         let len = context_counts.mapping.len();
         let bigrams = context_counts.context_bigrams.to_vec();
@@ -152,16 +130,6 @@ impl RuleIndex {
         for &([_, a, b, c], count) in middles.clone() {
             trigram_counts[(a as usize * len + b as usize) * len + c as usize] += count as u32;
         }
-        let trigrams = trigram_counts
-            .iter()
-            .enumerate()
-            .filter(|(_, count)| **count != 0)
-            .map(|(i, count)| {
-                let trigram = [i / (len * len), i / len % len, i % len].map(|u| u as u8);
-                (trigram, *count as i64)
-            })
-            .collect::<Vec<_>>();
-
         let mut numbers = [NOT_ON_LAYOUT; 256];
         for (&c, i) in chars.iter().zip(0..) {
             numbers[c as usize] = i;
@@ -175,40 +143,77 @@ impl RuleIndex {
         let in_corpus = chars.iter().copied().filter(|c| (*c as usize) < len);
         let between_chars = in_corpus.clone().cartesian_product(in_corpus);
         let to_chiral = (0..len as u8).cartesian_product(chiral.iter().copied());
+        let is_common = |&(a, b): &Pair| context_counts.pair((a, b)) >= common_count;
+        let (mut common, others) = between_chars
+            .chain(to_chiral)
+            .unique()
+            .partition::<Vec<_>, _>(is_common);
+        common.sort_by_key(|(a, b)| (*b, *a));
+        let pair_amount = common.len() + others.len();
         let mut pair_numbers = vec![NO_PAIR; len * len];
-        let mut pair_amount = 0;
-        for (a, b) in between_chars.chain(to_chiral) {
-            let pair_number = &mut pair_numbers[a as usize * len + b as usize];
-            if *pair_number == NO_PAIR {
-                *pair_number = pair_amount as u16;
-                pair_amount += 1;
-            }
+        for (&(a, b), number) in common.iter().chain(&others).zip(0..) {
+            pair_numbers[a as usize * len + b as usize] = number;
         }
         let pair_number = |a: u8, b: u8| match pair_numbers[a as usize * len + b as usize] {
             NO_PAIR => None,
             i => Some(i as usize),
         };
 
-        let trigram_total = trigrams.iter().map(|(_, count)| count).sum::<i64>();
+        let mut common_with_second = vec![0..0; len];
+        for (number, (_, b)) in common.iter().enumerate() {
+            let range = &mut common_with_second[*b as usize];
+            if range.end == 0 {
+                range.start = number;
+            }
+            range.end = number + 1;
+        }
+
+        let trigram_total = middles.clone().map(|(_, count)| count).sum::<i64>();
         let needed = (trigram_total / COMMON_WINDOW_FRACTION).max(1);
         let mut common_windows = [(); 3].map(|_| Vec::new());
+        let user_words = common.len().div_ceil(64);
+        let mut window_users = vec![0; len * len * user_words];
         for &([p, a, b, c], count) in middles.clone().filter(|(_, count)| *count >= needed) {
             let count = count as f32;
-            for (place, pair, others) in [
-                (0, (p, a), [b, c]),
-                (1, (a, b), [p, c]),
-                (2, (b, c), [p, a]),
-            ] {
-                if let Some(pair) = pair_number(pair.0, pair.1) {
-                    common_windows[place].push((pair, Window { others, count }));
+            let pairs = [(p, a), (a, b), (b, c)];
+            let [first, second, third] = pairs.map(|(a, b)| a as u16 * len as u16 + b as u16);
+            let others = [[second, third], [first, third], [first, second]];
+            for ((windows, (a, b)), others) in common_windows.iter_mut().zip(pairs).zip(others) {
+                if let Some(pair) = pair_number(a, b) {
+                    windows.push((pair, Window { others, count }));
+                    if pair < common.len() {
+                        for i in others {
+                            window_users[i as usize * user_words + pair / 64] |= 1 << (pair % 64);
+                        }
+                    }
                 }
             }
         }
 
-        let mut windows = vec![0; pair_amount * len * len];
+        let row_len = len.next_multiple_of(CHUNK);
+        let mut windows = vec![0; pair_amount * len * row_len];
         for &([p, a, b, c], count) in middles.clone() {
             if let Some(pair) = pair_number(p, a) {
-                windows[(pair * len + b as usize) * len + c as usize] = count as u32;
+                windows[(pair * len + b as usize) * row_len + c as usize] = count as i32;
+            }
+        }
+
+        let rows = windows.chunks_exact(row_len).enumerate();
+        let highest = rows.map(|(i, row)| (i, row.iter().copied().max().unwrap_or(0)));
+        let followers = highest
+            .filter(|(_, highest)| *highest != 0)
+            .map(|(i, highest)| (i / len, ((i % len) as u8, highest)))
+            .collect();
+
+        let mut after = vec![0; pair_amount * row_len];
+        let mut before = Vec::new();
+        for (i, &count) in trigram_counts.iter().enumerate().filter(|(_, n)| **n != 0) {
+            let [a, b, c] = [i / (len * len), i / len % len, i % len].map(|u| u as u8);
+            if let Some(pair) = pair_number(a, b) {
+                after[pair * row_len + c as usize] = count as i32;
+            }
+            if let Some(pair) = pair_number(b, c) {
+                before.push((pair, (a, count as i32)));
             }
         }
 
@@ -219,10 +224,10 @@ impl RuleIndex {
             let second = pair_number(q, c);
 
             if let (Some(pair), Some(c)) = (first, number(c)) {
-                pairs_with_char[pair * size + c][distance] += count as i32;
+                pairs_with_char[c * pair_amount + pair][distance] += count as i32;
             }
             if let (Some(pair), Some(a)) = (second, number(a)) {
-                pairs_with_char[pair * size + a][4 + distance] += count as i32;
+                pairs_with_char[a * pair_amount + pair][4 + distance] += count as i32;
             }
             if let (Some(first), Some(second)) = (first, second) {
                 pairs_together[second * pair_amount + first][distance] += count as i32;
@@ -240,29 +245,20 @@ impl RuleIndex {
 
         Ok(Self {
             context_counts: context_counts.clone(),
-            trigram_middles: Groups::new(middles.copied().collect(), len, |&[_, a, b, _]| (a, b)),
-            bigrams: [
-                Groups::new(bigrams.clone(), len, |&[p, a, _]| (p, a)),
-                Groups::new(bigrams, len, |&[_, a, b]| (a, b)),
-            ],
-            skipgrams: contexts.map(|ngrams| {
-                [
-                    Groups::new(ngrams.clone(), len, |&[p, a, _, _]| (p, a)),
-                    Groups::new(ngrams, len, |&[_, _, q, c]| (q, c)),
-                ]
-            }),
-            trigrams: [
-                Groups::new(trigrams.clone(), len, |&[a, b, _]| (a, b)),
-                Groups::new(trigrams, len, |&[_, b, c]| (b, c)),
-            ],
+            followers: ByPair::new(followers, pair_amount),
+            after: after.into(),
+            before: ByPair::new(before, pair_amount),
             len,
-            trigram_counts: trigram_counts.into(),
             chars,
             numbers,
             pair_numbers: pair_numbers.into(),
             pair_amount,
+            common_amount: common.len(),
+            common_with_second,
+            window_users: window_users.into(),
             windows: windows.into(),
-            common_windows: common_windows.map(|w| CommonWindows::new(w, pair_amount)),
+            row_len,
+            common_windows: common_windows.map(|w| ByPair::new(w, pair_amount)),
             pairs_together: pairs_together.into(),
             pairs_with_char: pairs_with_char.into(),
         })
@@ -301,12 +297,23 @@ impl RuleIndex {
             .collect()
     }
 
-    /// All pairs that have a number, in order.
-    pub fn numbered_pairs(&self) -> Vec<Pair> {
-        let mut pairs = vec![(0, 0); self.pair_amount];
+    /// The numbers of the common pairs with this second character.
+    pub fn common_with_second(&self, c: u8) -> Range<usize> {
+        self.common_with_second[c as usize].clone()
+    }
+
+    /// Which common pairs have a window with this other pair in it, as a bit for each of them.
+    pub fn window_users(&self, other: usize) -> &[u64] {
+        let words = self.common_amount.div_ceil(64);
+        &self.window_users[other * words..][..words]
+    }
+
+    /// The common pairs, in order of their numbers.
+    pub fn common_pairs(&self) -> Vec<Pair> {
+        let mut pairs = vec![(0, 0); self.common_amount];
         for (i, &number) in self.pair_numbers.iter().enumerate() {
-            if number != NO_PAIR {
-                pairs[number as usize] = ((i / self.len) as u8, (i % self.len) as u8);
+            if let Some(pair) = pairs.get_mut(number as usize) {
+                *pair = ((i / self.len) as u8, (i % self.len) as u8);
             }
         }
         pairs
@@ -325,14 +332,20 @@ impl RuleIndex {
 
     /// How often `[p, a, b, c]` occurs. `(p, a)` must have a number.
     #[inline]
-    pub fn window(&self, pair: Pair, b: u8, c: u8) -> i64 {
-        let i = (self.pair_number(pair) * self.len + b as usize) * self.len + c as usize;
-        self.windows[i] as i64
+    pub fn window(&self, pair: Pair, b: u8, c: u8) -> i32 {
+        self.windows_with(self.pair_number(pair), b)[c as usize]
     }
 
+    /// How often each character comes directly after a pair.
     #[inline]
-    pub fn trigram(&self, [a, b, c]: [u8; 3]) -> i64 {
-        let i = (a as usize * self.len + b as usize) * self.len + c as usize;
-        self.trigram_counts[i] as i64
+    pub fn after(&self, pair_number: usize) -> &[i32] {
+        &self.after[pair_number * self.row_len..][..self.row_len]
+    }
+
+    /// How often `[p, a, b, c]` occurs by `c`, for the number of the pair `(p, a)`.
+    #[inline]
+    pub fn windows_with(&self, pair_number: usize, b: u8) -> &[i32] {
+        let start = (pair_number * self.len + b as usize) * self.row_len;
+        &self.windows[start..start + self.row_len]
     }
 }

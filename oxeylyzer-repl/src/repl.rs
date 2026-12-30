@@ -504,18 +504,34 @@ impl Repl {
         }
     }
 
+    /// The first four keys of the home row and a number, then `-` and which of `m`agic,
+    /// `a`daptive and `c`hiral keys the layout has, if any.
     fn placeholder_name(&self, layout: &FastLayout) -> Result<String> {
+        let features = [
+            ('m', !layout.magic.is_empty()),
+            ('a', !layout.adaptive.is_empty()),
+            ('c', !layout.chiral.is_empty()),
+        ];
+        let features = features.iter().filter(|(_, used)| *used).map(|(c, _)| c);
+        let mut suffix = features.collect::<String>();
+        if !suffix.is_empty() {
+            suffix.insert(0, '-');
+        }
+
+        let home_row = layout.shape.inner().first().copied().unwrap_or_default();
+
         for i in 1..1000usize {
             let new_name = layout
                 .keys
                 .iter()
-                .skip(10)
+                .skip(home_row)
                 .take(4)
                 .map(|u| typed_char(layout.mapping.get_c(*u), &layout.chiral))
                 .chain(i.to_string().chars())
                 .collect::<String>()
                 .replace('*', "-")
-                .replace(MAGIC_CHARS, "-");
+                .replace(MAGIC_CHARS, "-")
+                + &suffix;
 
             if !self.saved.contains_key(&new_name) {
                 return Ok(new_name);
@@ -1500,6 +1516,20 @@ mod tests {
         let (_, searched) = repl.layout("searched-swaps").unwrap();
         assert_eq!(searched.magic, opal_adaptive.magic);
         assert_eq!(searched.adaptive.values().flatten().count(), 2);
+
+        for (layout, name) in [
+            ("opal", "nstd1-m"),
+            ("opal", "nstd2-m"),
+            ("opal-adaptive", "nstd1-ma"),
+            ("neon", "ncts1-c"),
+        ] {
+            repl.save(layout, None).unwrap();
+            assert!(repl.saved.contains_key(name), "{name}");
+        }
+        let mut all = opal_adaptive.clone();
+        all.chiral = neon.chiral.clone();
+        assert_eq!(repl.placeholder_name(&all).unwrap(), "nstd1-mac");
+        assert_eq!(REPL.placeholder_name(&QWERTY).unwrap(), "asdf1");
 
         std::fs::remove_dir_all(root).unwrap();
     }

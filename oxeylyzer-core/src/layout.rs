@@ -20,7 +20,7 @@ use crate::{
 pub type Pos = u8;
 
 /// A pair of positions on a keyboard layout.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PosPair(pub Pos, pub Pos);
 
 impl PosPair {

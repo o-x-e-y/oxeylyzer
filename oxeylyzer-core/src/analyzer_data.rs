@@ -325,29 +325,6 @@ impl AnalyzerData {
         ]
     }
 
-    pub(crate) fn change_pair_counts(
-        &mut self,
-        index: usize,
-        change: [i64; 4],
-        weights: &Weights,
-        pair_weights: &PairWeights,
-    ) {
-        self.bigrams[index] += change[0];
-        self.skipgrams[index] += change[1];
-        self.skipgrams2[index] += change[2];
-        self.skipgrams3[index] += change[3];
-
-        let mirrored = index % self.len() * self.len() + index / self.len();
-        let [counts, other] = [index, mirrored].map(|i| self.pair_counts(i));
-        let weigh = |weight| pair_weights.weigh(counts, weight) + pair_weights.weigh(other, weight);
-        let (same_finger, stretch) = (weigh(weights.sfbs), weigh(weights.stretches));
-
-        for i in [index, mirrored] {
-            self.same_finger_weighted_bigrams[i] = same_finger;
-            self.stretch_weighted_bigrams[i] = stretch;
-        }
-    }
-
     /// Returns the number of unique characters in the mapping.
     ///
     /// # Examples:

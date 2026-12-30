@@ -76,7 +76,7 @@ Scoring is integer-only (`i64`). Weights are scaled by 100× at startup and bake
 
 ### Magic keys, adaptive swaps and chiral keys
 
-The key that types a character is a function of that character and the one before it (`KeyTable` in `magic.rs`). `Oxeylyzer::for_layout` rewrites the corpus counts into key press counts for a layout with `ContextCounts`, exactly, and scoring doesn't know about any of it. See `docs/magic-keys.md`, `docs/adaptive-swaps.md` and `docs/chiral-keys.md`. After changing anything in generation, compare with a reference checkout: `oxeylyzer-bench/verify-magic.sh` and `verify-rules.sh`.
+The key that types a character is a function of that character and the one before it (`KeyTable` in `magic.rs`). `Oxeylyzer::for_layout` rewrites the corpus counts into key press counts for a layout with `ContextCounts`, exactly, and scoring doesn't know about any of it. See `docs/magic-keys.md`, `docs/adaptive-swaps.md`, `docs/chiral-keys.md` and `docs/generation-speed.md`. After changing anything in generation, compare with a reference checkout: `oxeylyzer-bench/verify-magic.sh` and `verify-rules.sh`.
 
 ### Generation algorithm
 
@@ -93,7 +93,7 @@ Implementations in `oxeylyzer-core/src/generate/`, all structs holding `&Oxeylyz
 - `ils.rs` — `IteratedLocalSearch` (climb → perturb k swaps → re-climb, keep best). Default engine in the REPL and GUI via `IteratedLocalSearch::tuned`.
 - `lahc.rs` — `LateAcceptanceHillClimbing` (ring buffer of past scores).
 - `depth.rs` — `best_double_swap` (depth-2 search; can return a degenerate no-op pair at local optima, so callers must guard with strict `score > current`), `DepthTwoHillClimber` (full quadratic search per move), `VariableNeighborhoodDescent` (depth-2 only as escape at depth-1 optima; always ends on a climb).
-- `magic_search.rs` — `MagicSearch` (positions together with magic rules and/or adaptive swaps, and everything with chiral keys). `rule_index.rs` has its lookup tables.
+- `magic_search.rs` — `MagicSearch` (positions together with magic rules and/or adaptive swaps, and everything with chiral keys). `rule_index.rs` has its lookup tables, `trigram_counts.rs` the trigram counts that rules change and `swap_gains.rs` tries all adaptive swaps together.
 
 SA, ILS, LAHC and depth-2 go through `climber.rs`, which scores all swaps at once with `swap_table.rs` and falls back to the cached path for layouts that doesn't support.
 
