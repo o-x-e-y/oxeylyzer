@@ -3135,6 +3135,7 @@ dependencies = [
  "glob",
  "notify",
  "oxeylyzer-core",
+ "oxeylyzer-repl",
  "oxeylyzer-resources",
  "serde",
  "serde_json",
@@ -3142,6 +3143,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "toml 0.8.23",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

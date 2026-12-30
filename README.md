@@ -6,7 +6,21 @@ Oxeylyzer is a keyboard layout analyzer and generator. It comes in two forms: a 
 
 ## Downloads
 
-Pre-built binaries for the desktop app are available on the [Releases page](https://github.com/o-x-e-y/oxeylyzer/releases). Grab the appropriate installer for your platform and run it — no build step required.
+Installers are available on the [Releases page](https://github.com/o-x-e-y/oxeylyzer/releases). Grab the appropriate one for your platform and run it — no build step required. They all have both the desktop app and the REPL:
+
+```
+oxeylyzer          starts the desktop app
+oxeylyzer --gui    starts the desktop app
+oxeylyzer --repl   starts the REPL
+```
+
+- **Linux:** the `.deb` and `.rpm` add `oxeylyzer` to your `PATH`. If you installed the REPL with `cargo install` before, run `cargo uninstall oxeylyzer` first, because it has the same name and would start instead. With the AppImage, use `./oxeylyzer_<version>_amd64.AppImage --repl`.
+- **Nix:** `nix run github:o-x-e-y/oxeylyzer` for the desktop app, `nix run github:o-x-e-y/oxeylyzer -- --repl` for the REPL. Only for `x86_64-linux`.
+- **Windows:** the REPL opens in its own window. `oxeylyzer` isn't in your `PATH`, so press `Win+R` and run `"%LOCALAPPDATA%\oxeylyzer\oxeylyzer.exe" --repl`. If you used the `.msi`, it's `"%PROGRAMFILES%\oxeylyzer\oxeylyzer.exe" --repl`.
+- **macOS:** the program is inside the app. To use it as `oxeylyzer` in a terminal, run this once and open a new terminal:
+  ```bash
+  echo 'alias oxeylyzer=/Applications/oxeylyzer.app/Contents/MacOS/oxeylyzer' >> ~/.zshrc
+  ```
 
 ---
 
@@ -41,7 +55,7 @@ npm run tauri build  # production build
 
 ### Building with cargo
 
-To use the REPL, clone the repo and make sure you have rust nightly installed. If you have, skip the next step.
+The [installers](#downloads) already have the REPL. You can also build only the REPL, which doesn't need any of the GUI's libraries. To do that, clone the repo and make sure you have rust nightly installed. If you have, skip the next step.
 
 To install rust, visit [the official installation page](https://www.rust-lang.org/learn/get-started) and follow the instructions there. When installing, make sure you add rust to PATH. Once you have installed, you may need to restart in order for the command to be recognised. After restarting, you can try running `rustup install nightly` and `rustup default nightly` to make sure the compiler can use all unstable features.
 

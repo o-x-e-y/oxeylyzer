@@ -43,7 +43,7 @@ Five crates:
 - **`oxeylyzer-repl`** — the interactive REPL shell built on `xflags` + `sexp` parsing.
 - **`oxeylyzer-resources`** — resolves platform-specific data directories (layouts, corpora, etc.) and handles downloading/seeding data.
 - **`oxeylyzer-bench`** — terminal suite (ratatui) that benches the `Engine` search algorithms against each other (best score, top-5 mean, duplicate %, layouts/sec; fixed-count `-n` or fixed-time `-t` budgets).
-- **`oxeylyzer-tauri/src-tauri`** — Tauri v2 desktop GUI frontend. Develop with `bun run tauri dev` inside `oxeylyzer-tauri/`.
+- **`oxeylyzer-tauri/src-tauri`** — Tauri v2 desktop GUI frontend. Develop with `bun run tauri dev` inside `oxeylyzer-tauri/`. This is the program in the installers: it starts the REPL with `--repl` (`main.rs`, on Windows in its own console through `console.rs`). `cargo run` only has the REPL.
 
 The root `Cargo.toml` is both the workspace manifest and the binary crate; the binary entry point is `oxeylyzer-repl/src/bin/main.rs`.
 

@@ -28,7 +28,7 @@ stdenv.mkDerivation rec {
 
   installPhase = ''
     mkdir -p $out/bin $out/share/applications $out/share/icons
-    cp usr/bin/oxeylyzer-tauri $out/bin/oxeylyzer
+    cp usr/bin/oxeylyzer* $out/bin/oxeylyzer
     cp usr/share/applications/oxeylyzer.desktop $out/share/applications/
     cp -r usr/share/icons $out/share/
   '';
