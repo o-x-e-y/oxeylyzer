@@ -1,0 +1,45 @@
+name: 'update nix package'
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  update-nix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - uses: cachix/install-nix-action@v32
+
+      - name: update the version and hash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="${TAG#oxeylyzer-v}"
+          url="https://github.com/o-x-e-y/oxeylyzer/releases/download/$TAG/oxeylyzer_${version}_amd64.deb"
+          hash=$(nix store prefetch-file --json "$url" | jq -r .hash)
+          sed -i \
+            -e "s|version = \".*\"|version = \"$version\"|" \
+            -e "s|hash = \".*\"|hash = \"$hash\"|" \
+            nix/package.nix
+          git diff
+
+      - name: check that the package works
+        shell: bash
+        run: |
+          nix build .#default
+          echo quit | ./result/bin/oxeylyzer --repl | tee /dev/stderr | grep "Exiting analyzer"
+
+      - name: push to main
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "update the nix package to ${TAG#oxeylyzer-v}" nix/package.nix
+          git push
