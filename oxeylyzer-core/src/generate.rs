@@ -1356,6 +1356,7 @@ pub mod magic_search;
 mod climber;
 mod rule_index;
 mod swap_table;
+mod trigram_counts;
 mod visited;
 
 mod obsolete;

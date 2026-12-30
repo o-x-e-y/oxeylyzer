@@ -15,7 +15,6 @@
 use libdof::prelude::{Finger, Hand};
 
 use crate::{
-    analyzer_data::AnalyzerData,
     fast_layout::{BigramPair, FastLayout},
     generate::{Oxeylyzer, SMALLEST_SCORE},
     layout::PosPair,
@@ -496,7 +495,18 @@ impl SwapTable {
             .take(analyzer.trigram_precision)
             .collect::<Vec<_>>();
         trigrams.sort_unstable();
-        table.update_counts(data, trigrams.into_iter().copied(), &mut arrangement);
+        table.update_counts(
+            |c| data.get_char_u(c),
+            |a, b| {
+                [
+                    data.get_same_finger_weighted_bigram_u([a, b]),
+                    data.get_stretch_weighted_bigram_u([a, b]),
+                    data.get_bigram_u([a, b]) + data.get_bigram_u([b, a]),
+                ]
+            },
+            trigrams.into_iter().copied(),
+            &mut arrangement,
+        );
 
         Some((table, arrangement))
     }
@@ -527,10 +537,12 @@ impl SwapTable {
         16.0 * (pairs.sum::<f64>() + trigrams + presses) < (1u64 << f64::MANTISSA_DIGITS) as f64
     }
 
-    /// Changes the counts that the score is based on. `trigrams` are the ones that count.
+    /// Changes the counts that the score is based on: how often each character is used, how often two
+    /// are used together for each kind of cost, and the trigrams that count.
     pub fn update_counts(
         &mut self,
-        data: &AnalyzerData,
+        char_count: impl Fn(u8) -> i64,
+        pair_counts: impl Fn(u8, u8) -> [i64; COSTS],
         trigrams: impl Iterator<Item = ([u8; 3], i64)>,
         arrangement: &mut Arrangement,
     ) {
@@ -538,7 +550,7 @@ impl SwapTable {
         self.counts_version += 1;
 
         for (i, &c) in self.chars.iter().enumerate() {
-            let count = data.get_char_u(c);
+            let count = char_count(c);
             self.counts[i] = count as f64;
             self.is_used[i] = count != 0;
         }
@@ -546,10 +558,9 @@ impl SwapTable {
         for (i, &a) in self.chars.iter().enumerate() {
             for (j, &b) in self.chars.iter().enumerate() {
                 let i = i * len + j;
-                let pinky_ring = data.get_bigram_u([a, b]) + data.get_bigram_u([b, a]);
-                self.pairs[0][i] = data.get_same_finger_weighted_bigram_u([a, b]) as f64;
-                self.pairs[1][i] = data.get_stretch_weighted_bigram_u([a, b]) as f64;
-                self.pairs[2][i] = pinky_ring as f64;
+                for (pairs, count) in self.pairs.iter_mut().zip(pair_counts(a, b)) {
+                    pairs[i] = count as f64;
+                }
             }
         }
 
