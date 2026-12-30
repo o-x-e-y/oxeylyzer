@@ -253,19 +253,19 @@ impl TrigramCounts {
     }
 
     /// How much the changes add to the score. Forgets the changes.
-    pub fn gain(&mut self, worth: &Worth) -> i64 {
+    ///
+    /// Trigrams have to be in `changes` when [`Self::can_matter`] is true for them. If that turns out to
+    /// be too few this returns nothing, and it's true for more of them the next time.
+    pub fn gain(&mut self, worth: &Worth) -> Option<i64> {
         self.collect_single_changes();
-        let gain = loop {
-            // How many more trigrams are selected without changing the cutoff
-            let (gain, added) = self.gain_with_same_cutoff(worth);
-            if let Some(correction) = self.cutoff_gain(added, worth) {
-                break gain + correction;
-            }
-            self.sort_near_cutoff(2 * self.near.len());
-        };
-
+        // How many more trigrams are selected without changing the cutoff
+        let (gain, added) = self.gain_with_same_cutoff(worth);
+        let correction = self.cutoff_gain(added, worth);
         self.forget_changes();
-        gain
+        if correction.is_none() {
+            self.sort_near_cutoff(2 * self.near.len());
+        }
+        Some(gain + correction?)
     }
 
     /// The gain when everything above the current cutoff is selected, and how many more trigrams
@@ -796,11 +796,16 @@ mod tests {
                     .collect::<Vec<_>>();
 
                 let gain = score(&changed, precision) - score(&expected, precision);
-                for &(keys, change) in &changes {
-                    counts.change(keys, change);
-                }
-                assert_eq!(counts.gain(&all_worths), gain);
-                assert_eq!(counts.gain(&all_worths), 0);
+                let calculated = loop {
+                    for &(keys, change) in &changes {
+                        counts.change(keys, change);
+                    }
+                    if let Some(gain) = counts.gain(&all_worths) {
+                        break gain;
+                    }
+                };
+                assert_eq!(calculated, gain);
+                assert_eq!(counts.gain(&all_worths), Some(0));
 
                 if round % 3 == 0 {
                     for &(keys, change) in &changes {

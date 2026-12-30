@@ -99,7 +99,7 @@ impl LettersAfter {
         counts.next_to.extend(next_to);
 
         clear(&mut counts.as_first, keys.len() * row_len);
-        for &second in index.followers.get(pair) {
+        for &(second, _) in index.followers.get(pair) {
             let row = keys.get(letter, second) as usize * row_len;
             let row = &mut counts.as_first[row..];
             let windows = index.windows_with(pair, second);

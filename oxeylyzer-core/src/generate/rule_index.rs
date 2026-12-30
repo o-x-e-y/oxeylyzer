@@ -6,7 +6,7 @@ use crate::{
     magic::ContextCounts,
 };
 use itertools::Itertools;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 /// Two characters in a row. A rule `a -> b` is about the pair `(a, b)`.
 pub(crate) type Pair = (u8, u8);
@@ -65,8 +65,9 @@ impl<T> ByPair<T> {
 /// N-grams are written as `[p, a, q, c]`, where `p` and `q` come directly before `a` and `c`.
 pub(crate) struct RuleIndex {
     pub context_counts: Arc<ContextCounts>,
-    /// Which characters come directly after each pair, with another one after that.
-    pub followers: ByPair<u8>,
+    /// Which characters come directly after each pair, with another one after that. Also the highest of
+    /// [`Self::windows_with`] for those.
+    pub followers: ByPair<(u8, i32)>,
     /// How often each character comes directly after a pair, by the number of the pair and then the
     /// character.
     after: Box<[i32]>,
@@ -82,8 +83,10 @@ pub(crate) struct RuleIndex {
     /// Pairs that a rule, swap or chiral key can be about are numbered too, by both characters.
     pair_numbers: Box<[u16]>,
     pair_amount: usize,
-    /// The first ones are the common ones.
+    /// The first ones are the common ones, in order of their second character.
     pub common_amount: usize,
+    /// The common pairs with each second character.
+    common_with_second: Vec<Range<usize>>,
     /// How often `[p, a, b, c]` occurs, by the pair `(p, a)` and then `b` and `c`.
     windows: Box<[i32]>,
     /// How long the part of `windows` for each `b` is.
@@ -91,6 +94,9 @@ pub(crate) struct RuleIndex {
     /// Most of the trigrams that each pair is in, by the number of the pair. By which place the pair
     /// is typed in, so its second character is the first, second or third key of the trigram.
     pub common_windows: [ByPair<Window>; 3],
+    /// Which common pairs have a window with each other pair in it, by the index of that pair in
+    /// [`Window::others`]. As a bit for each common pair.
+    window_users: Box<[u64]>,
     /// How often two pairs occur together, by the one that is not in question and then the one that
     /// is.
     pub pairs_together: Box<[BothWays]>,
@@ -138,10 +144,11 @@ impl RuleIndex {
         let between_chars = in_corpus.clone().cartesian_product(in_corpus);
         let to_chiral = (0..len as u8).cartesian_product(chiral.iter().copied());
         let is_common = |&(a, b): &Pair| context_counts.pair((a, b)) >= common_count;
-        let (common, others) = between_chars
+        let (mut common, others) = between_chars
             .chain(to_chiral)
             .unique()
             .partition::<Vec<_>, _>(is_common);
+        common.sort_by_key(|(a, b)| (*b, *a));
         let pair_amount = common.len() + others.len();
         let mut pair_numbers = vec![NO_PAIR; len * len];
         for (&(a, b), number) in common.iter().chain(&others).zip(0..) {
@@ -152,9 +159,20 @@ impl RuleIndex {
             i => Some(i as usize),
         };
 
+        let mut common_with_second = vec![0..0; len];
+        for (number, (_, b)) in common.iter().enumerate() {
+            let range = &mut common_with_second[*b as usize];
+            if range.end == 0 {
+                range.start = number;
+            }
+            range.end = number + 1;
+        }
+
         let trigram_total = middles.clone().map(|(_, count)| count).sum::<i64>();
         let needed = (trigram_total / COMMON_WINDOW_FRACTION).max(1);
         let mut common_windows = [(); 3].map(|_| Vec::new());
+        let user_words = common.len().div_ceil(64);
+        let mut window_users = vec![0; len * len * user_words];
         for &([p, a, b, c], count) in middles.clone().filter(|(_, count)| *count >= needed) {
             let count = count as f32;
             let pairs = [(p, a), (a, b), (b, c)];
@@ -163,6 +181,11 @@ impl RuleIndex {
             for ((windows, (a, b)), others) in common_windows.iter_mut().zip(pairs).zip(others) {
                 if let Some(pair) = pair_number(a, b) {
                     windows.push((pair, Window { others, count }));
+                    if pair < common.len() {
+                        for i in others {
+                            window_users[i as usize * user_words + pair / 64] |= 1 << (pair % 64);
+                        }
+                    }
                 }
             }
         }
@@ -176,9 +199,10 @@ impl RuleIndex {
         }
 
         let rows = windows.chunks_exact(row_len).enumerate();
-        let followers = rows
-            .filter(|(_, row)| row.iter().any(|count| *count != 0))
-            .map(|(i, _)| (i / len, (i % len) as u8))
+        let highest = rows.map(|(i, row)| (i, row.iter().copied().max().unwrap_or(0)));
+        let followers = highest
+            .filter(|(_, highest)| *highest != 0)
+            .map(|(i, highest)| (i / len, ((i % len) as u8, highest)))
             .collect();
 
         let mut after = vec![0; pair_amount * row_len];
@@ -230,6 +254,8 @@ impl RuleIndex {
             pair_numbers: pair_numbers.into(),
             pair_amount,
             common_amount: common.len(),
+            common_with_second,
+            window_users: window_users.into(),
             windows: windows.into(),
             row_len,
             common_windows: common_windows.map(|w| ByPair::new(w, pair_amount)),
@@ -269,6 +295,17 @@ impl RuleIndex {
                 std::array::from_fn(|i| if i < 4 { after[i] } else { before[i - 4] } as i32)
             })
             .collect()
+    }
+
+    /// The numbers of the common pairs with this second character.
+    pub fn common_with_second(&self, c: u8) -> Range<usize> {
+        self.common_with_second[c as usize].clone()
+    }
+
+    /// Which common pairs have a window with this other pair in it, as a bit for each of them.
+    pub fn window_users(&self, other: usize) -> &[u64] {
+        let words = self.common_amount.div_ceil(64);
+        &self.window_users[other * words..][..words]
     }
 
     /// The common pairs, in order of their numbers.

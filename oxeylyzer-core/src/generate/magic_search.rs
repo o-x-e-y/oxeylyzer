@@ -570,6 +570,8 @@ struct State<'a> {
     tracked_pairs: usize,
     /// How often some pairs are next to each key, by the pair and then the key.
     pair_rows: Vec<BothWays>,
+    /// See [`Self::find_highest_additions`].
+    highest_additions: Box<[i32; 256]>,
     letters_after: LettersAfter,
     /// How often each pair of keys occurs together, by [`RuleIndex::number`].
     key_pairs: Box<[BothWays]>,
@@ -610,7 +612,9 @@ struct State<'a> {
     /// Skipgrams are weighed and added up.
     weighed_pairs: Vec<f32>,
     bigrams_with_key: Vec<f32>,
-    typing_fingers: Vec<u8>,
+    typing_fingers: Box<[u8]>,
+    /// The common pairs for which `estimates_by_finger` has to be updated, as a bit for each of them.
+    outdated_estimates: Vec<u64>,
     /// The trigram scores of each common pair for each finger, by the finger and then the pair.
     estimates_by_finger: Vec<f32>,
     /// See [`Self::estimate`].
@@ -653,6 +657,7 @@ impl<'a> State<'a> {
                 None => search.index.pair_amount(),
             },
             pair_rows: Vec::new(),
+            highest_additions: Box::new([0; 256]),
             letters_after: LettersAfter::default(),
             key_pairs: search.key_pairs.clone(),
             rules: search.fixed_rules.clone(),
@@ -675,7 +680,9 @@ impl<'a> State<'a> {
             usage_costs: Vec::new(),
             weighed_pairs: vec![0.0; size * search.pair_stride()],
             bigrams_with_key: vec![0.0; size * search.pair_stride()],
-            typing_fingers: Vec::new(),
+            typing_fingers: vec![NO_FINGER as u8; search.index.len().pow(2)].into(),
+            // Everything is 0 without any fingers
+            outdated_estimates: vec![0; search.index.common_amount.div_ceil(64)],
             estimates_by_finger: vec![0.0; (search.column_amount + 1) * search.pair_stride()],
             estimates: vec![0.0; size * search.pair_stride()],
             candidate_changes: Vec::new(),
@@ -1685,13 +1692,21 @@ impl<'a> State<'a> {
             }
         }
 
-        // The finger that types each character after each other one
+        // Trigrams only have to be estimated again for pairs that are next to one that is typed with
+        // another finger than the last time
         let fingers = &self.fingers;
-        self.typing_fingers.clear();
-        for previous in 0..len as u8 {
-            let keys = (0..len as u8).map(|c| self.keys.get(previous, c));
-            self.typing_fingers
-                .extend(keys.map(|key| fingers[key as usize]));
+        for previous in 0..len {
+            let typing_fingers = &mut self.typing_fingers[previous * len..][..len];
+            for (c, finger) in typing_fingers.iter_mut().enumerate() {
+                let new = fingers[self.keys.get(previous as u8, c as u8) as usize];
+                if *finger != new {
+                    *finger = new;
+                    let users = index.window_users(previous * len + c);
+                    for (outdated, users) in self.outdated_estimates.iter_mut().zip(users) {
+                        *outdated |= users;
+                    }
+                }
+            }
         }
 
         match self.search.column_amount {
@@ -1699,21 +1714,29 @@ impl<'a> State<'a> {
             _ => self.estimate_trigrams::<COLUMNS>(),
         }
 
-        let padded = index.common_amount.next_multiple_of(PAIR_CHUNK);
+        // Without swaps, a letter is only typed with its own key or a magic key
+        let is_swapped = self.search.max_swaps.is_some() || !self.search.fixed_moves.is_empty();
+        let needs_all = is_swapped || !self.search.chiral.keys.is_empty();
         for (number, key) in used_keys() {
-            let estimates = &mut self.estimates[number * stride..][..padded];
+            let pairs = match needs_all || key >= index.len() {
+                true => 0..index.common_amount,
+                false => index.common_with_second(key as u8),
+            };
+            let start = pairs.start / PAIR_CHUNK * PAIR_CHUNK;
+            let end = pairs.end.next_multiple_of(PAIR_CHUNK);
+            let estimates = &mut self.estimates[number * stride..][start..end];
             estimates.fill(0.0);
             for (costs, counts) in [
                 (&self.key_costs[number], &self.weighed_pairs),
                 (&self.pinky_ring_costs[number], &self.bigrams_with_key),
             ] {
-                add_products(estimates, costs, counts, stride);
+                add_products(estimates, costs, &counts[start..], stride);
             }
 
             let column = self.search.columns[self.fingers[key] as usize];
-            let by_finger = &self.estimates_by_finger[column * stride..][..padded];
+            let by_finger = &self.estimates_by_finger[column * stride..][start..end];
             let usage_cost = self.usage_costs[number];
-            let counts = &self.search.common_pair_counts;
+            let counts = &self.search.common_pair_counts[start..];
             for ((estimate, trigrams), count) in estimates.iter_mut().zip(by_finger).zip(counts) {
                 *estimate += trigrams + count * usage_cost;
             }
@@ -1727,14 +1750,19 @@ impl<'a> State<'a> {
         let scores = self.search.scores_by_finger.as_chunks::<C>().0;
         let scores = scores.as_chunks::<{ (NO_FINGER + 1).pow(2) }>().0;
 
-        for pair in 0..index.common_amount {
-            let mut by_finger = [0.0; C];
-            for (windows, scores) in index.common_windows.iter().zip(scores) {
-                let windows = windows.get(pair);
-                add_windows(&mut by_finger, windows, scores, &self.typing_fingers);
-            }
-            for (column, score) in by_finger.into_iter().enumerate() {
-                self.estimates_by_finger[column * stride + pair] = score;
+        for (word, outdated) in self.outdated_estimates.iter_mut().enumerate() {
+            while *outdated != 0 {
+                let pair = word * 64 + outdated.trailing_zeros() as usize;
+                *outdated &= *outdated - 1;
+
+                let mut by_finger = [0.0; C];
+                for (windows, scores) in index.common_windows.iter().zip(scores) {
+                    let windows = windows.get(pair);
+                    add_windows(&mut by_finger, windows, scores, &self.typing_fingers);
+                }
+                for (column, score) in by_finger.into_iter().enumerate() {
+                    self.estimates_by_finger[column * stride + pair] = score;
+                }
             }
         }
     }
@@ -2139,22 +2167,54 @@ impl<'a> State<'a> {
     /// The gain from trigrams. A trigram can also start or stop being one of the
     /// `trigram_precision` most frequent ones, which decides whether others are in there.
     fn trigram_gain(&mut self, moves: &[Move]) -> i64 {
-        for m in moves {
-            self.set_key(m.pair, m.new_key);
-            self.change_trigrams(m);
-        }
-        for m in moves.iter().rev() {
-            self.set_key(m.pair, m.old_key);
-        }
+        self.find_highest_additions(moves);
+        loop {
+            for m in moves {
+                self.set_key(m.pair, m.new_key);
+                self.change_trigrams(m, true);
+            }
+            for m in moves.iter().rev() {
+                self.set_key(m.pair, m.old_key);
+            }
 
-        self.trigrams.gain(&Worth {
-            fingers: &self.fingers,
-            scores: &self.search.trigram_scores,
-            finger_count: NO_FINGER + 1,
-        })
+            let worth = Worth {
+                fingers: &self.fingers,
+                scores: &self.search.trigram_scores,
+                finger_count: NO_FINGER + 1,
+            };
+            if let Some(gain) = self.trigrams.gain(&worth) {
+                return gain;
+            }
+        }
     }
 
-    /// Updates the trigram counts for a pair that is typed with a different key now.
+    /// Finds out how much trigrams can increase with each second key, for [`Self::change_trigrams`].
+    fn find_highest_additions(&mut self, moves: &[Move]) {
+        let index = &self.search.index;
+        self.highest_additions.fill(0);
+
+        for m in moves {
+            for &(b, highest) in index.followers.get(index.pair_number(m.pair)) {
+                let second = self.keys.get(m.pair.1, b);
+                let addition = &mut self.highest_additions[second as usize];
+                *addition = addition.saturating_add(highest);
+            }
+        }
+        // These keys can be the second one because of something else as well
+        for m in moves {
+            let previous = m.pair.0;
+            let keys = self.moved_from[previous as usize]
+                .iter()
+                .map(|(_, key)| *key);
+            for key in keys.chain([previous, m.old_key, m.new_key]) {
+                self.highest_additions[key as usize] = i32::MAX;
+            }
+        }
+    }
+
+    /// Updates the trigram counts for a pair that is typed with a different key now. With
+    /// `only_important`, that can leave out trigrams that never become frequent enough to matter for
+    /// the gain, given what [`Self::find_highest_additions`] was called for.
     fn change_trigrams(
         &mut self,
         &Move {
@@ -2162,10 +2222,15 @@ impl<'a> State<'a> {
             old_key,
             new_key,
         }: &Move,
+        only_important: bool,
     ) {
         let index = &self.search.index;
         let keys = &self.keys;
         let trigrams = &mut self.trigrams;
+        let can_skip = |trigrams: &TrigramCounts, first: u8, second: u8| {
+            let added = self.highest_additions[second as usize];
+            only_important && !trigrams.can_matter(first, second, added)
+        };
         let number = index.pair_number(pair);
         let (p, o) = pair;
         // The keys that type another pair in the same trigram, before and after
@@ -2177,11 +2242,15 @@ impl<'a> State<'a> {
 
         // The first key of the trigram. Most of the others are typed with their own key, so this
         // starts as if all of the third ones are.
-        for &b in index.followers.get(number) {
+        for &(b, _) in index.followers.get(number) {
             let counts = index.windows_with(number, b);
             let (old_second, new_second) = both_keys(o, b);
-            trigrams.subtract_row(old_key, old_second, counts);
-            trigrams.add_row(new_key, new_second, counts);
+            if !can_skip(trigrams, old_key, old_second) {
+                trigrams.subtract_row(old_key, old_second, counts);
+            }
+            if !can_skip(trigrams, new_key, new_second) {
+                trigrams.add_row(new_key, new_second, counts);
+            }
         }
         let is_moved = |other: &&Pair| **other != pair;
         for &(b, c) in self.moved_pairs.iter().filter(is_moved).chain([&pair]) {
@@ -2189,10 +2258,14 @@ impl<'a> State<'a> {
             if count != 0 {
                 let (old_second, new_second) = both_keys(o, b);
                 let (old_third, new_third) = both_keys(b, c);
-                trigrams.change([old_key, old_second, c], count);
-                trigrams.change([old_key, old_second, old_third], -count);
-                trigrams.change([new_key, new_second, c], -count);
-                trigrams.change([new_key, new_second, new_third], count);
+                if !can_skip(trigrams, old_key, old_second) {
+                    trigrams.change([old_key, old_second, c], count);
+                    trigrams.change([old_key, old_second, old_third], -count);
+                }
+                if !can_skip(trigrams, new_key, new_second) {
+                    trigrams.change([new_key, new_second, c], -count);
+                    trigrams.change([new_key, new_second, new_third], count);
+                }
             }
         }
 
@@ -2284,7 +2357,7 @@ impl<'a> State<'a> {
             self.change_key_pairs(m);
             move_pairs(index, m, &mut self.pairs_with_key, self.tracked_pairs);
             self.set_key(m.pair, m.new_key);
-            self.change_trigrams(m);
+            self.change_trigrams(m, false);
         }
         self.trigrams.apply();
 
