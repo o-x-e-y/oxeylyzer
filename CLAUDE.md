@@ -75,9 +75,9 @@ Scoring is integer-only (`i64`). Weights are scaled by 100× at startup and bake
 - `per_char_trigrams: HashMap<[u8; 2], TrigramData>` — trigrams grouped by character pair so a swap only re-evaluates the ~1% of trigrams that could have changed.
 - `trigram_patterns: Arc<[TrigramPattern; 1000]>` — lookup table: `finger_a * 100 + finger_b * 10 + finger_c → TrigramPattern`. Zero branching.
 
-### Magic keys, adaptive swaps and chiral keys
+### Magic keys, adaptive swaps, chiral keys and dead keys
 
-The key that types a character is a function of that character and the one before it (`KeyTable` in `magic.rs`). `Oxeylyzer::for_layout` rewrites the corpus counts into key press counts for a layout with `ContextCounts`, exactly, and scoring doesn't know about any of it. See `docs/magic-keys.md`, `docs/adaptive-swaps.md`, `docs/chiral-keys.md` and `docs/generation-speed.md`. After changing anything in generation, compare with a reference checkout: `oxeylyzer-bench/verify-magic.sh` and `verify-rules.sh`.
+The key that types a character is a function of that character and the one before it (`KeyTable` in `magic.rs`). `Oxeylyzer::for_layout` rewrites the corpus counts into key press counts for a layout with `ContextCounts`, exactly, and scoring doesn't know about any of it. Dead keys (`dead.rs`) type one character with up to three presses, which is exact except for the longer skipgrams. See `docs/magic-keys.md`, `docs/adaptive-swaps.md`, `docs/chiral-keys.md`, `docs/dead-keys.md` and `docs/generation-speed.md`. After changing anything in generation, compare with a reference checkout: `oxeylyzer-bench/verify-magic.sh` and `verify-rules.sh`.
 
 ### Generation algorithm
 
