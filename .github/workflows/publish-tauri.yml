@@ -4,67 +4,148 @@ on:
   push:
     tags:
       - 'v*'
+  # Builds and checks the installers without releasing them
+  pull_request:
+    paths:
+      - '.github/workflows/publish-tauri.yml'
+      - 'oxeylyzer-tauri/src-tauri/Cargo.toml'
+      - 'oxeylyzer-tauri/src-tauri/tauri.conf.json'
+      - 'oxeylyzer-tauri/src-tauri/src/main.rs'
+      - 'oxeylyzer-tauri/src-tauri/src/console.rs'
 
-# This is the example from the readme.
-# On each push to the `release` branch it will create or update a GitHub release, build your app, and upload the artifacts to the release.
+permissions:
+  contents: read
 
 jobs:
-  publish-tauri:
-    permissions:
-      contents: write
+  build:
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: 'macos-latest' # for Arm based macs (M1 and above).
-            args: '--target aarch64-apple-darwin'
+            target: aarch64-apple-darwin
+            name: aarch64
           - platform: 'macos-latest' # for Intel based macs.
-            args: '--target x86_64-apple-darwin'
-          - platform: 'ubuntu-latest' # for Tauri v1 you could replace this with ubuntu-20.04.
-            args: ''
+            target: x86_64-apple-darwin
+            name: x64
+          - platform: 'ubuntu-latest'
+            target: x86_64-unknown-linux-gnu
+            name: linux
           - platform: 'windows-latest'
-            args: ''
+            target: x86_64-pc-windows-msvc
+            name: windows
 
     runs-on: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUNDLE: target/${{ matrix.target }}/release/bundle
     steps:
-      - uses: actions/checkout@v6
-        
+      - uses: actions/checkout@v7
+
       - name: install bun
         uses: oven-sh/setup-bun@v2
 
       - name: install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          # Those targets are only used on macos runners so it's in an `if` to slightly speed up windows and linux builds.
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-          
-      - uses: actions/cache@v4
+          targets: ${{ matrix.target }}
+
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-${{ matrix.target }}-publish-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ matrix.target }}-publish-
+
+      # The cache can have installers of an older version
+      - name: remove old installers
+        run: rm -rf "$BUNDLE"
 
       - name: install dependencies (ubuntu only)
-        if: matrix.platform == 'ubuntu-latest' # This must match the platform value defined above.
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: install frontend dependencies
-        run: bun install # change this to npm, pnpm or bun depending on which one you use.
+        run: bun install
         working-directory: oxeylyzer-tauri
 
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: build the installers
+        run: bun tauri build --target ${{ matrix.target }}
+        working-directory: oxeylyzer-tauri
+
+      - name: check that the REPL starts (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ./"$BUNDLE"/deb/*.deb
+          echo quit | oxeylyzer --repl | tee /dev/stderr | grep "Exiting analyzer"
+          echo quit | "$BUNDLE"/appimage/*.AppImage --appimage-extract-and-run --repl | tee /dev/stderr | grep "Exiting analyzer"
+
+      - name: check that the REPL starts (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          echo quit | "$BUNDLE"/macos/oxeylyzer.app/Contents/MacOS/oxeylyzer --repl | tee /dev/stderr | grep "Exiting analyzer"
+          tar czf "$BUNDLE/macos/oxeylyzer_${{ matrix.name }}.app.tar.gz" -C "$BUNDLE/macos" oxeylyzer.app
+
+      - name: check that the REPL starts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-Item "$env:BUNDLE/nsis/*-setup.exe"
+          Start-Process $setup -ArgumentList '/S' -Wait
+          $exe = "$env:LOCALAPPDATA\oxeylyzer\oxeylyzer.exe"
+
+          $output = 'quit' | & $exe --repl | Out-String
+          $output
+          if ($output -notmatch 'Exiting analyzer') { throw 'the REPL did not start with piped input' }
+
+          # Without a pipe it has to open a console window and wait for input there
+          $repl = Start-Process $exe -ArgumentList '--repl' -PassThru
+          Start-Sleep 10
+          $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($repl.Id)"
+          $children | Format-Table Name, CommandLine
+          if ($repl.HasExited) { throw 'the REPL exited' }
+          if ($children.Name -notcontains 'conhost.exe') { throw 'the REPL has no console' }
+          Stop-Process $repl
+
+      - uses: actions/upload-artifact@v7
         with:
-          projectPath: oxeylyzer-tauri
-          tagName: oxeylyzer-v__VERSION__ # the action automatically replaces \_\_VERSION\_\_ with the app version.
-          releaseName: 'Oxeylyzer v__VERSION__'
-          releaseBody: 'See the `Assets` to download and install the version you need.'
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
+          name: installers-${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            ${{ env.BUNDLE }}/deb/*.deb
+            ${{ env.BUNDLE }}/rpm/*.rpm
+            ${{ env.BUNDLE }}/appimage/*.AppImage
+            ${{ env.BUNDLE }}/dmg/*.dmg
+            ${{ env.BUNDLE }}/macos/*.app.tar.gz
+            ${{ env.BUNDLE }}/nsis/*-setup.exe
+            ${{ env.BUNDLE }}/msi/*.msi
+
+  release:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: installers
+
+      - name: make a draft release with the installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version oxeylyzer-tauri/src-tauri/tauri.conf.json)
+          find installers -type f -print0 | xargs -0 gh release create "oxeylyzer-v$version" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "Oxeylyzer v$version" \
+            --notes 'See the `Assets` to download and install the version you need.'
