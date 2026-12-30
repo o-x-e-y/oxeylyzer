@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -20,7 +20,7 @@ use oxeylyzer_core::{
     },
     layout::{Layout, LayoutMetadata, PosPair},
     rayon::{
-        self, ThreadPoolBuilder,
+        ThreadPoolBuilder,
         iter::{Either, IntoParallelRefIterator, ParallelIterator},
     },
     rule_usage::RuleUsage,
@@ -1267,24 +1267,21 @@ fn run_generation(
         .map_err(|e| format!("Failed to start worker threads: {e}"))?;
 
     pool.install(|| {
-        // Generate in parallel batches, checking the cancel flag between
-        // batches — this is what makes cancellation actually stop the work
-        // instead of merely discarding its results.
-        let batch = rayon::current_num_threads();
-        let mut results = Vec::new();
-        let mut last_emit = std::time::Instant::now();
-
-        while results.len() < run.count && !run.cancel.load(Ordering::Relaxed) {
-            let n = batch.min(run.count - results.len());
-            let layouts = search.generate_n(n, &base, &pins);
-            let layouts = layouts.collect::<oxeylyzer_core::Result<Vec<_>>>();
-            results.extend(layouts.map_err(|e| e.to_string())?);
-
-            if last_emit.elapsed() >= Duration::from_millis(200) {
-                last_emit = std::time::Instant::now();
-                on_progress(results.len());
+        let done = AtomicUsize::new(0);
+        let last_emit = Mutex::new(std::time::Instant::now());
+        let layouts = search.generate_n(run.count, &base, &pins).inspect(|_| {
+            done.fetch_add(1, Ordering::Relaxed);
+            // Fast algorithms finish thousands of layouts every second
+            if let Ok(mut last_emit) = last_emit.try_lock()
+                && last_emit.elapsed() >= Duration::from_millis(200)
+            {
+                *last_emit = std::time::Instant::now();
+                on_progress(done.load(Ordering::Relaxed));
             }
-        }
+        });
+        let results = layouts
+            .collect::<oxeylyzer_core::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
 
         let layouts = best_first(results).into_iter().take(50);
         let layouts = layouts.map(|(_, layout)| layout.into()).collect();
@@ -2114,6 +2111,7 @@ mod tests {
                 results.len()
             );
             assert!(cancelled);
+            assert!(!results.is_empty());
             assert!(
                 latency < Duration::from_secs(10),
                 "{algorithm:?} took {latency:?}"
@@ -2289,6 +2287,30 @@ mod tests {
             start.elapsed()
         };
         assert!(time(true) * 2 < time(false));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn progress_is_shown_for_each_layout() {
+        let (state, root) = state_with_rules("progress");
+        let threads = std::thread::available_parallelism().unwrap().get();
+        let run = GenerateRun {
+            max_rules: Some(10),
+            max_swaps: Some(8),
+            ..run_for(&state, "opal", Algorithm::default(), 2 * threads)
+        };
+        let shown = Mutex::new(Vec::new());
+        let (results, cancelled) =
+            run_generation(&run, &|done| shown.lock().unwrap().push(done)).unwrap();
+
+        assert!(!cancelled);
+        assert!(!results.is_empty());
+        let shown = shown.into_inner().unwrap();
+        assert!(shown.is_sorted());
+        if threads > 1 {
+            assert!(shown.iter().any(|done| done % threads != 0), "{shown:?}");
+        }
 
         std::fs::remove_dir_all(root).unwrap();
     }
