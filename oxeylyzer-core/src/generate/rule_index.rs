@@ -1,7 +1,10 @@
 //! Counts that are needed to find out what changing a magic rule does. These are the same for every
 //! search, so they are made once for a layout and then only read.
 
-use crate::{OxeylyzerError, Result, analyzer_data::AnalyzerData, magic::ContextCounts};
+use crate::{
+    OxeylyzerError, Result, analyzer_data::AnalyzerData, generate::trigram_counts::CHUNK,
+    magic::ContextCounts,
+};
 use itertools::Itertools;
 use std::sync::Arc;
 
@@ -59,8 +62,8 @@ impl<T> ByPair<T> {
 /// N-grams are written as `[p, a, q, c]`, where `p` and `q` come directly before `a` and `c`.
 pub(crate) struct RuleIndex {
     pub context_counts: Arc<ContextCounts>,
-    /// How often two characters come after each pair, with the first of them directly after it.
-    pub followers: ByPair<([u8; 2], i32)>,
+    /// Which characters come directly after each pair, with another one after that.
+    pub followers: ByPair<u8>,
     /// How often each character comes directly after a pair, and directly before it.
     pub neighbors: [ByPair<(u8, i32)>; 2],
 
@@ -74,7 +77,9 @@ pub(crate) struct RuleIndex {
     pair_numbers: Box<[u16]>,
     pair_amount: usize,
     /// How often `[p, a, b, c]` occurs, by the pair `(p, a)` and then `b` and `c`.
-    windows: Box<[u32]>,
+    windows: Box<[i32]>,
+    /// How long the part of `windows` for each `b` is.
+    row_len: usize,
     /// Most of the trigrams that each pair is in, by the number of the pair. By which place the pair
     /// is typed in, so its second character is the first, second or third key of the trigram.
     pub common_windows: [ByPair<Window>; 3],
@@ -152,14 +157,19 @@ impl RuleIndex {
             }
         }
 
-        let mut windows = vec![0; pair_amount * len * len];
-        let mut followers = Vec::new();
+        let row_len = len.next_multiple_of(CHUNK);
+        let mut windows = vec![0; pair_amount * len * row_len];
         for &([p, a, b, c], count) in middles.clone() {
             if let Some(pair) = pair_number(p, a) {
-                windows[(pair * len + b as usize) * len + c as usize] = count as u32;
-                followers.push((pair, ([b, c], count as i32)));
+                windows[(pair * len + b as usize) * row_len + c as usize] = count as i32;
             }
         }
+
+        let rows = windows.chunks_exact(row_len).enumerate();
+        let followers = rows
+            .filter(|(_, row)| row.iter().any(|count| *count != 0))
+            .map(|(i, _)| (i / len, (i % len) as u8))
+            .collect();
 
         let mut neighbors = [(); 2].map(|_| Vec::new());
         for (i, &count) in trigram_counts.iter().enumerate().filter(|(_, n)| **n != 0) {
@@ -207,6 +217,7 @@ impl RuleIndex {
             pair_numbers: pair_numbers.into(),
             pair_amount,
             windows: windows.into(),
+            row_len,
             common_windows: common_windows.map(|w| ByPair::new(w, pair_amount)),
             pairs_together: pairs_together.into(),
             pairs_with_char: pairs_with_char.into(),
@@ -271,7 +282,13 @@ impl RuleIndex {
     /// How often `[p, a, b, c]` occurs. `(p, a)` must have a number.
     #[inline]
     pub fn window(&self, pair: Pair, b: u8, c: u8) -> i32 {
-        let i = (self.pair_number(pair) * self.len + b as usize) * self.len + c as usize;
-        self.windows[i] as i32
+        self.windows_with(self.pair_number(pair), b)[c as usize]
+    }
+
+    /// How often `[p, a, b, c]` occurs by `c`, for the number of the pair `(p, a)`.
+    #[inline]
+    pub fn windows_with(&self, pair_number: usize, b: u8) -> &[i32] {
+        let start = (pair_number * self.len + b as usize) * self.row_len;
+        &self.windows[start..start + self.row_len]
     }
 }

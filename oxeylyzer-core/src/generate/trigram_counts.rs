@@ -11,11 +11,15 @@ type Entry = u64;
 /// Lower than every trigram that occurs, and higher than those that don't.
 const ANY: Entry = 1 << 32;
 
+/// How many trigrams with the same first two keys are looked at together. Rows are padded to a
+/// multiple of this.
+pub(crate) const CHUNK: usize = 16;
+
 /// How many trigrams on either side of the last selected one to keep in order at first.
 const RADIUS: usize = 512;
 
 #[inline]
-fn entry(index: usize, count: u32) -> Entry {
+fn entry(index: usize, count: i32) -> Entry {
     (count as u64) << 32 | !(index as u32) as u64
 }
 
@@ -34,6 +38,68 @@ fn keys_of(index: usize, bits: u32) -> [u8; 3] {
     [index >> (2 * bits), index >> bits & mask, index & mask].map(|key| key as u8)
 }
 
+#[inline]
+fn chunk(table: &[i32], start: usize) -> &[i32; CHUNK] {
+    let chunk = table[start..].first_chunk();
+    chunk.expect("rows are padded")
+}
+
+/// Which of these trigrams change while being frequent enough to be near the cutoff or selected,
+/// before or after that.
+#[inline]
+fn changes_that_matter(
+    counts: &[i32; CHUNK],
+    changes: &[i32; CHUNK],
+    lowest_count: i32,
+) -> impl Iterator<Item = usize> + use<> {
+    let mut matters = 0u32;
+    for (i, (count, change)) in counts.iter().zip(changes).enumerate() {
+        let is_frequent = (*count >= lowest_count) | (count.wrapping_add(*change) >= lowest_count);
+        matters |= ((is_frequent & (*change != 0)) as u32) << i;
+    }
+
+    std::iter::from_fn(move || {
+        let next = matters.trailing_zeros() as usize;
+        matters &= matters.wrapping_sub(1);
+        (next < CHUNK).then_some(next)
+    })
+}
+
+/// What trigrams are worth, by the fingers that keys are on.
+pub(crate) struct Worth<'a> {
+    /// The finger of each key.
+    pub fingers: &'a [u8],
+    /// The score for each combination of three fingers.
+    pub scores: &'a [i64],
+    pub finger_count: usize,
+}
+
+/// The same for trigrams with a certain first and second key.
+struct WorthOfRow<'a> {
+    fingers: &'a [u8],
+    scores: &'a [i64],
+}
+
+impl<'a> Worth<'a> {
+    #[inline]
+    fn row(&self, first: u8, second: u8) -> WorthOfRow<'a> {
+        let [first, second] = [first, second].map(|key| self.fingers[key as usize] as usize);
+        let start = (first * self.finger_count + second) * self.finger_count;
+
+        WorthOfRow {
+            fingers: self.fingers,
+            scores: &self.scores[start..][..self.finger_count],
+        }
+    }
+}
+
+impl WorthOfRow<'_> {
+    #[inline]
+    fn of(&self, third: usize) -> i64 {
+        self.scores[self.fingers[third] as usize]
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TrigramCounts {
     /// How many bits an index has for each key.
@@ -41,7 +107,8 @@ pub(crate) struct TrigramCounts {
     len: usize,
     /// How many trigrams to select.
     precision: usize,
-    counts: Box<[u32]>,
+    /// Never negative, but comparing is faster with a sign.
+    counts: Box<[i32]>,
     /// How many trigrams occur at all.
     total: usize,
 
@@ -57,11 +124,10 @@ pub(crate) struct TrigramCounts {
 
     /// How much the count of each trigram changes. All zeros when not in use.
     changes: Box<[i32]>,
-    /// The trigrams that have changed. Can have the same one multiple times, also if it doesn't
-    /// change in the end.
-    changed: Vec<u32>,
-    /// What is in `changes`, without those duplicates.
-    net_changes: Vec<(u32, i32)>,
+    /// The first two keys of the trigrams that can have changed, as the index with 0 for the third
+    /// key.
+    changed_rows: Vec<u32>,
+    is_changed_row: Box<[bool]>,
     /// Changed trigrams that are now on each side of the cutoff.
     selected: Vec<Entry>,
     not_selected: Vec<Entry>,
@@ -73,7 +139,7 @@ impl TrigramCounts {
         trigrams: impl Iterator<Item = ([u8; 3], i64)>,
         precision: usize,
     ) -> Self {
-        let bits = len.next_power_of_two().ilog2();
+        let bits = len.max(CHUNK).next_power_of_two().ilog2();
         let size = 1 << (3 * bits);
         let mut counts = Self {
             bits,
@@ -87,14 +153,14 @@ impl TrigramCounts {
             before: 0,
             cutoff: 0,
             changes: vec![0; size].into(),
-            changed: Vec::new(),
-            net_changes: Vec::new(),
+            changed_rows: Vec::new(),
+            is_changed_row: vec![false; 1 << (2 * bits)].into(),
             selected: Vec::new(),
             not_selected: Vec::new(),
         };
         for (keys, count) in trigrams {
             let i = counts.index(keys);
-            counts.counts[i] = count as u32;
+            counts.counts[i] = count as i32;
             counts.total += (count != 0) as usize;
         }
         counts.sort_near_cutoff(RADIUS);
@@ -111,72 +177,123 @@ impl TrigramCounts {
         keys_of(index, self.bits)
     }
 
+    /// The changes for all trigrams with these first two keys.
+    #[inline]
+    fn row_to_change(&mut self, first: u8, second: u8) -> &mut [i32] {
+        let row = (first as usize) << self.bits | second as usize;
+        let start = row << self.bits;
+        if !self.is_changed_row[row] {
+            self.is_changed_row[row] = true;
+            self.changed_rows.push(start as u32);
+        }
+        &mut self.changes[start..][..self.len.next_multiple_of(CHUNK)]
+    }
+
     /// Changes how often a trigram occurs, until [`Self::gain`] or [`Self::apply`].
     #[inline]
-    pub fn change(&mut self, keys: [u8; 3], count: i32) {
-        let i = self.index(keys);
-        let change = &mut self.changes[i];
-        if *change == 0 {
-            self.changed.push(i as u32);
-        }
+    pub fn change(&mut self, [first, second, third]: [u8; 3], count: i32) {
+        let change = &mut self.row_to_change(first, second)[third as usize];
         // Only the final change is sure to fit
         *change = change.wrapping_add(count);
     }
 
-    /// How much the changes add to the score, if this is what trigrams are worth. Forgets the
-    /// changes.
-    pub fn gain(&mut self, score: impl Fn([u8; 3]) -> i64) -> i64 {
-        self.collect_changes();
+    /// Makes trigrams with these first two keys occur more often, by the third key.
+    #[inline]
+    pub fn add_row(&mut self, first: u8, second: u8, counts: &[i32]) {
+        let row = self.row_to_change(first, second);
+        for (change, count) in row.iter_mut().zip(counts) {
+            *change = change.wrapping_add(*count);
+        }
+    }
 
+    /// Makes trigrams with these first two keys occur less often, by the third key.
+    #[inline]
+    pub fn subtract_row(&mut self, first: u8, second: u8, counts: &[i32]) {
+        let row = self.row_to_change(first, second);
+        for (change, count) in row.iter_mut().zip(counts) {
+            *change = change.wrapping_sub(*count);
+        }
+    }
+
+    /// How much the changes add to the score. Forgets the changes.
+    pub fn gain(&mut self, worth: &Worth) -> i64 {
+        let gain = loop {
+            // How many more trigrams are selected without changing the cutoff
+            let (gain, added) = self.gain_with_same_cutoff(worth);
+            if let Some(correction) = self.cutoff_gain(added, worth) {
+                break gain + correction;
+            }
+            self.sort_near_cutoff(2 * self.near.len());
+        };
+
+        self.forget_changes();
+        gain
+    }
+
+    /// The gain when everything above the current cutoff is selected, and how many more trigrams
+    /// that is.
+    fn gain_with_same_cutoff(&mut self, worth: &Worth) -> (i64, isize) {
         let mut gain = 0;
-        // How many more trigrams are selected without changing the cutoff
         let mut added = 0;
         self.selected.clear();
         self.not_selected.clear();
-        for &(i, change) in &self.net_changes {
-            let i = i as usize;
-            let old_count = self.counts[i];
-            let new_count = old_count.wrapping_add_signed(change);
-            let new = entry(i, new_count);
-            let was_selected = entry(i, old_count) >= self.cutoff;
-            let is_selected = new >= self.cutoff;
+        let lowest_count = (self.lowest >> 32) as i32;
 
-            if was_selected || is_selected {
-                let old_count = if was_selected { old_count as i64 } else { 0 };
-                let new_count = if is_selected { new_count as i64 } else { 0 };
-                gain += score(self.keys(i)) * (new_count - old_count);
-                added += is_selected as isize - was_selected as isize;
-            }
-            if is_selected {
-                self.selected.push(new);
-            } else if new >= ANY {
-                self.not_selected.push(new);
+        for row in &self.changed_rows {
+            let row = *row as usize;
+            let [first, second, _] = keys_of(row, self.bits);
+            let worth = worth.row(first, second);
+
+            for start in (0..self.len).step_by(CHUNK) {
+                let counts = chunk(&self.counts, row + start);
+                let changes = chunk(&self.changes, row + start);
+                for i in changes_that_matter(counts, changes, lowest_count) {
+                    let (old_count, new_count) = (counts[i], counts[i] + changes[i]);
+                    let third = start + i;
+                    let old = entry(row + third, old_count);
+                    let new = entry(row + third, new_count);
+                    let was_selected = old >= self.cutoff;
+                    let is_selected = new >= self.cutoff;
+
+                    let old_count = if was_selected { old_count as i64 } else { 0 };
+                    let new_count = if is_selected { new_count as i64 } else { 0 };
+                    gain += worth.of(third) * (new_count - old_count);
+                    added += is_selected as isize - was_selected as isize;
+
+                    // The others are too far from the cutoff to be needed there
+                    if (self.lowest..=self.highest).contains(&new) {
+                        match is_selected {
+                            true => self.selected.push(new),
+                            false => self.not_selected.push(new),
+                        }
+                    }
+                }
             }
         }
 
-        loop {
-            if let Some(correction) = self.cutoff_gain(added, &score) {
-                gain += correction;
-                break;
-            }
-            self.sort_near_cutoff(2 * self.near.len());
-        }
+        (gain, added)
+    }
 
-        for (i, _) in self.net_changes.drain(..) {
-            self.changes[i as usize] = 0;
+    fn forget_changes(&mut self) {
+        let len = self.len.next_multiple_of(CHUNK);
+        for start in self.changed_rows.drain(..) {
+            self.changes[start as usize..][..len].fill(0);
+            self.is_changed_row[start as usize >> self.bits] = false;
         }
-        gain
     }
 
     /// The gain from selecting the right amount of trigrams again after `added` more are selected.
     /// Returns nothing if that needs more of them to be in order.
-    fn cutoff_gain(&mut self, added: isize, score: impl Fn([u8; 3]) -> i64) -> Option<i64> {
+    fn cutoff_gain(&mut self, added: isize, worth: &Worth) -> Option<i64> {
         let old_amount = self.precision.min(self.total);
         let amount = old_amount.strict_add_signed(added);
         let first_not_selected = old_amount - self.before;
         let (bits, changes) = (self.bits, &self.changes);
         let is_unchanged = |entry: &&Entry| changes[index_of(**entry)] == 0;
-        let score = |entry: Entry| score(keys_of(index_of(entry), bits)) * count_of(entry);
+        let score = |entry: Entry| {
+            let [first, second, third] = keys_of(index_of(entry), bits);
+            worth.row(first, second).of(third as usize) * count_of(entry)
+        };
         let mut gain = 0;
 
         if amount < self.precision {
@@ -231,25 +348,35 @@ impl TrigramCounts {
 
     /// Makes the changes permanent.
     pub fn apply(&mut self) {
-        self.collect_changes();
-
         let is_near = |entry: Entry| (self.lowest..=self.highest).contains(&entry);
         let mut any_removed = false;
         self.selected.clear();
-        for &(i, change) in &self.net_changes {
-            let i = i as usize;
-            let old_count = self.counts[i];
-            let new_count = old_count.wrapping_add_signed(change);
-            self.counts[i] = new_count;
-            self.total += (new_count != 0) as usize;
-            self.total -= (old_count != 0) as usize;
 
-            let (old, new) = (entry(i, old_count), entry(i, new_count));
-            self.before += (new > self.highest) as usize;
-            self.before -= (old > self.highest) as usize;
-            any_removed |= is_near(old);
-            if is_near(new) {
-                self.selected.push(new);
+        let lowest_count = (self.lowest >> 32) as i32;
+        for &row in &self.changed_rows {
+            for start in (row as usize..row as usize + self.len).step_by(CHUNK) {
+                let counts = chunk(&self.counts, start);
+                let changes = chunk(&self.changes, start);
+                for i in changes_that_matter(counts, changes, lowest_count) {
+                    let old = entry(start + i, counts[i]);
+                    let new = entry(start + i, counts[i] + changes[i]);
+                    self.before += (new > self.highest) as usize;
+                    self.before -= (old > self.highest) as usize;
+                    any_removed |= is_near(old);
+                    if is_near(new) {
+                        self.selected.push(new);
+                    }
+                }
+
+                let changes = *changes;
+                let (mut old_total, mut new_total) = (0, 0);
+                for (count, change) in self.counts[start..][..CHUNK].iter_mut().zip(changes) {
+                    old_total += (*count != 0) as u32;
+                    *count += change;
+                    new_total += (*count != 0) as u32;
+                }
+                self.total += new_total as usize;
+                self.total -= old_total as usize;
             }
         }
 
@@ -258,9 +385,7 @@ impl TrigramCounts {
             self.near.retain(|entry| changes[index_of(*entry)] == 0);
         }
         self.insert_selected();
-        for (i, _) in self.net_changes.drain(..) {
-            self.changes[i as usize] = 0;
-        }
+        self.forget_changes();
         self.update_cutoff();
     }
 
@@ -280,19 +405,6 @@ impl TrigramCounts {
             }
             end -= 1;
             self.near[end] = new;
-        }
-    }
-
-    /// Puts what changed in `net_changes`.
-    fn collect_changes(&mut self) {
-        self.net_changes.clear();
-        for i in self.changed.drain(..) {
-            let change = self.changes[i as usize];
-            // The second time it's the marker from below
-            if change != 0 && change != i32::MIN {
-                self.net_changes.push((i, change));
-                self.changes[i as usize] = i32::MIN;
-            }
         }
     }
 
@@ -358,7 +470,7 @@ impl TrigramCounts {
 
     /// The selected trigrams that are made of these keys, and their counts.
     pub fn selected<'a>(&'a self, keys: &'a [u8]) -> impl Iterator<Item = ([u8; 3], i64)> + 'a {
-        let lowest_count = (self.cutoff >> 32) as u32;
+        let lowest_count = (self.cutoff >> 32) as i64;
         let pairs = keys.iter().flat_map(|a| keys.iter().map(|b| [*a, *b]));
 
         let with_any = pairs.filter_map(move |[a, b]| {
@@ -366,7 +478,7 @@ impl TrigramCounts {
             let row = &self.counts[start..start + self.len];
             let any = row
                 .iter()
-                .fold(false, |any, count| any | (*count >= lowest_count));
+                .fold(false, |any, count| any | (*count as i64 >= lowest_count));
             any.then_some((start, row))
         });
         with_any.flat_map(move |(start, row)| {
@@ -412,6 +524,15 @@ mod tests {
 
     #[test]
     fn gains_are_the_same_as_sorting_everything() {
+        let scores = (0..LEN.pow(3)).map(|i| worth(keys(i))).collect::<Vec<_>>();
+        let all_keys = (0..LEN as u8).collect::<Vec<_>>();
+        // Every key has its own finger
+        let all_worths = Worth {
+            fingers: &all_keys,
+            scores: &scores,
+            finger_count: LEN,
+        };
+
         for (seed, precision) in (0..).zip([0, 1, 20, 1000, 2000, LEN.pow(3), usize::MAX]) {
             let mut rng = WyRand::new_seed(seed);
             // Lots of trigrams have the same count
@@ -451,8 +572,8 @@ mod tests {
                 for &(keys, change) in &changes {
                     counts.change(keys, change);
                 }
-                assert_eq!(counts.gain(worth), gain);
-                assert_eq!(counts.gain(worth), 0);
+                assert_eq!(counts.gain(&all_worths), gain);
+                assert_eq!(counts.gain(&all_worths), 0);
 
                 if round % 3 == 0 {
                     for &(keys, change) in &changes {
@@ -461,7 +582,6 @@ mod tests {
                     counts.apply();
                     expected = changed;
 
-                    let all_keys = (0..LEN as u8).collect::<Vec<_>>();
                     let selected = counts.selected(&all_keys);
                     let selected = selected.map(|(keys, count)| worth(keys) * count);
                     assert_eq!(selected.sum::<i64>(), score(&expected, precision));

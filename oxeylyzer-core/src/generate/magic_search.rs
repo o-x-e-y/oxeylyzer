@@ -23,8 +23,9 @@ use crate::{
         engine::{Engine, filtered_swaps},
         ils::TUNED_PERTURB_SWAPS,
         rule_index::{BothWays, Pair, RuleIndex, Window},
-        swap_table::{Arrangement, Scratch, SwapTable, Swaps},
-        trigram_counts::TrigramCounts,
+        swap_table::{Arrangement, Climbed, Scratch, SwapTable, Swaps},
+        trigram_counts::{TrigramCounts, Worth},
+        visited::Visited,
     },
     layout::{Layout, PosPair},
     magic::{KeyTable, MagicKey, can_be_in_rule},
@@ -276,17 +277,9 @@ impl MagicSearch {
         self.max_rules.is_some() || self.max_swaps.is_some()
     }
 
-    /// The score of a trigram with keys on these fingers.
-    #[inline]
-    fn trigram_score(&self, fingers: [u8; 3]) -> i64 {
-        let [a, b, c] = fingers.map(|finger| finger as usize);
-        let fingers = NO_FINGER + 1;
-        self.trigram_scores[(a * fingers + b) * fingers + c]
-    }
-
-    /// How far apart rows with something for each key are, so they can be added up in groups of 8.
+    /// How far apart rows with something for each key are, so they can be added up in groups.
     fn key_stride(&self) -> usize {
-        self.index.size().next_multiple_of(8)
+        self.index.size().next_multiple_of(COLUMNS)
     }
 
     /// Swaps chiral keys that ended up on the wrong hand with a random key on the other one.
@@ -335,7 +328,7 @@ impl Engine for MagicSearch {
         self.put_on_right_hands(&mut layout, pins, &mut rng);
 
         let mut state = State::new(self, layout);
-        state.climb(&swaps);
+        state.climb_to_new(&swaps);
 
         if swaps.is_empty() {
             state.finish(&swaps);
@@ -345,9 +338,10 @@ impl Engine for MagicSearch {
         let mut best = state.save();
         for _ in 0..self.rounds {
             state.perturb(&swaps, self.perturb_swaps, &mut rng);
-            state.climb(&swaps);
+            // Every state that a climb has been in leads to one that wasn't better than the best
+            let is_new = state.climb_to_new(&swaps);
 
-            if state.score() > best.arrangement.score {
+            if is_new && state.score() > best.arrangement.score {
                 best = state.save();
             } else {
                 state.restore(&best);
@@ -550,12 +544,18 @@ struct State<'a> {
     keys: KeyTable,
     /// When each character is not typed with its own key, as what it comes after and the key.
     moved_from: Box<[Vec<(u8, u8)>]>,
+    /// All of those pairs.
+    moved_pairs: Vec<Pair>,
     /// The characters that rules can start with, and the ones they can type.
     rule_chars: [Arc<[u8]>; 2],
     /// The characters worth trying after each character, a subset of `rule_chars`.
     outputs: Box<[Arc<[u8]>]>,
     /// The swaps worth trying.
     possible_swaps: Arc<[PossibleSwap]>,
+
+    /// Every state that [`Self::climb_to_new`] has been in.
+    visited: Visited,
+    visited_state: Vec<u8>,
 
     /// The key positions for which no rule change improves the score, with the current rules.
     settled: Option<Box<[u8]>>,
@@ -568,6 +568,8 @@ struct State<'a> {
     /// How much each pair of keys costs, by the numbers of the second key and then the first.
     key_costs: Vec<f32>,
     pinky_ring_costs: Vec<f32>,
+    key_cost_table: CostTable,
+    pinky_ring_table: CostTable,
     /// How much using each key costs for being off home or on the bottom row, by its number.
     usage_costs: Vec<f32>,
     /// How often each pair is next to each key, by the numbers of the pair and then the key.
@@ -613,9 +615,12 @@ impl<'a> State<'a> {
             chiral: search.chiral.clone(),
             keys: KeyTable::unchanged(len),
             moved_from: vec![Vec::new(); len].into(),
+            moved_pairs: Vec::new(),
             possible_swaps: Arc::new([]),
             outputs: vec![Arc::new([]) as Arc<[u8]>; len].into(),
             rule_chars: [from, to],
+            visited: Visited::default(),
+            visited_state: Vec::new(),
             settled: None,
             pair_weights: PairWeights::new(&analyzer.config_weights),
             neighbors: vec![Vec::new(); len].into(),
@@ -623,6 +628,8 @@ impl<'a> State<'a> {
             candidates: search.candidates,
             key_costs: Vec::new(),
             pinky_ring_costs: Vec::new(),
+            key_cost_table: CostTable::default(),
+            pinky_ring_table: CostTable::default(),
             usage_costs: Vec::new(),
             weighed_pairs: vec![0.0; search.index.pair_amount() * search.key_stride()],
             bigrams_with_key: vec![0.0; search.index.pair_amount() * search.key_stride()],
@@ -900,7 +907,7 @@ impl<'a> State<'a> {
                     self.update_table();
                 }
                 self.update_rules();
-                self.climb_swaps(swaps);
+                self.climb_swaps(swaps, |_, _| true);
 
                 if self.score() > saved.arrangement.score {
                     self.settled = None;
@@ -979,7 +986,11 @@ impl<'a> State<'a> {
 
     /// [`Self::climb_swaps`] for layouts with chiral keys. Swaps between hands change how often the
     /// keys are used, so their scores are only an estimate until they have been tried.
-    fn climb_swaps_with_chiral(&mut self, swaps: &Swaps) -> bool {
+    fn climb_swaps_with_chiral(
+        &mut self,
+        swaps: &Swaps,
+        mut should_continue: impl FnMut(&mut Self, usize) -> bool,
+    ) -> Climbed {
         let mut accepted = 0;
 
         loop {
@@ -999,34 +1010,103 @@ impl<'a> State<'a> {
 
             let mut better_swaps = better_swaps.into_iter();
             if !better_swaps.any(|(_, swap)| self.try_swap(swap, score)) {
-                return true;
+                return Climbed::ToTop;
             }
 
             accepted += 1;
             if accepted == self.search.swaps_per_update {
-                return false;
+                return Climbed::MaxSwaps;
+            }
+            if !should_continue(self, accepted) {
+                return Climbed::Stopped;
             }
         }
     }
 
     /// Improves the layout until no single swap and no single rule change improves it further.
     fn climb(&mut self, swaps: &Swaps) {
+        self.climb_while(swaps, |_, _| true);
+    }
+
+    /// The same as [`Self::climb`], but stops when it gets to a state that it was in before, since
+    /// it would end in the same place from there. Returns whether it didn't.
+    fn climb_to_new(&mut self, swaps: &Swaps) -> bool {
+        let is_new = self.climb_while(swaps, Self::visit);
+        if is_new {
+            // Also the end, where the rules can't be improved anymore
+            self.visit(0);
+        }
+        is_new
+    }
+
+    /// Remembers the current state of a climb, with how many swaps were accepted since the last time
+    /// that the rules were updated. Returns whether it wasn't in this state yet.
+    fn visit(&mut self, accepted: usize) -> bool {
+        let state = &mut self.visited_state;
+        state.clear();
+        // Without a limit it doesn't matter how many there were
+        let accepted = accepted.min(self.search.swaps_per_update) as u32;
+        state.extend(accepted.to_le_bytes());
+        state.extend(self.arrangement.keys());
+        state.extend(self.chiral.defaults.iter().map(|hand| *hand as u8));
+
+        if let Some(max_swaps) = self.search.max_swaps {
+            let end = state.len() + 3 * max_swaps;
+            for swap in &self.rules.swaps {
+                state.extend([swap.after, swap.keys[0], swap.keys[1]]);
+            }
+            state.resize(end, 0);
+        }
+        if self.search.max_rules.is_some() {
+            let outputs = self.rules.magic.iter().flatten();
+            state.extend(outputs.map(|output| output.unwrap_or(0)));
+        }
+        if self.search.can_change_rules() {
+            // Decides when updating the rules is skipped
+            match &self.settled {
+                Some(keys) => state.extend(keys),
+                None => state.resize(state.len() + self.arrangement.keys().len(), u8::MAX),
+            }
+        }
+
+        self.visited.insert(state)
+    }
+
+    /// Climbs for as long as the function returns true, which is called for every new state with how
+    /// many swaps were accepted since the last time that the rules were updated. Returns whether it
+    /// got to the end.
+    fn climb_while(
+        &mut self,
+        swaps: &Swaps,
+        mut should_continue: impl FnMut(&mut Self, usize) -> bool,
+    ) -> bool {
         loop {
-            let no_better_swap = self.climb_swaps(swaps);
+            if !should_continue(self, 0) {
+                return false;
+            }
+            let no_better_swap = match self.climb_swaps(swaps, &mut should_continue) {
+                Climbed::Stopped => return false,
+                Climbed::ToTop => true,
+                Climbed::MaxSwaps => false,
+            };
             let no_better_rule = !self.update_rules();
             let no_better_default = self.chiral.keys.is_empty() || !self.improve_defaults();
 
             if no_better_swap && no_better_rule && no_better_default {
-                break;
+                return true;
             }
         }
     }
 
-    /// Accepts swaps until the rules should be updated. Returns whether no swaps are left that
-    /// improve the score.
-    fn climb_swaps(&mut self, swaps: &Swaps) -> bool {
+    /// Accepts swaps until the rules should be updated, for as long as the function returns true for
+    /// the amount of swaps.
+    fn climb_swaps(
+        &mut self,
+        swaps: &Swaps,
+        mut should_continue: impl FnMut(&mut Self, usize) -> bool,
+    ) -> Climbed {
         if !self.chiral.keys.is_empty() {
-            return self.climb_swaps_with_chiral(swaps);
+            return self.climb_swaps_with_chiral(swaps, should_continue);
         }
         let mut accepted = 0;
 
@@ -1040,11 +1120,14 @@ impl<'a> State<'a> {
             accepted += 1;
 
             if accepted == self.search.swaps_per_update {
-                return false;
+                return Climbed::MaxSwaps;
+            }
+            if !should_continue(self, accepted) {
+                return Climbed::Stopped;
             }
         }
 
-        true
+        Climbed::ToTop
     }
 
     /// Changes rules and swaps until none can be improved by changing a single one. Returns whether
@@ -1466,6 +1549,9 @@ impl<'a> State<'a> {
             }
         }
 
+        self.key_cost_table.update(&self.key_costs, stride);
+        self.pinky_ring_table.update(&self.pinky_ring_costs, stride);
+
         let weights = &self.search.analyzer.weights;
         let indices = &self.layout.usage_indices;
         self.usage_costs.clear();
@@ -1494,40 +1580,25 @@ impl<'a> State<'a> {
             estimates.fill(0.0);
 
             let counts = &self.weighed_pairs[rows.clone()];
-            add_products(estimates, counts, &self.key_costs);
+            self.key_cost_table.add_products(estimates, counts);
             let bigrams = &self.bigrams_with_key[rows];
-            add_products(estimates, bigrams, &self.pinky_ring_costs);
+            self.pinky_ring_table.add_products(estimates, bigrams);
 
             let mut by_finger = [0.0; FINGER_ROW];
-            let mut add = |place: usize, a: usize, b: usize, count: f32| {
-                let i = (place * (NO_FINGER + 1) + a) * (NO_FINGER + 1) + b;
-                let scores = &self.search.scores_by_finger[i];
-                for (total, score) in by_finger.iter_mut().zip(scores) {
-                    *total += count * score;
-                }
-            };
             let [first, second, third] = &index.common_windows;
-            for &Window {
-                others: [a, b],
-                count,
-            } in first.get(pair)
-            {
-                add(0, finger(o, a), finger(a, b), count);
-            }
-            for &Window {
-                others: [a, b],
-                count,
-            } in second.get(pair)
-            {
-                add(1, finger(a, p), finger(o, b), count);
-            }
-            for &Window {
-                others: [a, b],
-                count,
-            } in third.get(pair)
-            {
-                add(2, finger(a, b), finger(b, p), count);
-            }
+            let scores = |place: usize| {
+                let amount = (NO_FINGER + 1).pow(2);
+                &self.search.scores_by_finger[place * amount..][..amount]
+            };
+            add_windows(&mut by_finger, first.get(pair), scores(0), |[a, b]| {
+                [finger(o, a), finger(a, b)]
+            });
+            add_windows(&mut by_finger, second.get(pair), scores(1), |[a, b]| {
+                [finger(a, p), finger(o, b)]
+            });
+            add_windows(&mut by_finger, third.get(pair), scores(2), |[a, b]| {
+                [finger(a, b), finger(b, p)]
+            });
             let count = index.context_counts.pair((p, o)) as f32;
             let keys = index.chars.iter().zip(&self.usage_costs);
             for (estimate, (&key, usage_cost)) in estimates.iter_mut().zip(keys) {
@@ -1902,9 +1973,11 @@ impl<'a> State<'a> {
             self.set_key(m.pair, m.old_key);
         }
 
-        let (search, fingers) = (self.search, &self.fingers);
-        self.trigrams
-            .gain(|keys| search.trigram_score(keys.map(|key| fingers[key as usize])))
+        self.trigrams.gain(&Worth {
+            fingers: &self.fingers,
+            scores: &self.search.trigram_scores,
+            finger_count: NO_FINGER + 1,
+        })
     }
 
     /// Updates the trigram counts for a pair that is typed with a different key now.
@@ -1928,12 +2001,25 @@ impl<'a> State<'a> {
             (old, new)
         };
 
-        // The first key of the trigram
-        for &([b, c], count) in index.followers.get(number) {
+        // The first key of the trigram. Most of the others are typed with their own key, so this
+        // starts as if all of the third ones are.
+        for &b in index.followers.get(number) {
+            let counts = index.windows_with(number, b);
             let (old_second, new_second) = both_keys(o, b);
-            let (old_third, new_third) = both_keys(b, c);
-            trigrams.change([old_key, old_second, old_third], -count);
-            trigrams.change([new_key, new_second, new_third], count);
+            trigrams.subtract_row(old_key, old_second, counts);
+            trigrams.add_row(new_key, new_second, counts);
+        }
+        let is_moved = |other: &&Pair| **other != pair;
+        for &(b, c) in self.moved_pairs.iter().filter(is_moved).chain([&pair]) {
+            let count = index.windows_with(number, b)[c as usize];
+            if count != 0 {
+                let (old_second, new_second) = both_keys(o, b);
+                let (old_third, new_third) = both_keys(b, c);
+                trigrams.change([old_key, old_second, c], count);
+                trigrams.change([old_key, old_second, old_third], -count);
+                trigrams.change([new_key, new_second, c], -count);
+                trigrams.change([new_key, new_second, new_third], count);
+            }
         }
 
         // The second key, unless it's also the first one. That one is typed with the key for the
@@ -2099,9 +2185,11 @@ impl<'a> State<'a> {
         let moved = &mut self.moved_from[c as usize];
         if old_key != c {
             moved.retain(|moved| *moved != (previous, old_key));
+            self.moved_pairs.retain(|moved| *moved != pair);
         }
         if key != c {
             moved.push((previous, key));
+            self.moved_pairs.push(pair);
         }
     }
 }
@@ -2148,23 +2236,59 @@ fn move_pairs(index: &RuleIndex, m: &Move, pairs_with_key: &mut [BothWays]) {
     }
 }
 
-/// Adds each row of the table to the totals, multiplied by the factor for that row. The length of the
-/// rows has to be a multiple of 8.
-///
-/// Going over all rows for 8 columns at a time means those totals don't have to be written to memory
-/// after every row, which is what this would be waiting for otherwise.
-fn add_products(totals: &mut [f32], factors: &[f32], table: &[f32]) {
-    let stride = totals.len();
+/// Adds the scores of trigrams for each finger, by the fingers of the other two keys.
+#[inline]
+fn add_windows(
+    by_finger: &mut [f32; FINGER_ROW],
+    windows: &[Window],
+    scores: &[[f32; FINGER_ROW]],
+    fingers: impl Fn([u8; 2]) -> [usize; 2],
+) {
+    // Like in `CostTable::add_products`, this shouldn't be in memory
+    let mut sums = *by_finger;
+    for window in windows {
+        let [a, b] = fingers(window.others);
+        let scores = &scores[a * (NO_FINGER + 1) + b];
+        sums = std::array::from_fn(|i| sums[i] + window.count * scores[i]);
+    }
+    *by_finger = sums;
+}
 
-    for (block, totals) in totals.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let mut sums = [0.0; 8];
-        for (factor, row) in factors.iter().zip(table.chunks_exact(stride)) {
-            for (sum, value) in sums.iter_mut().zip(&row.as_chunks::<8>().0[block]) {
-                *sum += factor * value;
-            }
+/// The columns of a table of costs that are added up at the same time.
+const COLUMNS: usize = 16;
+
+/// Costs for each pair of keys, without the parts that are all zeros.
+#[derive(Default)]
+struct CostTable {
+    /// Rows with their number, for each group of columns.
+    groups: Vec<Vec<(usize, [f32; COLUMNS])>>,
+}
+
+impl CostTable {
+    /// The length of the rows has to be a multiple of [`COLUMNS`].
+    fn update(&mut self, costs: &[f32], stride: usize) {
+        self.groups.resize_with(stride / COLUMNS, Default::default);
+        for (i, rows) in self.groups.iter_mut().enumerate() {
+            rows.clear();
+            let columns = costs.chunks_exact(stride).map(|row| row.as_chunks().0[i]);
+            rows.extend(
+                columns
+                    .enumerate()
+                    .filter(|(_, costs)| *costs != [0.0; COLUMNS]),
+            );
         }
-        for (total, sum) in totals.iter_mut().zip(sums) {
-            *total += sum;
+    }
+
+    /// Adds each row to the totals, multiplied by the factor for that row.
+    fn add_products(&self, totals: &mut [f32], factors: &[f32]) {
+        for (rows, totals) in self.groups.iter().zip(totals.as_chunks_mut::<COLUMNS>().0) {
+            // Not writing these to memory after every row is a lot faster
+            let mut sums = [0.0; COLUMNS];
+            for (row, costs) in rows {
+                let factor = factors[*row];
+                sums = std::array::from_fn(|i| sums[i] + factor * costs[i]);
+            }
+            *totals = std::array::from_fn(|i| totals[i] + sums[i]);
         }
     }
 }
