@@ -14,7 +14,7 @@ oxeylyzer --gui    starts the desktop app
 oxeylyzer --repl   starts the REPL
 ```
 
-- **Linux:** the `.deb` and `.rpm` add `oxeylyzer` to your `PATH`. With the AppImage, use `./oxeylyzer_<version>_amd64.AppImage --repl`.
+- **Linux:** the `.deb` and `.rpm` add `oxeylyzer` to your `PATH`. If you installed the REPL with `cargo install` before, run `cargo uninstall oxeylyzer` first, because it has the same name and would start instead. With the AppImage, use `./oxeylyzer_<version>_amd64.AppImage --repl`.
 - **Nix:** `nix run github:o-x-e-y/oxeylyzer` for the desktop app, `nix run github:o-x-e-y/oxeylyzer -- --repl` for the REPL. Only for `x86_64-linux`.
 - **Windows:** the REPL opens in its own window. `oxeylyzer` isn't in your `PATH`, so press `Win+R` and run `"%LOCALAPPDATA%\oxeylyzer\oxeylyzer.exe" --repl`. If you used the `.msi`, it's `"%PROGRAMFILES%\oxeylyzer\oxeylyzer.exe" --repl`.
 - **macOS:** the program is inside the app. To use it as `oxeylyzer` in a terminal, run this once and open a new terminal:
