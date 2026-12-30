@@ -70,9 +70,7 @@ impl<'a> Climber<'a> {
     /// The score after a swap, if it could change anything.
     pub fn score_swap(&mut self, position: &mut Position, swap: PosPair) -> Option<i64> {
         match (position, &mut self.table) {
-            (Position::Table(arrangement), Some((table, scratch))) => {
-                table.score_swap(arrangement, scratch, swap)
-            }
+            (Position::Table(arrangement), Some((table, _))) => table.score_swap(arrangement, swap),
             (Position::Cached(layout, cache), _) => {
                 self.analyzer.score_swap_cached(layout, &swap, cache)
             }

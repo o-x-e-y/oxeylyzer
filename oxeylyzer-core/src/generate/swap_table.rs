@@ -6,9 +6,11 @@
 //! * Finger speed, stretches and pinky-ring bigrams are sums over pairs of keys. With the cost of
 //!   every key in every position given where the others are, a swap is a sum of four such costs.
 //! * For trigrams, the same goes for every key on every finger. That assumes the other keys stay in
-//!   place, so trigrams with both swapped keys are corrected for separately.
+//!   place, so trigrams with both swapped keys are corrected for separately. When keys move to
+//!   another finger, only the trigrams with those keys are looked at again.
 //!
-//! All of this is exact: the scores are the same integers as those from `score_swap_cached`.
+//! All of this is exact: the scores are the same integers as those from `score_swap_cached`. They are
+//! added up as `f64`, which is exact for integers up to 2^53 and a lot faster to multiply than `i64`.
 
 use crate::{
     analyzer_data::AnalyzerData,
@@ -22,114 +24,162 @@ const FINGERS: usize = 10;
 /// The kinds of pair costs: finger speed, stretches and pinky-ring bigrams.
 const COSTS: usize = 3;
 
+/// The kinds of trigrams with one key twice, see [`PatternScores::repeated`].
+const REPEATED_KINDS: usize = 6;
+
 /// Trigram scores for each finger that one of the keys could be on.
-type PerFinger = [i64; FINGERS];
+type PerFinger = [f64; FINGERS];
+
+/// Scores of trigrams with three different keys, seen from the key at one of the places. `first` and
+/// `second` are the other two, in order.
+struct PlaceScores {
+    /// For each finger of the key itself, by the fingers of the others.
+    own: Box<[PerFinger]>,
+    /// For each finger of `first`, by the finger of the key itself and that of `second`.
+    first: Box<[PerFinger]>,
+    /// For each finger of `second`, by the finger of the key itself and that of `first`.
+    second: Box<[PerFinger]>,
+    /// How much swapping two of the keys differs from moving each of them to the finger of the
+    /// other, by all fingers. For swapping the key itself with `first`, with `second`, and for swapping
+    /// the other two.
+    swapped: Box<[[f64; 4]]>,
+}
 
 /// Everything about trigram patterns that swaps need, for one set of weights.
 struct PatternScores {
-    /// The score of the fingers `a * 100 + b * 10 + c`.
-    score: Box<[i64]>,
-    /// The score with a different finger for the first, second or third key, by the other two.
-    moved: [Box<[PerFinger]>; 3],
-    /// For trigrams with the keys on fingers a, b and c, how much swapping two of the keys differs
-    /// from moving each of them to the finger of the other. By which key is not swapped.
-    swapped: [Box<[i64]>; 3],
-    /// The same for trigrams that have one key twice, by which key is the other one. First for
-    /// moving the repeated key, then for moving the other one.
-    moved_repeated: [[Box<[PerFinger]>; 2]; 3],
-    swapped_repeated: [Box<[i64]>; 3],
+    places: [PlaceScores; 3],
+    /// Trigrams that have one key twice, by the place of the key that is there once. First for when
+    /// the key itself is the repeated one, and then for when it's the other one. By the finger of
+    /// the key itself, with the scores for each finger of the other one.
+    repeated: [[PerFinger; FINGERS]; REPEATED_KINDS],
     /// Trigrams with a single key.
-    moved_all: PerFinger,
+    single: PerFinger,
 }
 
 impl PatternScores {
     fn new(analyzer: &Oxeylyzer) -> Self {
-        let score = analyzer
-            .trigram_patterns
-            .iter()
-            .map(|pattern| analyzer.pattern_weight(*pattern))
-            .collect::<Box<[_]>>();
-        let get = |[a, b, c]: [usize; 3]| score[a * 100 + b * 10 + c];
+        let score = |[a, b, c]: [usize; 3]| {
+            let pattern = analyzer.trigram_patterns[a * 100 + b * 10 + c];
+            analyzer.pattern_weight(pattern) as f64
+        };
         let fingers = |amount: u32| 0..FINGERS.pow(amount);
 
-        // Puts the finger of the key at `place` between those of the others
-        let place = |place: usize, own: usize, first: usize, second: usize| match place {
-            0 => [own, first, second],
-            1 => [first, own, second],
-            _ => [first, second, own],
-        };
+        let places = [0, 1, 2].map(|place| {
+            let (first, second) = match place {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            let with = |own: usize, f1: usize, f2: usize| {
+                let mut trigram = [own; 3];
+                trigram[first] = f1;
+                trigram[second] = f2;
+                trigram
+            };
+            let swap_correction = |trigram: [usize; 3], a: usize, b: usize| {
+                let with = |finger_a, finger_b| {
+                    let mut trigram = trigram;
+                    trigram[a] = finger_a;
+                    trigram[b] = finger_b;
+                    score(trigram)
+                };
+                let (finger_a, finger_b) = (trigram[a], trigram[b]);
+
+                with(finger_b, finger_a) - with(finger_b, finger_b) - with(finger_a, finger_a)
+                    + with(finger_a, finger_b)
+            };
+
+            PlaceScores {
+                own: fingers(2)
+                    .map(|i| std::array::from_fn(|own| score(with(own, i / FINGERS, i % FINGERS))))
+                    .collect(),
+                first: fingers(2)
+                    .map(|i| std::array::from_fn(|f1| score(with(i / FINGERS, f1, i % FINGERS))))
+                    .collect(),
+                second: fingers(2)
+                    .map(|i| std::array::from_fn(|f2| score(with(i / FINGERS, i % FINGERS, f2))))
+                    .collect(),
+                swapped: fingers(3)
+                    .map(|i| {
+                        let trigram = with(i / 100, i / 10 % 10, i % 10);
+                        [
+                            swap_correction(trigram, place, first),
+                            swap_correction(trigram, place, second),
+                            swap_correction(trigram, first, second),
+                            0.0,
+                        ]
+                    })
+                    .collect(),
+            }
+        });
 
         Self {
-            moved: [0, 1, 2].map(|i| {
-                fingers(2)
-                    .map(|others| {
-                        std::array::from_fn(|f| {
-                            get(place(i, f, others / FINGERS, others % FINGERS))
-                        })
-                    })
-                    .collect()
-            }),
-            swapped: [0, 1, 2].map(|i| {
-                fingers(3)
-                    .map(|abc| {
-                        let abc = [abc / 100, abc / 10 % 10, abc % 10];
-                        let (first, second) = match i {
-                            0 => (abc[1], abc[2]),
-                            1 => (abc[0], abc[2]),
-                            _ => (abc[0], abc[1]),
+            places,
+            repeated: std::array::from_fn(|kind| {
+                std::array::from_fn(|own| {
+                    std::array::from_fn(|other| {
+                        let (repeated, single) = match kind % 2 {
+                            0 => (own, other),
+                            _ => (other, own),
                         };
-                        let with = |f1, f2| get(place(i, abc[i], f1, f2));
-
-                        with(second, first) - with(second, second) - with(first, first)
-                            + with(first, second)
+                        let mut trigram = [repeated; 3];
+                        trigram[kind / 2] = single;
+                        score(trigram)
                     })
-                    .collect()
+                })
             }),
-            moved_repeated: [0, 1, 2].map(|i| {
-                [
-                    fingers(1)
-                        .map(|other| std::array::from_fn(|f| get(place(i, other, f, f))))
-                        .collect(),
-                    fingers(1)
-                        .map(|repeated| {
-                            std::array::from_fn(|f| get(place(i, f, repeated, repeated)))
-                        })
-                        .collect(),
-                ]
-            }),
-            swapped_repeated: [0, 1, 2].map(|i| {
-                fingers(2)
-                    .map(|fingers| {
-                        let (repeated, other) = (fingers / FINGERS, fingers % FINGERS);
-                        let with = |repeated, other| get(place(i, other, repeated, repeated));
-
-                        with(other, repeated) - with(other, other) - with(repeated, repeated)
-                            + with(repeated, other)
-                    })
-                    .collect()
-            }),
-            moved_all: std::array::from_fn(|f| get([f, f, f])),
-            score,
+            single: std::array::from_fn(|f| score([f; 3])),
         }
     }
 }
 
-/// A trigram of three different keys.
+/// A trigram of three different keys, listed for one of them.
+#[derive(Clone, Copy, Default)]
 struct DistinctTrigram {
-    keys: [u8; 3],
-    /// Indices into the pairs of keys, by which key is not in the pair.
-    pairs: [u16; 3],
-    count: i64,
+    /// The other two keys, in order.
+    others: [u8; 2],
+    count: f64,
 }
 
-/// A trigram with one key twice.
+/// A trigram with one key twice, listed for one of the two keys.
+#[derive(Clone, Copy, Default)]
 struct RepeatedTrigram {
-    repeated: u8,
     other: u8,
-    /// Which of the three is `other`.
-    place: u8,
-    pair: u16,
-    count: i64,
+    /// Which of [`PatternScores::repeated`] it is.
+    kind: u8,
+    count: f64,
+}
+
+/// Lists of trigrams, one for each key.
+#[derive(Default)]
+struct ByKey<T> {
+    starts: Vec<u32>,
+    trigrams: Vec<T>,
+}
+
+impl<T: Copy + Default> ByKey<T> {
+    fn update(&mut self, keys: usize, trigrams: impl Iterator<Item = (u8, T)> + Clone) {
+        self.starts.clear();
+        self.starts.resize(keys + 2, 0);
+        for (key, _) in trigrams.clone() {
+            self.starts[key as usize + 2] += 1;
+        }
+        for i in 2..self.starts.len() {
+            self.starts[i] += self.starts[i - 1];
+        }
+
+        self.trigrams
+            .resize(self.starts[keys + 1] as usize, T::default());
+        for (key, trigram) in trigrams {
+            let next = &mut self.starts[key as usize + 1];
+            self.trigrams[*next as usize] = trigram;
+            *next += 1;
+        }
+    }
+
+    fn get(&self, key: usize) -> &[T] {
+        &self.trigrams[self.starts[key] as usize..self.starts[key + 1] as usize]
+    }
 }
 
 /// What doesn't change when keys are swapped. Keys are numbered by their position in the layout
@@ -146,34 +196,66 @@ pub(crate) struct SwapTable {
     /// Keys that have to stay on the hand they are on.
     one_handed: Vec<u8>,
     /// How much a pair of positions costs, by both positions.
-    distances: [Box<[i64]>; COSTS],
+    distances: [Box<[f64]>; COSTS],
+    /// The same, but only the pairs of positions that cost anything.
+    near: [Box<[(PosPair, f64)]>; COSTS],
     /// How often a pair of keys is used, weighted, by both keys.
-    pairs: [Box<[i64]>; COSTS],
+    pairs: [Box<[f64]>; COSTS],
     /// How often each key is used.
-    counts: Box<[i64]>,
+    counts: Box<[f64]>,
     /// The cost of each press of the key at each position.
-    press_costs: Box<[i64]>,
+    press_costs: Box<[f64]>,
     patterns: PatternScores,
-    distinct: Vec<DistinctTrigram>,
-    repeated: Vec<RepeatedTrigram>,
+    /// Trigrams of three different keys, by the key at each place.
+    distinct: [ByKey<DistinctTrigram>; 3],
+    /// Trigrams with one key twice, by both of the keys.
+    repeated: ByKey<RepeatedTrigram>,
     /// Trigrams with a single key.
-    single: Vec<(u8, i64)>,
+    single: Vec<(u8, f64)>,
+    /// Memory for sorting trigrams.
+    unsorted: Unsorted,
     /// The part of the score that is the same for every arrangement.
     constant: i64,
     /// Changes when the counts do.
     counts_version: u64,
 }
 
+#[derive(Default)]
+struct Unsorted {
+    distinct: Vec<([u8; 3], f64)>,
+    repeated: Vec<(u8, RepeatedTrigram)>,
+}
+
 /// Which key is where, and what depends on that.
-#[derive(Clone)]
 pub(crate) struct Arrangement {
     /// The key at each position.
     keys: Box<[u8]>,
     /// The finger of each key.
     fingers: Box<[u8]>,
     /// The cost of every key at every position, by position and then key.
-    costs: Box<[i64]>,
+    costs: Box<[f64]>,
+    trigrams: TrigramScores,
     pub score: i64,
+}
+
+impl Clone for Arrangement {
+    fn clone(&self) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            fingers: self.fingers.clone(),
+            costs: self.costs.clone(),
+            trigrams: self.trigrams.clone(),
+            score: self.score,
+        }
+    }
+
+    fn clone_from(&mut self, other: &Self) {
+        self.keys.clone_from(&other.keys);
+        self.fingers.clone_from(&other.fingers);
+        self.costs.clone_from(&other.costs);
+        self.trigrams.clone_from(&other.trigrams);
+        self.score = other.score;
+    }
 }
 
 impl Arrangement {
@@ -183,18 +265,52 @@ impl Arrangement {
     }
 }
 
+/// The trigram scores for moving keys to other fingers.
+struct TrigramScores {
+    /// The finger of each key that this is for.
+    fingers: Box<[u8]>,
+    /// The score of the trigrams with each key, if that key was on each finger.
+    moved: Box<[PerFinger]>,
+    /// How much swapping two keys differs from moving both of them, by the two keys. The sum of both
+    /// ways around is what counts.
+    swapped: Box<[f64]>,
+    /// The score of all trigrams.
+    total: f64,
+    counts_version: Option<u64>,
+}
+
+impl Clone for TrigramScores {
+    fn clone(&self) -> Self {
+        Self {
+            fingers: self.fingers.clone(),
+            moved: self.moved.clone(),
+            swapped: self.swapped.clone(),
+            total: self.total,
+            counts_version: self.counts_version,
+        }
+    }
+
+    fn clone_from(&mut self, other: &Self) {
+        self.fingers.clone_from(&other.fingers);
+        self.moved.clone_from(&other.moved);
+        self.swapped.clone_from(&other.swapped);
+        self.total = other.total;
+        self.counts_version = other.counts_version;
+    }
+}
+
 /// Working memory for [`SwapTable::best_swap`].
 pub(crate) struct Scratch {
-    moved: Box<[PerFinger]>,
-    swapped: Box<[i64]>,
-    /// What the others are for.
-    fingers: Box<[u8]>,
-    counts_version: Option<u64>,
+    /// The trigram scores of all keys for one finger at a time, by finger.
+    by_finger: Box<[f64]>,
+    /// How much putting each key at each position adds, by position and then key. The two for a
+    /// swap together are the difference in score.
+    gains: Box<[f64]>,
 }
 
 impl SwapTable {
     /// Returns `None` for layouts with multiple keys for the same character, because the finger
-    /// that types it then depends on earlier swaps.
+    /// that types it then depends on earlier swaps. Also if scores don't fit in what's used here.
     pub fn new(analyzer: &Oxeylyzer, layout: &FastLayout) -> Option<(Self, Arrangement)> {
         let len = layout.keys.len();
         let data = &analyzer.data;
@@ -210,30 +326,24 @@ impl SwapTable {
                 return None;
             }
         }
-
-        let mut distances = [(); COSTS].map(|_| vec![0; len * len].into_boxed_slice());
-        let mut set = |cost: usize, PosPair(a, b): PosPair, distance: i64| {
-            let (a, b) = (a as usize, b as usize);
-            distances[cost][a * len + b] = distance;
-            distances[cost][b * len + a] = distance;
-        };
-        for &BigramPair { pair, dist } in &layout.fspeed_indices.all {
-            set(0, pair, dist);
-        }
-        for &BigramPair { pair, dist } in &layout.stretch_indices.all_pairs {
-            set(1, pair, dist);
-        }
-        for &pair in &layout.pinky_ring_indices.pairs {
-            set(2, pair, analyzer.weights.pinky_ring_bigrams);
+        if !Self::is_exact(analyzer, layout) {
+            return None;
         }
 
-        let fingers = layout.fingers.iter().enumerate();
-        let press_costs = fingers
-            .map(|(i, &finger)| {
-                let usage = &layout.usage_indices;
-                analyzer.weights.press_cost(usage, finger as usize, i)
-            })
-            .collect();
+        let near = pair_distances(analyzer, layout).map(|mut pairs| {
+            pairs.retain(|(_, distance)| *distance != 0);
+            let pairs = pairs.into_iter();
+            pairs.map(|(pair, d)| (pair, d as f64)).collect::<Box<_>>()
+        });
+        let distances = near.each_ref().map(|pairs| {
+            let mut distances = vec![0.0; len * len];
+            for &(PosPair(a, b), distance) in pairs {
+                let (a, b) = (a as usize, b as usize);
+                distances[a * len + b] = distance;
+                distances[b * len + a] = distance;
+            }
+            distances.into()
+        });
 
         let mut table = Self {
             len,
@@ -243,21 +353,30 @@ impl SwapTable {
             fingers: layout.fingers.iter().map(|f| *f as u8).collect(),
             one_handed: Vec::new(),
             distances,
-            pairs: [(); COSTS].map(|_| vec![0; len * len].into()),
-            counts: vec![0; len].into(),
-            press_costs,
+            near,
+            pairs: [(); COSTS].map(|_| vec![0.0; len * len].into()),
+            counts: vec![0.0; len].into(),
+            press_costs: press_costs(analyzer, layout).map(|c| c as f64).collect(),
             patterns: PatternScores::new(analyzer),
-            distinct: Vec::new(),
-            repeated: Vec::new(),
+            distinct: Default::default(),
+            repeated: Default::default(),
             single: Vec::new(),
+            unsorted: Default::default(),
             constant: 0,
             counts_version: 0,
         };
 
         let mut arrangement = Arrangement {
             fingers: table.fingers.clone(),
-            costs: vec![0; len * len].into(),
+            costs: vec![0.0; len * len].into(),
             keys: (0..len as u8).collect(),
+            trigrams: TrigramScores {
+                fingers: table.fingers.clone(),
+                moved: vec![[0.0; FINGERS]; len].into(),
+                swapped: vec![0.0; len * len].into(),
+                total: 0.0,
+                counts_version: None,
+            },
             score: 0,
         };
         let trigrams = data.gen_trigrams().iter().take(analyzer.trigram_precision);
@@ -266,6 +385,32 @@ impl SwapTable {
         table.update_score(&mut arrangement);
 
         Some((table, arrangement))
+    }
+
+    /// Whether everything that gets added up is an integer that `f64` is exact for.
+    pub fn is_exact(analyzer: &Oxeylyzer, layout: &FastLayout) -> bool {
+        let data = &analyzer.data;
+        let highest = |scores: &mut dyn Iterator<Item = i64>| {
+            scores.map(i64::unsigned_abs).max().unwrap_or(0) as f64
+        };
+        let sum = |counts: &[i64]| counts.iter().map(|c| c.unsigned_abs() as f64).sum::<f64>();
+
+        let chars = sum(&data.chars);
+        let pairs = [
+            sum(&data.same_finger_weighted_bigrams),
+            sum(&data.stretch_weighted_bigrams),
+            2.0 * chars,
+        ];
+        let distances = pair_distances(analyzer, layout);
+        let pairs = distances.iter().zip(pairs).map(|(distances, count)| {
+            highest(&mut distances.iter().map(|(_, distance)| *distance)) * count
+        });
+        let patterns = analyzer.trigram_patterns.iter();
+        let trigrams = highest(&mut patterns.map(|p| analyzer.pattern_weight(*p))) * chars;
+        let presses = highest(&mut press_costs(analyzer, layout)) * chars;
+
+        // No sum has everything in it more than 16 times
+        16.0 * (pairs.sum::<f64>() + trigrams + presses) < (1u64 << f64::MANTISSA_DIGITS) as f64
     }
 
     /// Changes the counts that the score is based on. `trigrams` are the ones that count.
@@ -279,22 +424,24 @@ impl SwapTable {
         self.counts_version += 1;
 
         for (i, &c) in self.chars.iter().enumerate() {
-            self.counts[i] = data.get_char_u(c);
-            self.is_used[i] = self.counts[i] != 0;
+            let count = data.get_char_u(c);
+            self.counts[i] = count as f64;
+            self.is_used[i] = count != 0;
         }
 
         for (i, &a) in self.chars.iter().enumerate() {
             for (j, &b) in self.chars.iter().enumerate() {
                 let i = i * len + j;
-                self.pairs[0][i] = data.get_same_finger_weighted_bigram_u([a, b]);
-                self.pairs[1][i] = data.get_stretch_weighted_bigram_u([a, b]);
-                self.pairs[2][i] = data.get_bigram_u([a, b]) + data.get_bigram_u([b, a]);
+                let pinky_ring = data.get_bigram_u([a, b]) + data.get_bigram_u([b, a]);
+                self.pairs[0][i] = data.get_same_finger_weighted_bigram_u([a, b]) as f64;
+                self.pairs[1][i] = data.get_stretch_weighted_bigram_u([a, b]) as f64;
+                self.pairs[2][i] = pinky_ring as f64;
             }
         }
 
-        let pair_index = |a: u8, b: u8| (a.min(b) as usize * len + a.max(b) as usize) as u16;
-        self.distinct.clear();
-        self.repeated.clear();
+        let Unsorted { distinct, repeated } = &mut self.unsorted;
+        distinct.clear();
+        repeated.clear();
         self.single.clear();
 
         for (trigram, count) in trigrams {
@@ -302,14 +449,11 @@ impl SwapTable {
             let [Some(a), Some(b), Some(c)] = trigram.map(|c| self.key_of[c as usize]) else {
                 continue;
             };
-            let mut push_repeated = |repeated, other, place| {
-                self.repeated.push(RepeatedTrigram {
-                    repeated,
-                    other,
-                    place,
-                    pair: pair_index(repeated, other),
-                    count,
-                })
+            let count = count as f64;
+            let mut push_repeated = |twice, once, place: u8| {
+                for (key, other, kind) in [(twice, once, place * 2), (once, twice, place * 2 + 1)] {
+                    repeated.push((key, RepeatedTrigram { other, kind, count }));
+                }
             };
 
             match (a == b, a == c, b == c) {
@@ -317,12 +461,23 @@ impl SwapTable {
                 (true, ..) => push_repeated(a, c, 2),
                 (_, true, _) => push_repeated(a, b, 1),
                 (.., true) => push_repeated(b, a, 0),
-                _ => self.distinct.push(DistinctTrigram {
-                    keys: [a, b, c],
-                    pairs: [pair_index(b, c), pair_index(a, c), pair_index(a, b)],
-                    count,
-                }),
+                _ => distinct.push(([a, b, c], count)),
             }
+        }
+
+        self.repeated.update(len, repeated.iter().copied());
+        for (place, by_key) in self.distinct.iter_mut().enumerate() {
+            by_key.update(
+                len,
+                distinct.iter().map(|&([a, b, c], count)| {
+                    let (key, others) = match place {
+                        0 => (a, [b, c]),
+                        1 => (b, [a, c]),
+                        _ => (c, [a, b]),
+                    };
+                    (key, DistinctTrigram { others, count })
+                }),
+            );
         }
 
         self.update_costs(arrangement);
@@ -331,10 +486,8 @@ impl SwapTable {
 
     pub fn scratch(&self) -> Scratch {
         Scratch {
-            moved: vec![[0; FINGERS]; self.len].into(),
-            swapped: vec![0; self.len * self.len].into(),
-            fingers: vec![0; self.len].into(),
-            counts_version: None,
+            by_finger: vec![0.0; FINGERS * self.len].into(),
+            gains: vec![0.0; self.len * self.len].into(),
         }
     }
 
@@ -358,7 +511,7 @@ impl SwapTable {
             for (distances, pairs) in self.distances.iter().zip(&self.pairs) {
                 for (other, &key) in keys.iter().enumerate() {
                     let distance = distances[position * len + other];
-                    if distance != 0 {
+                    if distance != 0.0 {
                         let pairs = &pairs[key as usize * len..][..len];
                         for (cost, pair) in costs.iter_mut().zip(pairs) {
                             *cost += distance * pair;
@@ -367,56 +520,6 @@ impl SwapTable {
                 }
             }
         }
-    }
-
-    /// The score of the whole arrangement.
-    fn score(&self, arrangement: &Arrangement) -> i64 {
-        let Arrangement {
-            keys,
-            fingers,
-            costs,
-            ..
-        } = arrangement;
-
-        let presses = keys
-            .iter()
-            .zip(&self.press_costs)
-            .map(|(key, cost)| self.counts[*key as usize] * cost)
-            .sum::<i64>();
-
-        let costs = keys
-            .iter()
-            .enumerate()
-            .map(|(position, key)| costs[position * self.len + *key as usize])
-            .sum::<i64>();
-        // This has every pair twice, once from each side
-        let pairs = (costs - presses) / 2;
-
-        let score = &self.patterns.score;
-        let finger = |key: u8| fingers[key as usize] as usize;
-        let distinct = self
-            .distinct
-            .iter()
-            .map(|t| {
-                let [a, b, c] = t.keys.map(finger);
-                score[a * 100 + b * 10 + c] * t.count
-            })
-            .sum::<i64>();
-        let repeated = self
-            .repeated
-            .iter()
-            .map(|t| {
-                let moved = &self.patterns.moved_repeated[t.place as usize][0];
-                moved[finger(t.other)][finger(t.repeated)] * t.count
-            })
-            .sum::<i64>();
-        let single = self
-            .single
-            .iter()
-            .map(|&(key, count)| self.patterns.moved_all[finger(key)] * count)
-            .sum::<i64>();
-
-        self.constant + pairs + distinct + repeated + single + presses
     }
 
     /// Whether swapping these positions can change anything.
@@ -472,7 +575,7 @@ impl SwapTable {
                 .zip(distances.chunks_exact(len))
             {
                 let distance = distances[p1] - distances[p2];
-                if distance != 0 {
+                if distance != 0.0 {
                     for ((cost, pair_a), pair_b) in costs.iter_mut().zip(pairs_a).zip(pairs_b) {
                         *cost += distance * (pair_b - pair_a);
                     }
@@ -486,149 +589,280 @@ impl SwapTable {
     /// Finds the first swap with the highest score that is higher than `best_score`.
     pub fn best_swap(
         &self,
-        arrangement: &Arrangement,
+        arrangement: &mut Arrangement,
         scratch: &mut Scratch,
         swaps: &[PosPair],
-        mut best_score: i64,
+        best_score: i64,
     ) -> Option<(PosPair, i64)> {
+        self.calculate_gains(arrangement, scratch);
+
+        let current = arrangement.score;
+        let mut best_gain = best_score as f64 - current as f64;
         let mut best = None;
-
-        self.score_swaps(arrangement, scratch, swaps, |swap, score| {
-            if score > best_score {
-                best_score = score;
-                best = Some((swap, score));
+        for &swap in swaps {
+            let (gain, a, b) = self.gain(arrangement, scratch, swap);
+            if gain > best_gain && self.can_swap(swap, a, b) {
+                best_gain = gain;
+                best = Some(swap);
             }
-        });
+        }
 
-        best
+        Some((best?, current + best_gain as i64))
     }
 
     /// Calls the function with the score after each swap that could change anything.
-    #[inline]
     pub fn score_swaps(
         &self,
-        arrangement: &Arrangement,
+        arrangement: &mut Arrangement,
         scratch: &mut Scratch,
         swaps: &[PosPair],
         mut f: impl FnMut(PosPair, i64),
     ) {
-        self.prepare(arrangement, scratch);
+        self.calculate_gains(arrangement, scratch);
 
         for &swap in swaps {
-            if let Some(score) = self.score_prepared(arrangement, scratch, swap) {
-                f(swap, score);
+            let (gain, a, b) = self.gain(arrangement, scratch, swap);
+            if self.can_swap(swap, a, b) {
+                f(swap, arrangement.score + gain as i64);
             }
         }
     }
 
-    /// The score after a swap, if it could change anything. This is only fast when scoring multiple
-    /// swaps without accepting one.
-    pub fn score_swap(
-        &self,
-        arrangement: &Arrangement,
-        scratch: &mut Scratch,
-        swap: PosPair,
-    ) -> Option<i64> {
-        self.prepare(arrangement, scratch);
-        self.score_prepared(arrangement, scratch, swap)
-    }
-
-    /// Updates the scratch memory if it isn't for this arrangement.
-    fn prepare(&self, arrangement: &Arrangement, scratch: &mut Scratch) {
-        let is_same = scratch.counts_version == Some(self.counts_version)
-            && scratch.fingers == arrangement.fingers;
-
-        if !is_same {
-            self.score_trigram_moves(&arrangement.fingers, scratch);
-            scratch.fingers.copy_from_slice(&arrangement.fingers);
-            scratch.counts_version = Some(self.counts_version);
+    /// The score after a swap, if it could change anything.
+    pub fn score_swap(&self, arrangement: &mut Arrangement, swap: PosPair) -> Option<i64> {
+        let len = self.len;
+        let (p1, p2) = (swap.0 as usize, swap.1 as usize);
+        let (a, b) = (arrangement.keys[p1] as usize, arrangement.keys[p2] as usize);
+        if !self.can_swap(swap, a as u8, b as u8) {
+            return None;
         }
+        self.update_trigram_scores(arrangement);
+
+        let costs1 = &arrangement.costs[p1 * len..][..len];
+        let costs2 = &arrangement.costs[p2 * len..][..len];
+        let mut gain = costs1[b] - costs1[a] + costs2[a] - costs2[b];
+        for (distances, pairs) in self.distances.iter().zip(&self.pairs) {
+            gain -= distances[p1 * len + p2] * swapped_pair(pairs, len, a, b);
+        }
+
+        let (f1, f2) = (self.fingers[p1] as usize, self.fingers[p2] as usize);
+        let TrigramScores { moved, swapped, .. } = &arrangement.trigrams;
+        gain += moved[a][f2] - moved[a][f1] + moved[b][f1] - moved[b][f2];
+        gain += swapped[a * len + b] + swapped[b * len + a];
+
+        Some(arrangement.score + gain as i64)
     }
 
+    /// How much the score changes with a swap, and the keys that are swapped. Only correct if the
+    /// swap can change anything.
     #[inline]
-    fn score_prepared(
+    fn gain(
         &self,
         arrangement: &Arrangement,
         scratch: &Scratch,
-        swap: PosPair,
-    ) -> Option<i64> {
+        PosPair(p1, p2): PosPair,
+    ) -> (f64, u8, u8) {
+        let (p1, p2) = (p1 as usize, p2 as usize);
+        let (a, b) = (arrangement.keys[p1], arrangement.keys[p2]);
+        let gains = &scratch.gains;
+        let gain = gains[p1 * self.len + b as usize] + gains[p2 * self.len + a as usize];
+
+        (gain, a, b)
+    }
+
+    /// Updates [`Scratch::gains`] for this arrangement.
+    fn calculate_gains(&self, arrangement: &mut Arrangement, scratch: &mut Scratch) {
+        self.update_trigram_scores(arrangement);
+
         let len = self.len;
         let Arrangement {
             keys,
             costs,
-            score: current,
+            trigrams: TrigramScores { moved, swapped, .. },
             ..
         } = arrangement;
-        let (p1, p2) = (swap.0 as usize, swap.1 as usize);
-        let (a, b) = (keys[p1] as usize, keys[p2] as usize);
+        let Scratch { by_finger, gains } = scratch;
 
-        if !self.can_swap(swap, a as u8, b as u8) {
-            return None;
-        }
-
-        let costs1 = &costs[p1 * len..][..len];
-        let costs2 = &costs[p2 * len..][..len];
-        let mut score = current + costs1[b] - costs1[a] + costs2[a] - costs2[b];
-
-        for (distances, pairs) in self.distances.iter().zip(&self.pairs) {
-            let distance = distances[p1 * len + p2];
-            if distance != 0 {
-                score -=
-                    distance * (pairs[a * len + a] + pairs[b * len + b] - 2 * pairs[a * len + b]);
+        for (key, moved) in moved.iter().enumerate() {
+            for (finger, score) in moved.iter().enumerate() {
+                by_finger[finger * len + key] = *score;
             }
         }
 
-        let (f1, f2) = (self.fingers[p1] as usize, self.fingers[p2] as usize);
-        if f1 != f2 {
-            let (moved_a, moved_b) = (&scratch.moved[a], &scratch.moved[b]);
-            score += moved_a[f2] - moved_a[f1] + moved_b[f1] - moved_b[f2];
-            score += scratch.swapped[a.min(b) * len + a.max(b)];
+        for (p, gains) in gains.chunks_exact_mut(len).enumerate() {
+            let key = keys[p] as usize;
+            let costs = &costs[p * len..][..len];
+            let moved = &by_finger[self.fingers[p] as usize * len..][..len];
+            let swapped = &swapped[key * len..][..len];
+            let current = costs[key] + moved[key];
+
+            for (((gain, cost), moved), swapped) in
+                gains.iter_mut().zip(costs).zip(moved).zip(swapped)
+            {
+                *gain = cost + moved + swapped - current;
+            }
         }
 
-        Some(score)
+        // The costs of a key assume that the other one stays
+        for (near, pairs) in self.near.iter().zip(&self.pairs) {
+            for &(PosPair(p1, p2), distance) in near {
+                let (a, b) = (keys[p1 as usize] as usize, keys[p2 as usize] as usize);
+                gains[p1 as usize * len + b] -= distance * swapped_pair(pairs, len, a, b);
+            }
+        }
     }
 
-    /// Calculates the trigram score for each key on each finger, and the correction for each pair
-    /// of keys that is swapped.
-    fn score_trigram_moves(&self, fingers: &[u8], scratch: &mut Scratch) {
-        let Scratch { moved, swapped, .. } = scratch;
-        let patterns = &self.patterns;
+    /// Updates the trigram scores for keys that are on another finger than before.
+    fn update_trigram_scores(&self, arrangement: &mut Arrangement) {
+        let Arrangement {
+            fingers, trigrams, ..
+        } = arrangement;
+
+        if trigrams.counts_version != Some(self.counts_version) {
+            trigrams.fingers.copy_from_slice(fingers);
+            self.count_trigram_scores(trigrams);
+            trigrams.counts_version = Some(self.counts_version);
+            return;
+        }
+        for (key, &finger) in fingers.iter().enumerate() {
+            if trigrams.fingers[key] != finger {
+                self.move_key(trigrams, key, finger as usize);
+            }
+        }
+    }
+
+    /// Calculates the trigram scores from all trigrams.
+    fn count_trigram_scores(&self, scores: &mut TrigramScores) {
+        let len = self.len;
+        let TrigramScores {
+            fingers,
+            moved,
+            swapped,
+            total,
+            ..
+        } = scores;
         let finger = |key: u8| fingers[key as usize] as usize;
 
-        moved.fill([0; FINGERS]);
-        swapped.fill(0);
+        moved.fill([0.0; FINGERS]);
+        swapped.fill(0.0);
+        *total = 0.0;
 
-        let mut add = |key: u8, scores: &PerFinger, count: i64| {
-            for (total, score) in moved[key as usize].iter_mut().zip(scores) {
-                *total += score * count;
-            }
-        };
+        for (place, (patterns, by_key)) in
+            self.patterns.places.iter().zip(&self.distinct).enumerate()
+        {
+            for (key, moved) in moved.iter_mut().enumerate() {
+                let own = finger(key as u8);
+                let mut scores = [0.0; FINGERS];
+                for &DistinctTrigram {
+                    others: [first, second],
+                    count,
+                } in by_key.get(key)
+                {
+                    let others = finger(first) * FINGERS + finger(second);
+                    add(&mut scores, &patterns.own[others], count);
 
-        for t in &self.distinct {
-            let [a, b, c] = t.keys.map(finger);
-            add(t.keys[0], &patterns.moved[0][b * 10 + c], t.count);
-            add(t.keys[1], &patterns.moved[1][a * 10 + c], t.count);
-            add(t.keys[2], &patterns.moved[2][a * 10 + b], t.count);
-
-            let index = a * 100 + b * 10 + c;
-            for (pair, scores) in t.pairs.iter().zip(&patterns.swapped) {
-                swapped[*pair as usize] += scores[index] * t.count;
+                    if place == 0 {
+                        let (first, second) = (first as usize, second as usize);
+                        let [with_first, with_second, others, _] =
+                            patterns.swapped[own * FINGERS * FINGERS + others];
+                        swapped[key * len + first] += with_first * count;
+                        swapped[key * len + second] += with_second * count;
+                        swapped[first * len + second] += others * count;
+                    }
+                }
+                if place == 0 {
+                    *total += scores[own];
+                }
+                add(moved, &scores, 1.0);
             }
         }
 
-        for t in &self.repeated {
-            let (repeated, other) = (finger(t.repeated), finger(t.other));
-            let [moved_repeated, moved_other] = &patterns.moved_repeated[t.place as usize];
-            add(t.repeated, &moved_repeated[other], t.count);
-            add(t.other, &moved_other[repeated], t.count);
-
-            let scores = &patterns.swapped_repeated[t.place as usize];
-            swapped[t.pair as usize] += scores[repeated * 10 + other] * t.count;
+        for (key, moved) in moved.iter_mut().enumerate() {
+            let own = finger(key as u8);
+            for &RepeatedTrigram { other, kind, count } in self.repeated.get(key) {
+                // From the side of the other key this is a row, instead of a column
+                let scores = &self.patterns.repeated[kind as usize ^ 1][finger(other)];
+                add(moved, scores, count);
+                if kind % 2 == 0 {
+                    *total += scores[own] * count;
+                    swapped[key * len + other as usize] +=
+                        self.repeated_correction(kind, own, finger(other)) * count;
+                }
+            }
         }
 
         for &(key, count) in &self.single {
-            add(key, &patterns.moved_all, count);
+            add(&mut moved[key as usize], &self.patterns.single, count);
+            *total += self.patterns.single[finger(key)] * count;
         }
+    }
+
+    /// Updates the trigram scores for a key that moves to another finger.
+    fn move_key(&self, scores: &mut TrigramScores, key: usize, new: usize) {
+        let len = self.len;
+        let TrigramScores {
+            fingers,
+            moved,
+            swapped,
+            total,
+            ..
+        } = scores;
+        let old = std::mem::replace(&mut fingers[key], new as u8) as usize;
+        let finger = |key: u8| fingers[key as usize] as usize;
+
+        // The scores of the key itself only depend on where the others are
+        *total += moved[key][new] - moved[key][old];
+
+        for (patterns, by_key) in self.patterns.places.iter().zip(&self.distinct) {
+            let change = |scores: &[PerFinger]| -> [PerFinger; FINGERS] {
+                std::array::from_fn(|i| {
+                    let (new, old) = (&scores[new * FINGERS + i], &scores[old * FINGERS + i]);
+                    std::array::from_fn(|f| new[f] - old[f])
+                })
+            };
+            let first_changes = change(&patterns.first);
+            let second_changes = change(&patterns.second);
+            let swapped_changes: [[f64; 4]; FINGERS * FINGERS] = std::array::from_fn(|i| {
+                let [new, old] =
+                    [new, old].map(|own| &patterns.swapped[own * FINGERS * FINGERS + i]);
+                std::array::from_fn(|f| new[f] - old[f])
+            });
+
+            for &DistinctTrigram {
+                others: [first, second],
+                count,
+            } in by_key.get(key)
+            {
+                let (first_finger, second_finger) = (finger(first), finger(second));
+                let (first, second) = (first as usize, second as usize);
+                add(&mut moved[first], &first_changes[second_finger], count);
+                add(&mut moved[second], &second_changes[first_finger], count);
+
+                let [with_first, with_second, others, _] =
+                    swapped_changes[first_finger * FINGERS + second_finger];
+                swapped[key * len + first] += with_first * count;
+                swapped[key * len + second] += with_second * count;
+                swapped[first * len + second] += others * count;
+            }
+        }
+
+        for &RepeatedTrigram { other, kind, count } in self.repeated.get(key) {
+            let scores = &self.patterns.repeated[kind as usize];
+            let moved = &mut moved[other as usize];
+            add(moved, &scores[new], count);
+            add(moved, &scores[old], -count);
+
+            let correction = |own| self.repeated_correction(kind, own, finger(other));
+            swapped[key * len + other as usize] += (correction(new) - correction(old)) * count;
+        }
+    }
+
+    /// How much swapping the two keys of a trigram differs from moving each of them to the finger of
+    /// the other.
+    #[inline]
+    fn repeated_correction(&self, kind: u8, own: usize, other: usize) -> f64 {
+        let scores = &self.patterns.repeated[kind as usize];
+        scores[other][own] - scores[other][other] - scores[own][own] + scores[own][other]
     }
 
     /// Accepts the best swap until none improve the score or there have been `max_swaps`. The first
@@ -656,7 +890,66 @@ impl SwapTable {
 
     /// Updates the score after swapping keys with [`Self::swap`].
     pub fn update_score(&self, arrangement: &mut Arrangement) {
-        arrangement.score = self.score(arrangement);
+        self.update_trigram_scores(arrangement);
+        let Arrangement { keys, costs, .. } = arrangement;
+
+        let presses = keys
+            .iter()
+            .zip(&self.press_costs)
+            .map(|(key, cost)| self.counts[*key as usize] * cost)
+            .sum::<f64>();
+        let costs = keys
+            .iter()
+            .enumerate()
+            .map(|(position, key)| costs[position * self.len + *key as usize])
+            .sum::<f64>();
+        // This has every pair twice, once from each side
+        let pairs = (costs - presses) / 2.0;
+
+        arrangement.score = self.constant + (pairs + presses + arrangement.trigrams.total) as i64;
+    }
+}
+
+/// How much each pair of positions costs, for each kind.
+fn pair_distances(analyzer: &Oxeylyzer, layout: &FastLayout) -> [Vec<(PosPair, i64)>; COSTS] {
+    let with_distance = |pairs: &[BigramPair]| {
+        let pairs = pairs.iter();
+        pairs
+            .map(|&BigramPair { pair, dist }| (pair, dist))
+            .collect()
+    };
+    let pinky_ring = layout.pinky_ring_indices.pairs.iter();
+
+    [
+        with_distance(&layout.fspeed_indices.all),
+        with_distance(&layout.stretch_indices.all_pairs),
+        pinky_ring
+            .map(|&pair| (pair, analyzer.weights.pinky_ring_bigrams))
+            .collect(),
+    ]
+}
+
+/// The cost of each press of the key at each position.
+fn press_costs(analyzer: &Oxeylyzer, layout: &FastLayout) -> impl Iterator<Item = i64> {
+    let fingers = layout.fingers.iter().enumerate();
+
+    fingers.map(|(i, &finger)| {
+        let usage = &layout.usage_indices;
+        analyzer.weights.press_cost(usage, finger as usize, i)
+    })
+}
+
+/// How much more often two keys are used at the same time as themselves than as each other, which is
+/// what a swap of two keys next to each other has to be corrected for.
+#[inline]
+fn swapped_pair(pairs: &[f64], len: usize, a: usize, b: usize) -> f64 {
+    pairs[a * len + a] + pairs[b * len + b] - 2.0 * pairs[a * len + b]
+}
+
+#[inline]
+fn add(totals: &mut PerFinger, scores: &PerFinger, count: f64) {
+    for (total, score) in totals.iter_mut().zip(scores) {
+        *total += score * count;
     }
 }
 
@@ -682,13 +975,13 @@ mod tests {
             for &swap in swaps.iter() {
                 let expected = analyzer.score_swap_cached(&mut layout, &swap, &cache);
                 let swap = [swap];
-                let scored = table.best_swap(&arrangement, &mut scratch, &swap, SMALLEST_SCORE);
+                let scored = table.best_swap(&mut arrangement, &mut scratch, &swap, SMALLEST_SCORE);
                 assert_eq!(scored.map(|(_, score)| score), expected);
             }
 
             let best_score = Some(SMALLEST_SCORE);
             let expected = analyzer.best_swap_cached(&mut layout, &cache, &swaps, best_score);
-            let best = table.best_swap(&arrangement, &mut scratch, &swaps, SMALLEST_SCORE);
+            let best = table.best_swap(&mut arrangement, &mut scratch, &swaps, SMALLEST_SCORE);
             assert_eq!(best.map(|(swap, _)| swap), expected.0);
 
             let swap = swaps[rng.generate_range(0..swaps.len())];
@@ -717,6 +1010,15 @@ mod tests {
     }
 
     #[test]
+    fn scores_have_to_be_exact() {
+        let mut analyzer = test_util::analyzer().clone();
+        assert!(SwapTable::is_exact(&analyzer, test_util::qwerty()));
+
+        analyzer.data.chars[1] = 1 << 50;
+        assert!(SwapTable::new(&analyzer, test_util::qwerty()).is_none());
+    }
+
+    #[test]
     fn only_empty_keys_can_be_repeated() {
         let analyzer = test_util::analyzer();
         let mut layout =
@@ -739,14 +1041,18 @@ mod tests {
     }
 
     fn assert_scores_match_except_fingers(analyzer: &Oxeylyzer, layout: &FastLayout) {
-        let (table, arrangement) = SwapTable::new(analyzer, layout).unwrap();
+        let (table, mut arrangement) = SwapTable::new(analyzer, layout).unwrap();
         let mut layout = layout.clone();
         let cache = analyzer.initialize_cache(&layout);
 
         for &swap in layout.possible_swaps.clone().iter() {
             let expected = analyzer.score_swap_cached(&mut layout, &swap, &cache);
-            let scored =
-                table.best_swap(&arrangement, &mut table.scratch(), &[swap], SMALLEST_SCORE);
+            let scored = table.best_swap(
+                &mut arrangement,
+                &mut table.scratch(),
+                &[swap],
+                SMALLEST_SCORE,
+            );
             assert_eq!(scored.map(|(_, score)| score), expected);
         }
     }

@@ -173,8 +173,11 @@ impl MagicSearch {
             &Default::default(),
         );
 
-        let mut layout_chars = analyzer
-            .fast_layout(layout, &[])
+        let fast_layout = analyzer.fast_layout(layout, &[]);
+        if !SwapTable::is_exact(&analyzer, &fast_layout) {
+            return Err(OxeylyzerError::CorpusTooLarge);
+        }
+        let mut layout_chars = fast_layout
             .keys
             .iter()
             .copied()
@@ -712,7 +715,7 @@ impl<'a> State<'a> {
             .filter(|&u| analyzer.mapping.get_c(u) != SPACE_CHAR)
             .collect();
         let (table, arrangement) =
-            SwapTable::new(analyzer, &layout).expect("MagicSearch::new checks for repeated keys");
+            SwapTable::new(analyzer, &layout).expect("MagicSearch::new checks if this is possible");
 
         let mut state = Self {
             search,
@@ -1078,7 +1081,7 @@ impl<'a> State<'a> {
     /// anything.
     fn score_with_chiral(&mut self, swap: PosPair) -> Option<i64> {
         let table = &self.table;
-        let score = table.score_swap(&self.arrangement, &mut self.scratch, swap)?;
+        let score = table.score_swap(&mut self.arrangement, swap)?;
         let finger = |position: u8| self.layout.fingers[position as usize];
         if finger(swap.0).hand() == finger(swap.1).hand() {
             return Some(score);
@@ -1139,7 +1142,7 @@ impl<'a> State<'a> {
             let score = self.score();
             let mut better_swaps = Vec::new();
             self.table.score_swaps(
-                &self.arrangement,
+                &mut self.arrangement,
                 &mut self.scratch,
                 swaps,
                 |swap, new_score| {
@@ -1183,12 +1186,11 @@ impl<'a> State<'a> {
         }
         let mut accepted = 0;
 
-        while let Some((swap, score)) = self.table.best_swap(
-            &self.arrangement,
-            &mut self.scratch,
-            swaps,
-            self.arrangement.score,
-        ) {
+        while let Some((swap, score)) = {
+            let score = self.score();
+            self.table
+                .best_swap(&mut self.arrangement, &mut self.scratch, swaps, score)
+        } {
             self.table.swap(&mut self.arrangement, swap);
             self.arrangement.score = score;
             accepted += 1;
