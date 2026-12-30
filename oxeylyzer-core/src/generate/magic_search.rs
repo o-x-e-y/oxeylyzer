@@ -2730,7 +2730,7 @@ mod tests {
                     let change = RuleChange {
                         key: pick(&[0, 1, 2, 3]) as usize % state.rules.magic.len(),
                         from: pick(from),
-                        to: Some(pick(to)).filter(|_| pick(&[0, 1, 2, 3]) != 0),
+                        to: (pick(&[0, 1, 2, 3]) != 0).then_some(pick(to)),
                     };
                     if state.rules.is_unambiguous(change)
                         && state.rules.magic[change.key][change.from as usize] != change.to
