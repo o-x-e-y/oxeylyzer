@@ -40,6 +40,14 @@ fn main() -> anyhow::Result<()> {
             .or_else(|| saved.values().next())
             .with_context(|| format!("no layouts found for language '{language}'"))?,
     };
+    anyhow::ensure!(
+        basis_layout.chiral.is_empty(),
+        "these algorithms don't support layouts with a letter on both hands"
+    );
+    let analyzer = match basis_layout.has_rules() {
+        false => analyzer,
+        true => analyzer.for_layout(basis_layout)?,
+    };
     let basis = analyzer.fast_layout(basis_layout, &[]);
 
     // pins are given as characters; translate to positions on the basis

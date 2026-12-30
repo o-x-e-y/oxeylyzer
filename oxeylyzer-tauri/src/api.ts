@@ -121,14 +121,16 @@ export type WeightsDto = {
     rr: number;
     rp: number;
   };
-  max_finger_use: {
-    penalty: number;
-    pinky: number;
-    ring: number;
-    middle: number;
-    index: number;
-    thumb: number;
-  };
+  off_home: WeightPerFinger;
+  bottom_row: WeightPerFinger;
+};
+
+export type WeightPerFinger = {
+  pinky: number;
+  ring: number;
+  middle: number;
+  index: number;
+  thumb: number;
 };
 
 export type ConfigDto = {

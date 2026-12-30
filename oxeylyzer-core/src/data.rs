@@ -6,7 +6,11 @@ use serde_with::{serde_as, serde_conv};
 // fxhash seems to be much faster than ahash for this purpose
 use fxhash::FxHashMap as HashMap;
 
-use crate::{corpus_cleaner::CorpusCleanerIterator, *};
+use crate::{
+    context_ngrams::{ContextMaps, ContextNgrams},
+    corpus_cleaner::CorpusCleanerIterator,
+    *,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod exclude_wasm {
@@ -106,6 +110,11 @@ pub struct Data {
     pub skipgram3_total: i64,
     /// Total count of trigrams in the corpus.
     pub trigram_total: i64,
+
+    /// N-grams including the characters before them, needed to analyze magic keys. Data files
+    /// from before magic keys were supported don't have these.
+    #[serde(default)]
+    pub context_ngrams: Option<ContextNgrams>,
 }
 
 impl Data {
@@ -296,6 +305,9 @@ struct SaveData {
     pub skipgrams2: IndexMap<String, f64>,
     pub skipgrams3: IndexMap<String, f64>,
     pub trigrams: IndexMap<String, f64>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_ngrams: Option<ContextNgrams>,
 }
 
 impl From<Data> for SaveData {
@@ -357,6 +369,8 @@ impl From<Data> for SaveData {
             skipgrams2,
             skipgrams3,
             trigrams,
+
+            context_ngrams: data.context_ngrams,
         }
     }
 }
@@ -370,6 +384,7 @@ struct IntermediateData {
     pub skipgrams2: HashMap<[char; 2], i64>,
     pub skipgrams3: HashMap<[char; 2], i64>,
     pub trigrams: HashMap<[char; 3], i64>,
+    pub contexts: ContextMaps,
 }
 
 impl IntermediateData {
@@ -419,6 +434,14 @@ impl IntermediateData {
             .entry([c1, c2, c3])
             .and_modify(|f| *f += 1)
             .or_insert(1);
+    }
+
+    fn add_context(&mut self, table: usize, ngram: [char; 4]) {
+        if ngram[1] == REPLACEMENT_CHAR || ngram[3] == REPLACEMENT_CHAR {
+            return;
+        }
+
+        *self.contexts[table].entry(ngram).or_insert(0) += 1;
     }
 }
 
@@ -497,6 +520,12 @@ impl std::ops::Add for IntermediateData {
                 .or_insert(freq);
         }
 
+        for (context, rhs) in self.contexts.iter_mut().zip(rhs.contexts) {
+            for (ngram, freq) in rhs {
+                *context.entry(ngram).or_insert(0) += freq;
+            }
+        }
+
         self
     }
 }
@@ -569,6 +598,8 @@ impl From<IntermediateData> for Data {
             skipgram2_total,
             skipgram3_total,
             trigram_total,
+
+            context_ngrams: Some(ContextNgrams::new(data.contexts)),
         }
     }
 }
@@ -576,44 +607,25 @@ impl From<IntermediateData> for Data {
 impl FromIterator<char> for IntermediateData {
     fn from_iter<T: IntoIterator<Item = char>>(iter: T) -> Self {
         let mut res = Self::default();
-        let mut iter = iter.into_iter();
 
-        if let Some(mut c1) = iter.next() {
-            res.add_char(c1);
+        // The five characters before the current one. Everything containing a `REPLACEMENT_CHAR`
+        // is left out below, which also takes care of the start of the text.
+        let mut last = [REPLACEMENT_CHAR; 5];
 
-            if let Some(mut c2) = iter.next() {
-                res.add_char(c2);
-                res.add_bigram(c1, c2);
+        for c in iter {
+            let [c5, c4, c3, c2, c1] = last;
 
-                if let Some(mut c3) = iter.next() {
-                    res.add_char(c3);
-                    res.add_bigram(c2, c3);
-                    res.add_skipgram(c1, c3);
-                    res.add_trigram(c1, c2, c3);
+            res.add_char(c);
+            res.add_bigram(c1, c);
+            res.add_skipgram(c2, c);
+            res.add_skipgram2(c3, c);
+            res.add_skipgram3(c4, c);
+            res.add_trigram(c2, c1, c);
+            res.add_context(0, [c3, c2, c1, c]);
+            res.add_context(1, [c4, c3, c1, c]);
+            res.add_context(2, [c5, c4, c1, c]);
 
-                    if let Some(mut c4) = iter.next() {
-                        res.add_char(c4);
-                        res.add_bigram(c3, c4);
-                        res.add_skipgram(c2, c4);
-                        res.add_skipgram2(c1, c4);
-                        res.add_trigram(c2, c3, c4);
-
-                        for c5 in iter {
-                            res.add_char(c5);
-                            res.add_bigram(c4, c5);
-                            res.add_skipgram(c3, c5);
-                            res.add_skipgram2(c2, c5);
-                            res.add_skipgram3(c1, c5);
-                            res.add_trigram(c3, c4, c5);
-
-                            c1 = c2;
-                            c2 = c3;
-                            c3 = c4;
-                            c4 = c5;
-                        }
-                    }
-                }
-            }
+            last = [c4, c3, c2, c1, c];
         }
 
         // No need to filter in chars as this is done in `IntermediateData::add_char()`

@@ -73,7 +73,7 @@ There are a lot of metrics that can be configured, which all happens in the `con
 Pins lock characters to their position in the base layout while everything else is optimized: `generate <layout> <amount> -p abc` keeps `a`, `b` and `c` where they are in `<layout>`. This is useful if you want certain keys to be in certain locations.
 
 ### Defaults
-`language` is the language the repl starts out in, and `trigram_precision` is the amount of trigrams that are used during generation. Note however that this does not actually work yet, it's hardcoded to be 1000 everywhere. I will fix this at some point. There is also `keyboard_type`, which sets some values for the heatmap the analyzer uses. This has a few settings:
+`language` is the language the repl starts out in, and `trigram_precision` is the amount of trigrams that are used during generation, most frequent first. There is also `keyboard_type`, which sets some values for the heatmap the analyzer uses. This has a few settings:
 
 * Ansi - Iso - JIS - Rowstag:
 
@@ -135,9 +135,13 @@ Alternation is a trigram where the first and third keys are on the same hand, bu
 
 Redirects are trigrams where you press all three keys with the same hand, but they change direction. Examples include qwerty `ads`, `pul`, `era`. Bad redirects are a special case of these, where none of the keys include index, which makes them worse. Normal redirects are considered okay-ish in some cases, but generally you want to punish redirects at least a little bit, and bad redirects even more.
 
-#### Max Finger Use
+#### Off Home
 
-This basically exists to be a soft cap on how much %usage you can put on a finger before it's 'too much'. It is useful in columns that do well on paper but have very high total frequency, like `pnb` pinky.
+How often a finger presses any other key than the one it rests on, with a weight for each finger. Pressing a key a lot is fine, like `e` on pinky, but moving a lot isn't. It is useful for columns that do well on paper but keep the finger moving, like `pnb` pinky.
+
+#### Bottom Row
+
+How often a finger presses a key that is lower than where it rests, with a weight for each finger. Where a finger rests depends on the keyboard and the fingering, see [docs/finger-travel.md](docs/finger-travel.md).
 
 ---
 

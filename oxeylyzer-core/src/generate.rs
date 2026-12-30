@@ -1,17 +1,25 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ahash::AHashMap as HashMap;
 use itertools::Itertools;
-use libdof::prelude::Finger;
+use libdof::prelude::{Finger, Hand};
+use nanorand::WyRand;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
+use crate::adaptive::AdaptiveSwaps;
 use crate::analyzer_data::AnalyzerData;
 use crate::char_mapping::CharMapping;
+use crate::chiral::{ChiralKeys, right_key};
 use crate::data::Data;
 use crate::fast_layout::*;
+use crate::generate::climber::Climber;
+use crate::generate::swap_table::PatternScores;
 use crate::layout::{Layout, PosPair};
+use crate::magic::{ContextCounts, KeyTable, MAGIC_CHARS, MagicKey};
 use crate::trigram_patterns::{TrigramPattern, get_trigram_combinations};
-use crate::weights::{AnalyzerWeights, Config};
+use crate::utility::random_seed;
+use crate::weights::{AnalyzerWeights, Config, Weights};
+use crate::{OxeylyzerError, Result};
 
 /// Data structure for holding character frequencies.
 ///
@@ -149,6 +157,10 @@ pub struct LayoutStats {
     pub fspeed: f64,
     /// Finger speed penalties for each finger.
     pub finger_speed: [f64; 10],
+    /// How often each finger presses another key than the one it rests on.
+    pub off_home: [f64; 10],
+    /// How often each finger presses a key that is lower than where it rests.
+    pub bottom_row: [f64; 10],
     /// The total score for the layout.
     pub score: i64,
 }
@@ -207,6 +219,7 @@ type PerCharTrigrams = HashMap<[u8; 2], TrigramData>;
 /// let oxeylyzer = Oxeylyzer::new(data, config);
 /// assert_eq!(oxeylyzer.language, "");
 /// ```
+#[derive(Clone)]
 pub struct Oxeylyzer {
     /// The language or corpus name being used.
     pub language: String,
@@ -223,6 +236,15 @@ pub struct Oxeylyzer {
 
     /// Weights used for scoring layouts.
     pub weights: AnalyzerWeights,
+    config_weights: Weights,
+    /// What swapping keys needs to know about trigrams, without and with keys on thumbs.
+    pattern_scores: [OnceLock<Arc<PatternScores>>; 2],
+
+    /// The magic keys and swaps that `data` is typed with.
+    magic: Arc<[MagicKey]>,
+    adaptive: Arc<AdaptiveSwaps>,
+    chiral_defaults: Vec<Hand>,
+    context_counts: Option<Arc<ContextCounts>>,
 }
 
 impl Oxeylyzer {
@@ -236,24 +258,184 @@ impl Oxeylyzer {
     /// let oxeylyzer = Oxeylyzer::new(data, config);
     /// assert_eq!(oxeylyzer.language, "");
     /// ```
-    pub fn new(data: Data, config: Config) -> Self
+    pub fn new(mut data: Data, config: Config) -> Self
 where {
+        let context_data = Data {
+            chars: data.chars.clone(),
+            bigrams: data.bigrams.clone(),
+            char_total: data.char_total,
+            bigram_total: data.bigram_total,
+            context_ngrams: data.context_ngrams.take(),
+            ..Default::default()
+        };
         let data = AnalyzerData::new(data, &config.weights);
+        let context_counts = ContextCounts::new(&context_data, &data.mapping).map(Arc::new);
 
+        Self::from_analyzer_data(
+            data,
+            config.weights,
+            config.trigram_precision,
+            Default::default(),
+            Default::default(),
+            context_counts,
+        )
+    }
+
+    fn from_analyzer_data(
+        data: AnalyzerData,
+        weights: Weights,
+        trigram_precision: usize,
+        magic: Arc<[MagicKey]>,
+        adaptive: Arc<AdaptiveSwaps>,
+        context_counts: Option<Arc<ContextCounts>>,
+    ) -> Self {
         Self {
             language: data.name().to_string(),
             per_char_trigrams: Self::per_char_trigrams(
                 data.gen_trigrams(),
-                data.len() as u8,
-                config.trigram_precision(),
+                0..data.len() as u8,
+                trigram_precision,
             ),
             mapping: data.mapping.clone(),
-            trigram_precision: config.trigram_precision(),
+            trigram_precision,
             trigram_patterns: get_trigram_combinations(),
             data,
 
-            weights: config.weights.into(),
+            weights: weights.clone().into(),
+            config_weights: weights,
+            pattern_scores: Default::default(),
+
+            magic,
+            adaptive,
+            chiral_defaults: Vec::new(),
+            context_counts,
         }
+    }
+
+    /// Creates an `Oxeylyzer` for layouts with these magic keys and adaptive swaps, by rewriting the
+    /// corpus into the keys that are pressed to type it. Layouts with other rules need their own.
+    ///
+    /// `trigram_precision` applies to the rewritten trigrams, most frequent first.
+    pub fn with_rules(
+        &self,
+        magic: &Arc<[MagicKey]>,
+        adaptive: &Arc<AdaptiveSwaps>,
+    ) -> Result<Self> {
+        let context_counts = self.context_counts()?;
+        let mapping = context_counts.key_mapping(magic, adaptive, &[])?;
+        let chiral = ChiralKeys::new(&mapping, &[]);
+        let keys = KeyTable::new(&mapping, magic, adaptive, &chiral);
+
+        Ok(self.with_key_table(context_counts, mapping, &keys, magic, adaptive))
+    }
+
+    /// Creates an `Oxeylyzer` for this layout, by rewriting the corpus into the keys that are pressed
+    /// to type it.
+    ///
+    /// When the layout has chiral letters, this also depends on which hand every other key is on. For
+    /// characters that don't come after a key on either hand, it uses the key that gives the layout
+    /// the best score.
+    pub fn for_layout(&self, layout: &Layout) -> Result<Self> {
+        if layout.chiral.is_empty() {
+            return self.with_rules(&layout.magic, &layout.adaptive);
+        }
+
+        let context_counts = self.context_counts()?;
+        let Layout {
+            magic,
+            adaptive,
+            chiral,
+            ..
+        } = layout;
+        let mapping = context_counts.key_mapping(magic, adaptive, chiral)?;
+        let mut chiral = ChiralKeys::new(&mapping, chiral);
+        let keys = layout.keys.iter().map(|&c| mapping.get_u(c));
+        chiral.set_hands(keys.zip(layout.fingers.iter().copied()));
+
+        let mut best = None;
+        for defaults in chiral.possible_defaults() {
+            chiral.defaults = defaults;
+            let keys = KeyTable::new(&mapping, magic, adaptive, &chiral);
+            let mut analyzer =
+                self.with_key_table(context_counts, mapping.clone(), &keys, magic, adaptive);
+            analyzer.chiral_defaults = chiral.defaults.clone();
+
+            let fast_layout = analyzer.fast_layout(layout, &[]);
+            let score = analyzer.score_with_precision(&fast_layout, analyzer.trigram_precision);
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((score, analyzer));
+            }
+        }
+
+        Ok(best.expect("there is always at least one combination").1)
+    }
+
+    pub(crate) fn with_key_table(
+        &self,
+        context_counts: &ContextCounts,
+        mapping: CharMapping,
+        keys: &KeyTable,
+        magic: &Arc<[MagicKey]>,
+        adaptive: &Arc<AdaptiveSwaps>,
+    ) -> Self {
+        let counts = context_counts.key_presses(keys);
+        let data = self.data.with_counts(counts, mapping, &self.config_weights);
+
+        Self::from_analyzer_data(
+            data,
+            self.config_weights.clone(),
+            self.trigram_precision,
+            magic.clone(),
+            adaptive.clone(),
+            self.context_counts.clone(),
+        )
+    }
+
+    /// [`Self::with_rules`] for layouts without adaptive swaps.
+    pub fn with_magic(&self, magic: &Arc<[MagicKey]>) -> Result<Self> {
+        self.with_rules(magic, &Default::default())
+    }
+
+    /// Whether the language data has what is needed for magic keys, adaptive swaps and chiral keys.
+    pub fn supports_rules(&self) -> bool {
+        self.context_counts.is_some()
+    }
+
+    pub(crate) fn context_counts(&self) -> Result<&Arc<ContextCounts>> {
+        self.context_counts
+            .as_ref()
+            .ok_or_else(|| OxeylyzerError::MissingContextNgrams(self.language.clone()))
+    }
+
+    /// The magic keys this analyzer was made for.
+    pub fn magic(&self) -> &Arc<[MagicKey]> {
+        &self.magic
+    }
+
+    /// The adaptive swaps this analyzer was made for.
+    pub fn adaptive(&self) -> &Arc<AdaptiveSwaps> {
+        &self.adaptive
+    }
+
+    /// For each chiral letter of the layout this analyzer was made for, the hand that types it when
+    /// the previous character isn't on either hand.
+    pub fn chiral_defaults(&self) -> &[Hand] {
+        &self.chiral_defaults
+    }
+
+    /// How often the magic key at `index` is pressed, as a fraction of all key presses.
+    pub fn magic_usage(&self, index: usize) -> f64 {
+        self.data.get_char(MAGIC_CHARS[index]) as f64 / self.data.char_total as f64
+    }
+
+    /// How often `to` is typed right after `from`, as a fraction of all key presses.
+    pub fn usage_after(&self, from: char, to: char) -> Result<f64> {
+        let count = self.context_counts()?.bigram(from, to);
+
+        Ok(count as f64 / self.data.char_total as f64)
     }
 
     /// Converts a standard [`Layout`] to a [`FastLayout`].
@@ -274,17 +456,22 @@ where {
     /// assert_eq!(fast_layout.char(0), Some(oxeylyzer.mapping.get_u(';')));
     /// ```
     pub fn fast_layout(&self, layout: &Layout, pins: &[usize]) -> FastLayout {
+        // Only an analyzer that was made for them knows which key is used when
+        if !layout.chiral.is_empty() && self.mapping.get_u(right_key(0)) == 0 {
+            return self.fast_layout(&layout.without_chiral(), pins);
+        }
+
         let name = Some(layout.name.clone());
+        let mapping = self.mapping_for(layout);
 
         let matrix = layout
             .keys
             .iter()
-            .map(|&c| self.data.mapping.get_u(c))
+            .map(|&c| mapping.get_u(c))
             .collect::<Box<_>>();
 
         let matrix_fingers = layout.fingers.clone();
         let shape = layout.shape.clone();
-        let mapping = self.mapping.clone();
         let matrix_physical = layout.keyboard.clone();
         let metadata = layout.metadata.clone();
 
@@ -294,7 +481,7 @@ where {
             .map(Into::into)
             .collect();
 
-        let mut char_to_finger = Box::new([None; 60]);
+        let mut char_to_finger = vec![None; mapping.len().max(60)].into_boxed_slice();
         matrix
             .iter()
             .enumerate()
@@ -309,7 +496,7 @@ where {
         let lsb_indices = LsbIndices::new(&matrix_fingers, &matrix_physical);
         let pinky_ring_indices = PinkyRingIndices::new(&matrix_fingers);
         let stretch_indices = StretchIndices::new(&layout.keys, &matrix_fingers, &matrix_physical);
-        let usage_indices = UsageIndices::new(&matrix_fingers);
+        let usage_indices = UsageIndices::new(&matrix_fingers, &matrix_physical);
 
         FastLayout {
             name,
@@ -327,7 +514,29 @@ where {
             metadata,
             mapping,
             shape,
+            magic: layout.magic.clone(),
+            adaptive: layout.adaptive.clone(),
+            chiral: layout.chiral.clone(),
         }
+    }
+
+    /// The mapping with the magic and swapped keys of the layout. If this analyzer wasn't made
+    /// for them, they would be lost when turning the layout back into a [`Layout`] otherwise.
+    fn mapping_for(&self, layout: &Layout) -> Arc<CharMapping> {
+        let magic_chars = MAGIC_CHARS[..layout.magic.len()].iter().copied();
+        let swapped = layout.adaptive.values().flatten().flatten().copied();
+        let missing = magic_chars
+            .chain(swapped)
+            .filter(|c| self.mapping.get_u(*c) == 0)
+            .collect::<Vec<_>>();
+
+        if missing.is_empty() {
+            return self.mapping.clone();
+        }
+
+        let mut mapping = self.mapping.as_ref().clone();
+        missing.into_iter().for_each(|c| mapping.push(c));
+        Arc::new(mapping)
     }
 
     /// Gathers all statistics for a given layout.
@@ -357,6 +566,21 @@ where {
             .fspeed
             .map(|v| (v as f64 / self.data.bigram_total as f64) / 10.0);
 
+        let char_percent = |count: i64| count as f64 / self.data.char_total as f64 * 100.0;
+        let usage = &layout.usage_indices;
+        let usage_of = |keys: &[bool]| {
+            Finger::FINGERS.map(|f| {
+                let positions = usage.get(f).iter().filter(|&&i| keys[i]);
+                char_percent(
+                    positions
+                        .map(|&i| self.data.get_char_u(layout.keys[i]))
+                        .sum(),
+                )
+            })
+        };
+        let off_home = usage_of(&usage.is_off_home);
+        let bottom_row = usage_of(&usage.is_bottom_row);
+
         let stretches = (self.stretch_score(layout) as f64 / self.data.bigram_total as f64) * 10.0;
         let scissors =
             ((self.scissor_percent(layout) as f64) / self.data.bigram_total as f64) * 100.0;
@@ -377,6 +601,8 @@ where {
             dsfb3,
             fspeed,
             finger_speed,
+            off_home,
+            bottom_row,
             stretches,
             scissors,
             lsbs,
@@ -559,37 +785,51 @@ where {
         trigram_score + stretch_score + fspeed_usage + pinky_ring
     }
 
+    /// Groups trigrams by pairs of these characters, so a swap only has to look at the trigrams
+    /// that contain either of its keys.
     fn per_char_trigrams(
         trigrams: &[([u8; 3], i64)],
-        highest: u8,
+        chars: impl Iterator<Item = u8> + Clone,
         trigram_precision: usize,
-    ) -> HashMap<[u8; 2], TrigramData> {
-        let mut n_trigrams = trigrams.to_vec();
-        n_trigrams.truncate(trigram_precision);
+    ) -> PerCharTrigrams {
+        let mut per_char = vec![vec![]; 256];
 
-        (0..highest)
-            .cartesian_product(0..highest)
+        for (i, (trigram, _)) in trigrams.iter().take(trigram_precision).enumerate() {
+            for c in trigram.iter().unique() {
+                per_char[*c as usize].push(trigrams[i]);
+            }
+        }
+
+        chars
+            .clone()
+            .cartesian_product(chars)
             .map(|(c1, c2)| {
-                let v1 = n_trigrams
+                let only_c2 = per_char[c2 as usize]
                     .iter()
-                    .map(|(t, f)| (*t, *f))
-                    .filter(|(t, _)| t.contains(&c1))
-                    .collect::<Vec<_>>();
+                    .filter(|(t, _)| !t.contains(&c1));
+                let pair = per_char[c1 as usize].iter().chain(only_c2).copied();
 
-                let v2 = n_trigrams
-                    .iter()
-                    .map(|(t, f)| (*t, *f))
-                    .filter(|(t, _)| t.contains(&c2))
-                    .collect::<Vec<_>>();
-
-                let per_char = v1
-                    .into_iter()
-                    .chain(v2.into_iter().filter(|(t, _)| !t.contains(&c1)))
-                    .collect::<Box<_>>();
-
-                ([c1, c2], per_char)
+                ([c1, c2], pair.collect())
             })
             .collect()
+    }
+
+    /// How much one trigram with this pattern counts towards the score.
+    fn pattern_weight(&self, pattern: TrigramPattern) -> i64 {
+        use TrigramPattern::*;
+
+        match pattern {
+            Alternate => self.weights.alternates,
+            AlternateSfs => self.weights.alternates_sfs,
+            Inroll => self.weights.inrolls,
+            Outroll => self.weights.outrolls,
+            Onehand => self.weights.onehands,
+            Redirect => self.weights.redirects,
+            RedirectSfs => self.weights.redirects_sfs,
+            BadRedirect => self.weights.bad_redirects,
+            BadRedirectSfs => self.weights.bad_redirects_sfs,
+            Sfb | BadSfb | Sft | Thumb | Other | Invalid => 0,
+        }
     }
 
     #[inline]
@@ -634,10 +874,21 @@ where {
         score
     }
 
+    /// Keys that this analyzer has no data for are the same as empty ones.
+    fn known(&self, c: u8) -> u8 {
+        match (c as usize) < self.data.len() {
+            true => c,
+            false => 0,
+        }
+    }
+
     fn trigram_char_score(&self, layout: &FastLayout, &PosPair(p1, p2): &PosPair) -> i64 {
         if let Some(c1) = layout.char(p1)
             && let Some(c2) = layout.char(p2)
-            && let Some(t_vec) = self.per_char_trigrams.get(&[c1, c2])
+            && let Some(t_vec) = self
+                .per_char_trigrams
+                .get(&[c1, c2])
+                .or_else(|| self.per_char_trigrams.get(&[c1, c2].map(|c| self.known(c))))
         {
             self.trigram_score_iter(layout, t_vec)
         } else {
@@ -700,32 +951,14 @@ where {
     }
 
     fn finger_usage(&self, layout: &FastLayout, finger: Finger) -> i64 {
-        let usage = layout
-            .usage_indices
-            .get(finger)
-            .iter()
-            .map(|&i| self.data.get_char_u(layout.keys[i]))
-            .sum::<i64>();
-
-        self.weights.max_finger_use.penalty
-            * match finger {
-                Finger::LP | Finger::RP => {
-                    // TODO: optimize
-                    usage - self.weights.max_finger_use.pinky * self.data.char_total / 100
-                }
-                Finger::LR | Finger::RR => {
-                    usage - self.weights.max_finger_use.ring * self.data.char_total / 100
-                }
-                Finger::LM | Finger::RM => {
-                    usage - self.weights.max_finger_use.middle * self.data.char_total / 100
-                }
-                Finger::LI | Finger::RI => {
-                    usage - self.weights.max_finger_use.index * self.data.char_total / 100
-                }
-                Finger::LT | Finger::RT => {
-                    usage - self.weights.max_finger_use.thumb * self.data.char_total / 100
-                }
-            }
+        let usage = &layout.usage_indices;
+        let positions = usage.get(finger).iter();
+        positions
+            .map(|&i| {
+                let cost = self.weights.press_cost(usage, finger as usize, i);
+                cost * self.data.get_char_u(layout.keys[i])
+            })
+            .sum()
     }
 
     /// Computes the same-finger bigram penalty for a pair.
@@ -1040,11 +1273,12 @@ where {
     }
 
     fn optimize(&self, mut layout: FastLayout) -> FastLayout {
-        let mut cache = self.initialize_cache(&layout);
         let possible_swaps = std::mem::take(&mut layout.possible_swaps);
+        let (mut climber, mut position) = Climber::new(self, layout);
 
-        self.climb(&mut layout, &mut cache, &possible_swaps, 200);
+        climber.climb(&mut position, &possible_swaps.to_vec().into(), 200);
 
+        let mut layout = climber.into_layout(position);
         layout.possible_swaps = possible_swaps;
         layout
     }
@@ -1058,13 +1292,18 @@ where {
     /// from a basis. The finger map, number of keys and their contents and such are used to create
     /// the new layout. Returns the optimized [`FastLayout`].
     pub fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
+        self.generate_seeded(based_on, pins, random_seed())
+    }
+
+    /// [`Self::generate_with_pins`] with a given seed. The same seed always gives the same layout.
+    pub fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
         let mut layout = based_on.clone();
 
         if !pins.is_empty() {
             layout.possible_swaps = engine::filtered_swaps(&layout, pins).into();
         }
 
-        self.optimize(layout.random_with_pins(pins))
+        self.optimize(layout.random_with_pins_from(pins, &mut WyRand::new_seed(seed)))
     }
 
     /// Generates multiple optimized layouts in parallel. Returns the
@@ -1114,6 +1353,16 @@ pub mod lahc;
 
 /// Depth-2 swap search algorithm.
 pub mod depth;
+
+/// Searches for magic rules and key positions at the same time.
+pub mod magic_search;
+
+mod climber;
+mod rule_index;
+mod swap_gains;
+mod swap_table;
+mod trigram_counts;
+mod visited;
 
 mod obsolete;
 
@@ -1193,6 +1442,18 @@ mod tests {
     }
 
     #[test]
+    fn trigram_precision_uses_the_most_frequent() {
+        let mut counts = GEN.data.trigrams().to_vec();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+
+        let used = GEN.data.gen_trigrams().iter().take(GEN.trigram_precision);
+        assert!(
+            used.map(|(_, count)| count)
+                .eq(&counts[..GEN.trigram_precision])
+        );
+    }
+
+    #[test]
     fn generate() {
         let qwerty = QWERTY.clone();
 
@@ -1245,6 +1506,36 @@ mod tests {
             );
             assert_eq!(Some(cache.total_score()), accepted_score);
             assert_eq!(GEN.initialize_cache(&qwerty), cache);
+        }
+    }
+
+    #[test]
+    fn cached_totals_with_rules() {
+        use nanorand::Rng;
+
+        for (analyzer, opal) in [
+            (test_util::magic_analyzer(), test_util::opal()),
+            (test_util::adaptive_analyzer(), test_util::opal_adaptive()),
+            // Rules this analyzer doesn't have, so with keys it doesn't know
+            (test_util::monkeyracer_analyzer(), test_util::opal()),
+        ] {
+            let mut layout = analyzer.fast_layout(&opal, &[]);
+            let mut cache = analyzer.initialize_cache(&layout);
+            let swaps = layout.possible_swaps.clone();
+            let mut rng = WyRand::new_seed(1);
+
+            for _ in 0..2_000 {
+                let swap = swaps[rng.generate_range(0..swaps.len())];
+                let predicted = analyzer.score_swap_cached(&mut layout, &swap, &cache);
+                let accepted = analyzer.accept_swap(&mut layout, &swap, &mut cache);
+
+                assert_eq!(predicted, accepted);
+                assert_eq!(cache, analyzer.initialize_cache(&layout));
+                assert_eq!(
+                    cache.total_score(),
+                    analyzer.score_with_precision(&layout, analyzer.trigram_precision)
+                );
+            }
         }
     }
 

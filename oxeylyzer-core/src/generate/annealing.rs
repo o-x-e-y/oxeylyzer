@@ -1,11 +1,13 @@
 //! Simulated annealing: random swaps, accepting worse moves with probability
 //! `e^(Δ/T)` under a geometric cooling schedule, followed by a greedy polish.
 
-use nanorand::{Rng, tls_rng};
+use nanorand::{Rng, WyRand};
 
 use crate::fast_layout::FastLayout;
 use crate::generate::Oxeylyzer;
+use crate::generate::climber::Climber;
 use crate::generate::engine::{Engine, filtered_swaps};
+use crate::generate::swap_table::Swaps;
 
 /// Simulated annealing over the swap neighborhood.
 pub struct SimulatedAnnealing<'a> {
@@ -18,26 +20,25 @@ pub struct SimulatedAnnealing<'a> {
 }
 
 impl Engine for SimulatedAnnealing<'_> {
-    fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
-        let analyzer = self.analyzer;
-        let swaps = filtered_swaps(based_on, pins);
-        let mut layout = based_on.random_with_pins(pins);
+    fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
+        let swaps = Swaps::from(filtered_swaps(based_on, pins));
+        let mut rng = WyRand::new_seed(seed);
+        let layout = based_on.random_with_pins_from(pins, &mut rng);
 
         if swaps.is_empty() {
             return layout;
         }
 
-        let mut cache = analyzer.initialize_cache(&layout);
-        let mut rng = tls_rng();
+        let (mut climber, mut position) = Climber::new(self.analyzer, layout);
 
         // Initial temperature: mean |Δ| over a sample of random swaps, so the
         // schedule self-scales to the corpus/weight magnitudes.
         let mut t = {
-            let current = cache.total_score();
+            let current = position.score();
             let (sum, count) = (0..128)
                 .filter_map(|_| {
                     let swap = swaps[rng.generate_range(0..swaps.len())];
-                    analyzer.score_swap_cached(&mut layout, &swap, &cache)
+                    climber.score_swap(&mut position, swap)
                 })
                 .fold((0.0f64, 0u32), |(s, c), cand| {
                     (s + (cand - current).abs() as f64, c + 1)
@@ -50,15 +51,15 @@ impl Engine for SimulatedAnnealing<'_> {
         for _ in 0..self.iters {
             let swap = swaps[rng.generate_range(0..swaps.len())];
 
-            if let Some(candidate) = analyzer.score_swap_cached(&mut layout, &swap, &cache) {
-                let delta = candidate - cache.total_score();
+            if let Some(candidate) = climber.score_swap(&mut position, swap) {
+                let delta = candidate - position.score();
                 let accept = delta >= 0 || {
                     let unit = rng.generate::<u64>() as f64 / u64::MAX as f64;
                     unit < (delta as f64 / t).exp()
                 };
 
                 if accept {
-                    analyzer.accept_swap(&mut layout, &swap, &mut cache);
+                    climber.accept_swap(&mut position, swap, candidate);
                 }
             }
 
@@ -66,9 +67,9 @@ impl Engine for SimulatedAnnealing<'_> {
         }
 
         // polish: annealing rarely ends exactly on a local optimum
-        analyzer.climb(&mut layout, &mut cache, &swaps, 200);
+        climber.climb(&mut position, &swaps, 200);
 
-        layout
+        climber.into_layout(position)
     }
 }
 

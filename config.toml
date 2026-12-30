@@ -8,20 +8,20 @@ trigram_precision = 1000
 max_cores = 32
 
 [weights]
-sfbs = -7.0
-sfs = -1.0
+sfbs = -10.0
+sfs = -1.4
 lateral_penalty = 1.0
-stretches = -0.3
+stretches = -0.6
 pinky_ring_bigrams = -0.2
 inrolls = 2.5
 outrolls = 2.4
-onehands = 0.9
+onehands = 0.8
 alternates = 0.4
 alternates_sfs = 0.1
-redirects = -3.4
-redirects_sfs = -4.2
-bad_redirects = -4.9
-bad_redirects_sfs = -5.5
+redirects = -3.0
+redirects_sfs = -3.0
+bad_redirects = -4.8
+bad_redirects_sfs = -6.0
 
 [weights.finger_weights]
 lp = 1.4
@@ -35,10 +35,18 @@ rm = 4.8
 rr = 3.6
 rp = 1.4
 
-[weights.max_finger_use]
-penalty = 0
-pinky = 9.0
-ring = 14.0
-middle = 20.0
-index = 20.0
-thumb = 22.0
+# Per press on any key other than the one that the finger rests on
+[weights.off_home]
+pinky = -1.0
+ring = -0.4
+middle = -0.3
+index = -0.2
+thumb = 0.0
+
+# Per press on a key that is lower than where the finger rests
+[weights.bottom_row]
+pinky = -2.0
+ring = -1.0
+middle = -0.3
+index = 0.0
+thumb = 0.0

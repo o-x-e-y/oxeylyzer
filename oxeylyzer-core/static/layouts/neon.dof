@@ -1,0 +1,19 @@
+{
+    "name": "Neon",
+    "description": "Has a y on both hands. The one on the other hand than the previous letter is used.",
+    "board": "ansi",
+    "layers": {
+        "main": [
+            "y w d g v  q j u o y /",
+            "n c t s k  x h e a i",
+            "p m b f z  ' l , . ;",
+            "~ ~ spc r"
+        ]
+    },
+    "fingering": [
+        "LP LR LM LI LI  RI RI RM RR RP RP",
+        "LP LR LM LI LI  RI RI RM RR RP",
+        "LR LM LI LI LI  RI RI RM RR RP",
+        "LP LP LT RT"
+    ]
+}

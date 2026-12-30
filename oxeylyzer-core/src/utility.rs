@@ -4,7 +4,7 @@ use libdof::prelude::{
     Finger::{self, *},
     PhysicalKey,
 };
-use nanorand::{Rng, tls_rng};
+use nanorand::{Rng, WyRand, tls_rng};
 
 /// Randomly shuffles a slice while keeping elements at specified indices (pins) in their original positions.
 ///
@@ -19,11 +19,19 @@ use nanorand::{Rng, tls_rng};
 /// ```
 #[inline]
 pub fn shuffle_pins<T>(slice: &mut [T], pins: &[usize]) {
+    shuffle_pins_with(slice, pins, &mut WyRand::new_seed(random_seed()));
+}
+
+/// A new random seed.
+pub fn random_seed() -> u64 {
+    tls_rng().generate()
+}
+
+/// [`shuffle_pins`] with a given random number generator.
+pub fn shuffle_pins_with<T>(slice: &mut [T], pins: &[usize], rng: &mut WyRand) {
     let mapping = (0..slice.len())
         .filter(|x| !pins.contains(x))
         .collect::<Vec<_>>();
-
-    let mut rng = tls_rng();
 
     for (m, &swap1) in mapping.iter().enumerate() {
         let swap2 = rng.generate_range(m..mapping.len());

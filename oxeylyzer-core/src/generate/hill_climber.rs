@@ -12,8 +12,8 @@ pub struct CachedHillClimber<'a> {
 }
 
 impl Engine for CachedHillClimber<'_> {
-    fn generate_with_pins(&self, based_on: &FastLayout, pins: &[usize]) -> FastLayout {
-        Oxeylyzer::generate_with_pins(self.analyzer, based_on, pins)
+    fn generate_seeded(&self, based_on: &FastLayout, pins: &[usize], seed: u64) -> FastLayout {
+        Oxeylyzer::generate_seeded(self.analyzer, based_on, pins, seed)
     }
 }
 

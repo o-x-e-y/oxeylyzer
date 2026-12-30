@@ -3,11 +3,15 @@ use std::sync::Arc;
 use ahash::AHashMap as HashMap;
 use itertools::Itertools;
 use libdof::prelude::{Finger, PhysicalKey, Shape};
+use nanorand::WyRand;
 use serde::Serialize;
 
 use crate::{
+    adaptive::AdaptiveSwaps,
     char_mapping::CharMapping,
+    chiral::typed_char,
     layout::{LayoutMetadata, Pos, PosPair},
+    magic::MagicKey,
     utility::*,
     weights::FingerWeights,
 };
@@ -63,6 +67,12 @@ pub struct FastLayout {
     pub metadata: Arc<LayoutMetadata>,
     /// The shape of the keyboard.
     pub shape: Shape,
+    /// The magic keys on the layout, see [`Layout::magic`](crate::layout::Layout::magic).
+    pub magic: Arc<[MagicKey]>,
+    /// Which keys trade places after certain characters.
+    pub adaptive: Arc<AdaptiveSwaps>,
+    /// The letters with a key on both hands, see [`Layout::chiral`](crate::layout::Layout::chiral).
+    pub chiral: Arc<[char]>,
 }
 
 impl FastLayout {
@@ -219,12 +229,17 @@ impl FastLayout {
     /// assert_eq!(fast_layout.fingers, random.fingers);
     /// ```
     pub fn random_with_pins(&self, pins: &[usize]) -> Self {
+        self.random_with_pins_from(pins, &mut WyRand::new_seed(random_seed()))
+    }
+
+    /// [`Self::random_with_pins`] with a given random number generator.
+    pub fn random_with_pins_from(&self, pins: &[usize], rng: &mut WyRand) -> Self {
         let mut res = self.clone();
 
         res.name = None;
-        res.char_to_finger = Box::new([None; 60]);
+        res.char_to_finger.fill(None);
 
-        shuffle_pins(&mut res.keys, pins);
+        shuffle_pins_with(&mut res.keys, pins, rng);
 
         res.keys
             .iter()
@@ -253,7 +268,10 @@ impl FastLayout {
     /// assert_eq!(fast_layout.layout_str(), ";uofjqklrveiacydhtns-,.pg'bmwxz");
     /// ```
     pub fn layout_str(&self) -> String {
-        self.mapping.map_us(&self.keys).collect()
+        self.mapping
+            .map_us(&self.keys)
+            .map(|c| typed_char(c, &self.chiral))
+            .collect()
     }
 
     /// Returns a human-readable, formatted string representation of the layout.
@@ -278,6 +296,12 @@ impl FastLayout {
     /// );
     /// ```
     pub fn formatted_string(&self) -> String {
+        self.formatted_with(|key| typed_char(key, &self.chiral).to_string())
+    }
+
+    /// [`Self::formatted_string`] with a custom way to show each key. Magic keys and the right keys of
+    /// chiral letters have a character of their own.
+    pub fn formatted_with(&self, show: impl Fn(char) -> String) -> String {
         let mut res = String::new();
 
         let mut iter = self.keys.iter();
@@ -286,7 +310,8 @@ impl FastLayout {
             let mut i = 0;
             for u in iter.by_ref() {
                 let c = self.mapping.get_c(*u);
-                res.push_str(&format!("{c} "));
+                res.push_str(&show(c));
+                res.push(' ');
 
                 i += 1;
 
@@ -847,16 +872,7 @@ impl StretchIndices {
             .tuple_combinations::<(_, _)>()
             .filter(|((_, ((_, f1), _)), (_, ((_, f2), _)))| f1 != f2 && (f1.hand() == f2.hand()))
             .filter_map(|((i1, ((k1, &f1), _c1)), (i2, ((k2, &f2), _c2)))| {
-                let diff = (f1 as u8).abs_diff(f2 as u8) as f64;
-                let fd = diff * 1.35;
-                // let minimum_diff = diff * 0.9;
-                let (dx, dy) = dx_dy(k1, k2, f1, f2);
-                let negative_lsb = 0.0; //(minimum_diff - dx.abs() - 1.0).max(0.0) * 2.0;
-                let dist = dx.hypot(dy);
-
-                let xo = x_overlap(dx, dy, f1, f2);
-
-                let stretch = dist + xo + negative_lsb - fd;
+                let stretch = stretch(k1, k2, f1, f2);
 
                 // if stretch > 0.001 {
                 //     println!("{_c1}{_c2}: {}", (stretch * 100.0) as i64);
@@ -926,15 +942,31 @@ fn x_overlap(dx: f64, dy: f64, f1: Finger, f2: Finger) -> f64 {
     (dx_offset + dy_offset).max(0.0)
 }
 
-fn dx_dy(k1: &PhysicalKey, k2: &PhysicalKey, f1: Finger, f2: Finger) -> (f64, f64) {
-    let f_len = |f: Finger| match f {
+/// How much further away than comfortable two keys are for these fingers. Not positive if they aren't.
+fn stretch(k1: &PhysicalKey, k2: &PhysicalKey, f1: Finger, f2: Finger) -> f64 {
+    let diff = (f1 as u8).abs_diff(f2 as u8) as f64;
+    let fd = diff * 1.35;
+    // let minimum_diff = diff * 0.9;
+    let (dx, dy) = dx_dy(k1, k2, f1, f2);
+    let negative_lsb = 0.0; //(minimum_diff - dx.abs() - 1.0).max(0.0) * 2.0;
+    let dist = dx.hypot(dy);
+
+    let xo = x_overlap(dx, dy, f1, f2);
+
+    dist + xo + negative_lsb - fd
+}
+
+fn f_len(f: Finger) -> f64 {
+    match f {
         Finger::LP | Finger::RP => -0.15,
         Finger::LR | Finger::RR => 0.35,
         Finger::LM | Finger::RM => 0.25,
         Finger::LI | Finger::RI => -0.30,
         Finger::LT | Finger::RT => -1.80,
-    };
+    }
+}
 
+fn dx_dy(k1: &PhysicalKey, k2: &PhysicalKey, f1: Finger, f2: Finger) -> (f64, f64) {
     let ox1 = (k1.width() * KEY_EDGE_OFFSET).min(KEY_EDGE_OFFSET);
     let ox2 = (k1.width() * KEY_EDGE_OFFSET).min(KEY_EDGE_OFFSET);
 
@@ -982,14 +1014,19 @@ fn dist(k1: &PhysicalKey, k2: &PhysicalKey, f1: Finger, f2: Finger) -> f64 {
 /// use libdof::prelude::*;
 ///
 /// let fingers = [Finger::LP, Finger::LR];
+/// let keyboard = [PhysicalKey::xy(0.0, 0.0), PhysicalKey::xy(1.0, 0.0)];
 ///
-/// let usage_indices = UsageIndices::new(&fingers);
+/// let usage_indices = UsageIndices::new(&fingers, &keyboard);
 /// assert_eq!(usage_indices.per_finger.len(), 10);
 /// ```
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageIndices {
     /// Array of key positions assigned to each finger.
     pub per_finger: Box<[Box<[usize]>; 10]>, // TODO: use Pos or something rather than usize
+    /// Whether each key is another one than where its finger rests. Never true for thumbs.
+    pub is_off_home: Box<[bool]>,
+    /// Whether each key is lower than where its finger rests.
+    pub is_bottom_row: Box<[bool]>,
 }
 
 impl UsageIndices {
@@ -1001,12 +1038,13 @@ impl UsageIndices {
     /// use libdof::prelude::*;
     ///
     /// let fingers = [Finger::LP, Finger::LR];
+    /// let keyboard = [PhysicalKey::xy(0.0, 0.0), PhysicalKey::xy(1.0, 0.0)];
     ///
-    /// let usage_indices = UsageIndices::new(&fingers);
+    /// let usage_indices = UsageIndices::new(&fingers, &keyboard);
     /// assert_eq!(usage_indices.per_finger.len(), 10);
     /// ```
-    pub fn new(fingers: &[Finger]) -> Self {
-        let per_finger = Finger::FINGERS
+    pub fn new(fingers: &[Finger], keyboard: &[PhysicalKey]) -> Self {
+        let per_finger: Box<[Box<[usize]>; 10]> = Finger::FINGERS
             .map(|f| {
                 fingers
                     .iter()
@@ -1016,7 +1054,20 @@ impl UsageIndices {
             })
             .into();
 
-        Self { per_finger }
+        let mut is_off_home = vec![false; fingers.len()];
+        let mut is_bottom_row = vec![false; fingers.len()];
+        for home in home_keys(&per_finger, fingers, keyboard) {
+            for &key in &per_finger[fingers[home] as usize] {
+                is_off_home[key] = key != home;
+                is_bottom_row[key] = keyboard[key].y() - keyboard[home].y() > 0.5;
+            }
+        }
+
+        Self {
+            per_finger,
+            is_off_home: is_off_home.into(),
+            is_bottom_row: is_bottom_row.into(),
+        }
     }
 
     /// Returns the key positions assigned to a specific finger.
@@ -1027,14 +1078,77 @@ impl UsageIndices {
     /// use libdof::prelude::*;
     ///
     /// let fingers = [Finger::LP, Finger::LR];
+    /// let keyboard = [PhysicalKey::xy(0.0, 0.0), PhysicalKey::xy(1.0, 0.0)];
     ///
-    /// let usage_indices = UsageIndices::new(&fingers);
+    /// let usage_indices = UsageIndices::new(&fingers, &keyboard);
     /// assert_eq!(usage_indices.get(Finger::LP), &[0]);
     /// assert_eq!(usage_indices.get(Finger::LR), &[1]);
     /// ```
     pub fn get(&self, finger: Finger) -> &[usize] {
         &self.per_finger[finger as usize]
     }
+}
+
+/// Guesses the key that each finger rests on, other than the thumbs.
+///
+/// Keyboards don't say where that is and don't need to have rows, so this looks for keys that a whole
+/// hand can be on at once: without stretches, as level as possible, and close to the other keys of
+/// each finger.
+fn home_keys(
+    per_finger: &[Box<[usize]>; 10],
+    fingers: &[Finger],
+    keyboard: &[PhysicalKey],
+) -> Vec<usize> {
+    use Finger::*;
+
+    // Fingers with only two keys could rest on either. Taking the lower one means that keys which
+    // may be on the home row don't count as the bottom row.
+    const PREFER_LOWER: f64 = 0.15;
+
+    let distance = |a: usize, b: usize| {
+        let (a, b) = (&keyboard[a], &keyboard[b]);
+        (a.x() - b.x()).hypot(a.y() - b.y())
+    };
+    let next_to = |a: usize, b: usize| {
+        let stretch = stretch(&keyboard[a], &keyboard[b], fingers[a], fingers[b]).max(0.0);
+        let level = |key: usize| keyboard[key].y() + f_len(fingers[key]);
+        stretch * 10.0 + (level(a) - level(b)).abs() * 2.0
+    };
+
+    let hands = [[LP, LR, LM, LI], [RI, RM, RR, RP]];
+    let homes = hands.into_iter().flat_map(|hand| {
+        // The best home keys for the fingers so far, for each key that the last one can rest on
+        let mut best = vec![(0.0, Vec::new())];
+
+        for finger in hand {
+            let keys = &per_finger[finger as usize];
+            if keys.is_empty() {
+                continue;
+            }
+            best = keys
+                .iter()
+                .map(|&key| {
+                    let to_others = keys.iter().map(|&other| distance(key, other)).sum::<f64>();
+                    let own_cost = to_others - keyboard[key].y() * PREFER_LOWER;
+                    let (cost, homes) = best
+                        .iter()
+                        .map(|(cost, homes): &(f64, Vec<usize>)| {
+                            let cost = cost + homes.last().map_or(0.0, |&last| next_to(last, key));
+                            (cost, homes)
+                        })
+                        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+                        .expect("every finger so far has keys");
+                    let homes = homes.iter().copied().chain([key]).collect();
+
+                    (cost + own_cost, homes)
+                })
+                .collect();
+        }
+
+        let best = best.into_iter().min_by(|(a, _), (b, _)| a.total_cmp(b));
+        best.map(|(_, homes)| homes).unwrap_or_default()
+    });
+    homes.collect()
 }
 
 #[cfg(test)]
@@ -1145,6 +1259,120 @@ mod tests {
             QWERTY.layout_str(),
             "qwertyuiopasdfghjkl;zxcvbnm,./".to_string()
         );
+    }
+
+    /// The keys on the bottom row, and those that fingers rest on.
+    fn bottom_row_and_home(layout: &str) -> (String, String) {
+        let layout = serde_json::from_str::<Layout>(layout).unwrap();
+        let usage = UsageIndices::new(&layout.fingers, &layout.keyboard);
+        let homes = home_keys(&usage.per_finger, &layout.fingers, &layout.keyboard);
+        let bottom_row = (0..layout.keys.len()).filter(|i| usage.is_bottom_row[*i]);
+        let chars = |i| layout.keys[i];
+
+        for (i, finger) in layout.fingers.iter().enumerate() {
+            let is_off_home = !finger.is_thumb() && !homes.contains(&i);
+            assert_eq!(usage.is_off_home[i], is_off_home, "{}", chars(i));
+        }
+
+        (
+            bottom_row.map(chars).collect(),
+            homes.into_iter().map(chars).collect(),
+        )
+    }
+
+    #[test]
+    fn bottom_row_of_each_board() {
+        let nokwts = r#"[
+            "0 1 2 2 3  6 6 7 8 9",
+            "0 1 2 3 3  6 6 7 8 9",
+            "0 1 3 3 3  6 6 7 8 9"
+        ]"#;
+        let meteorite = r#"[
+            "0 1 2 2 3  6 6 7 8 9",
+            "0 1 2 3 3  6 6 7 8 9",
+            "1 2 3 3 3  6 6 7 8 9"
+        ]"#;
+        for (board, fingering) in [
+            ("ansi", r#""traditional""#),
+            ("ansi", r#""angle""#),
+            ("ansi", nokwts),
+            ("ansi", meteorite),
+            ("ortho", r#""traditional""#),
+            ("colstag", r#""traditional""#),
+        ] {
+            let layout = format!(
+                r#"{{
+                    "name": "Qwerty", "board": "{board}", "fingering": {fingering},
+                    "layers": {{ "main": [
+                        "q w e r t  y u i o p",
+                        "a s d f g  h j k l ;",
+                        "z x c v b  n m , . /"
+                    ] }}
+                }}"#
+            );
+            let (bottom_row, home) = bottom_row_and_home(&layout);
+            assert_eq!(bottom_row, "zxcvbnm,./", "{board} {fingering}");
+            assert_eq!(home, "asdfjkl;", "{board} {fingering}");
+        }
+    }
+
+    #[test]
+    fn bottom_row_without_rows() {
+        let (bottom_row, home) = bottom_row_and_home(
+            r#"{
+                "name": "Buggy",
+                "layers": { "main": [
+                    "  l d y  m o u  ",
+                    "n r t s  h a i e",
+                    "  ~ spc  sft ~  "
+                ] },
+                "fingering": [
+                    "  1 2 3  6 7 8  ",
+                    "0 1 2 3  6 7 8 9",
+                    "    4 4  5 5    "
+                ],
+                "board": [
+                    [
+                        "1.8125 0.0", "2.825 0.2125", "3.625 0.85",
+                        "7.25 0.2125", "8.2625 0.0", "6.45 0.85"
+                    ], [
+                        "0.0 1.1625", "1.425 0.8625", "2.425 1.0625", "3.225 1.7125",
+                        "6.85 1.7125", "7.65 1.0625", "8.65 0.8625", "10.075 1.1625"
+                    ], [
+                        "3.325 3.8625", "4.225 4.6125", "5.85 4.6125", "6.75 3.8625"
+                    ]
+                ]
+            }"#,
+        );
+        assert_eq!(home, "nrtshaie");
+        assert_eq!(bottom_row, "");
+    }
+
+    #[test]
+    fn bottom_row_with_few_keys_per_finger() {
+        // Two keys on some fingers, and one finger with keys in multiple columns
+        let (bottom_row, home) = bottom_row_and_home(
+            r#"{
+                "name": "Few keys", "board": "ortho",
+                "layers": { "main": [
+                    "b l d w z  ' f o u j",
+                    "n r t s g  y h a e i",
+                    "q x m c v  k p ~ ~ ,"
+                ] },
+                "fingering": [
+                    "0 1 2 2 3  6 6 7 8 9",
+                    "0 1 2 3 3  6 6 7 8 9",
+                    "0 1 3 3 3  6 6 7 8 9"
+                ]
+            }"#,
+        );
+        assert_eq!(home, "nrtshaei");
+        assert!(
+            ["q", "x", "m", "c", "v", "k", "p"]
+                .iter()
+                .all(|c| bottom_row.contains(c))
+        );
+        assert!(!bottom_row.contains(['n', 'r', 't', 's', 'h', 'a', 'e', 'i']));
     }
 
     #[test]

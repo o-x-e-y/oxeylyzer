@@ -1,0 +1,56 @@
+{
+    "name": "Opal-adaptive",
+    "link": "https://layouts.zakventer.com/opal/",
+    "board": "ansi",
+    "layers": {
+        "main": [
+            "b f &mgc p w  ' . u o y",
+            "n s t    d g  k r e a i",
+            "q v c    m x  l h , z j"
+        ]
+    },
+    "magic": {
+        "mgc": {
+            "'": "r",
+            ",": ",",
+            ".": ".",
+            "a": "y",
+            "b": "b",
+            "c": "c",
+            "d": "d",
+            "e": "e",
+            "f": "f",
+            "g": "g",
+            "h": "r",
+            "i": "k",
+            "j": "o",
+            "k": "e",
+            "l": "l",
+            "m": "m",
+            "n": "n",
+            "o": "o",
+            "p": "p",
+            "q": "q",
+            "r": "l",
+            "s": "s",
+            "t": "t",
+            "u": "'",
+            "v": "v",
+            "w": "w",
+            "x": "x",
+            "y": "e",
+            "z": "z"
+        }
+    },
+    "adaptive": {
+        "'": ["l f"],
+        "j": ["n u"],
+        "u": ["e o"],
+        "y": [", u"]
+    },
+    "fingering": [
+        "LP LR LM LM LI  RI RI RM RR RP",
+        "LP LR LM LI LI  RI RI RM RR RP",
+        "LP LR LI LI LI  RI RI RM RR RP"
+    ]
+}

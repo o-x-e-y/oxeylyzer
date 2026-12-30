@@ -98,14 +98,14 @@ export default function ConfigView() {
     });
   }
 
-  function updateMaxFingerUse(key: string, value: number) {
+  function updateWeightPerFinger(name: "off_home" | "bottom_row", key: string, value: number) {
     const c = config();
     if (!c) return;
     setConfigState({
       ...c,
       weights: {
         ...c.weights,
-        max_finger_use: { ...c.weights.max_finger_use, [key]: value },
+        [name]: { ...c.weights[name], [key]: value },
       },
     });
   }
@@ -168,13 +168,14 @@ export default function ConfigView() {
   function exportWeights() {
     const c = config();
     if (!c) return;
-    const { finger_weights, max_finger_use, ...flat } = c.weights;
+    const { finger_weights, off_home, bottom_row, ...flat } = c.weights;
     const section = (name: string, values: Record<string, number>) =>
       [`[${name}]`, ...Object.entries(values).map(([k, v]) => `${k} = ${v}`)].join("\n");
     const text = [
       section("weights", flat),
       section("weights.finger_weights", finger_weights),
-      section("weights.max_finger_use", max_finger_use),
+      section("weights.off_home", off_home),
+      section("weights.bottom_row", bottom_row),
     ].join("\n\n");
     navigator.clipboard
       .writeText(text)
@@ -195,7 +196,10 @@ export default function ConfigView() {
                   The config changed since you started editing (language switch or config.toml
                   edit). Saving overwrites those changes.
                 </span>
-                <button class="border border-yellow-800 px-2 py-0.5 hover:bg-yellow-900/30" onClick={load}>
+                <button
+                  class="border border-yellow-800 px-2 py-0.5 hover:bg-yellow-900/30"
+                  onClick={load}
+                >
                   discard my edits
                 </button>
               </div>
@@ -388,31 +392,35 @@ export default function ConfigView() {
               </div>
             </section>
 
-            {/* Max finger use */}
-            <section class="border border-neutral-700 p-4 flex flex-col gap-2">
-              <div class="text-xs text-neutral-500 uppercase tracking-widest mb-1">
-                Max Finger Use
-              </div>
-              <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                {(
-                  [
-                    ["penalty", "Penalty multiplier"],
-                    ["pinky", "Pinky max %"],
-                    ["ring", "Ring max %"],
-                    ["middle", "Middle max %"],
-                    ["index", "Index max %"],
-                    ["thumb", "Thumb max %"],
-                  ] as [string, string][]
-                ).map(([key, label]) => (
-                  <NumInput
-                    label={label}
-                    value={(cfg().weights.max_finger_use as any)[key]}
-                    step={0.5}
-                    onChange={(v) => updateMaxFingerUse(key, v)}
-                  />
-                ))}
-              </div>
-            </section>
+            {/* Finger usage */}
+            {(
+              [
+                ["off_home", "Off Home"],
+                ["bottom_row", "Bottom Row"],
+              ] as ["off_home" | "bottom_row", string][]
+            ).map(([name, title]) => (
+              <section class="border border-neutral-700 p-4 flex flex-col gap-2">
+                <div class="text-xs text-neutral-500 uppercase tracking-widest mb-1">{title}</div>
+                <div class="grid grid-cols-2 gap-x-6 gap-y-1">
+                  {(
+                    [
+                      ["pinky", "Pinky"],
+                      ["ring", "Ring"],
+                      ["middle", "Middle"],
+                      ["index", "Index"],
+                      ["thumb", "Thumb"],
+                    ] as [string, string][]
+                  ).map(([key, label]) => (
+                    <NumInput
+                      label={label}
+                      value={(cfg().weights[name] as any)[key]}
+                      step={0.1}
+                      onChange={(v) => updateWeightPerFinger(name, key, v)}
+                    />
+                  ))}
+                </div>
+              </section>
+            ))}
 
             {/* Presets */}
             <section class="border border-neutral-700 p-4 flex flex-col gap-3">
