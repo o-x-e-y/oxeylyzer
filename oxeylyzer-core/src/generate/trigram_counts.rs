@@ -128,6 +128,10 @@ pub(crate) struct TrigramCounts {
     /// key.
     changed_rows: Vec<u32>,
     is_changed_row: Box<[bool]>,
+    /// How often trigrams are used that started or stopped being selected, or changed while they are.
+    /// Nothing if that's not known. See [`Self::take_selection_changes`].
+    selection_changes: Option<Vec<([u8; 3], i64)>>,
+
     /// Changed trigrams that are now on each side of the cutoff.
     selected: Vec<Entry>,
     not_selected: Vec<Entry>,
@@ -155,6 +159,7 @@ impl TrigramCounts {
             changes: vec![0; size].into(),
             changed_rows: Vec::new(),
             is_changed_row: vec![false; 1 << (2 * bits)].into(),
+            selection_changes: Some(Vec::new()),
             selected: Vec::new(),
             not_selected: Vec::new(),
         };
@@ -170,11 +175,6 @@ impl TrigramCounts {
     #[inline]
     fn index(&self, [a, b, c]: [u8; 3]) -> usize {
         ((a as usize) << self.bits | b as usize) << self.bits | c as usize
-    }
-
-    #[inline]
-    fn keys(&self, index: usize) -> [u8; 3] {
-        keys_of(index, self.bits)
     }
 
     /// The changes for all trigrams with these first two keys.
@@ -350,6 +350,7 @@ impl TrigramCounts {
     pub fn apply(&mut self) {
         let is_near = |entry: Entry| (self.lowest..=self.highest).contains(&entry);
         let mut any_removed = false;
+        let mut changed = Vec::new();
         self.selected.clear();
 
         let lowest_count = (self.lowest >> 32) as i32;
@@ -363,6 +364,7 @@ impl TrigramCounts {
                     self.before += (new > self.highest) as usize;
                     self.before -= (old > self.highest) as usize;
                     any_removed |= is_near(old);
+                    changed.push((old, new));
                     if is_near(new) {
                         self.selected.push(new);
                     }
@@ -385,8 +387,76 @@ impl TrigramCounts {
             self.near.retain(|entry| changes[index_of(*entry)] == 0);
         }
         self.insert_selected();
-        self.forget_changes();
+
+        let old_cutoff = self.cutoff;
+        let old_lowest = self.lowest;
         self.update_cutoff();
+        self.update_selection(&changed, old_cutoff, old_lowest);
+        self.forget_changes();
+    }
+
+    /// Adds what is different to `selection_changes` after the cutoff has moved, for trigrams that
+    /// have `changed` while being at least `old_lowest`.
+    fn update_selection(
+        &mut self,
+        changed: &[(Entry, Entry)],
+        old_cutoff: Entry,
+        old_lowest: Entry,
+    ) {
+        let cutoff = self.cutoff;
+        let [lowest_cutoff, highest_cutoff] = [cutoff.min(old_cutoff), cutoff.max(old_cutoff)];
+        let is_known = lowest_cutoff == highest_cutoff
+            || (lowest_cutoff >= self.lowest.max(old_lowest) && highest_cutoff <= self.highest);
+        let Some(changes) = self.selection_changes.as_mut().filter(|_| is_known) else {
+            self.selection_changes = None;
+            return;
+        };
+
+        let count_if_selected = |entry| match entry >= cutoff {
+            true => count_of(entry),
+            false => 0,
+        };
+        let keys = |entry| keys_of(index_of(entry), self.bits);
+        changes.extend(
+            changed
+                .iter()
+                .filter(|(old, new)| *old >= old_cutoff || *new >= cutoff)
+                .map(|&(_, new)| (keys(new), count_if_selected(new))),
+        );
+
+        // Others that the cutoff moved past
+        let start = self.near.partition_point(|entry| *entry >= highest_cutoff);
+        let passed = self.near[start..].iter().copied();
+        changes.extend(
+            passed
+                .take_while(|entry| *entry >= lowest_cutoff)
+                .filter(|entry| self.changes[index_of(*entry)] == 0)
+                .map(|entry| (keys(entry), count_if_selected(entry))),
+        );
+    }
+
+    /// How often trigrams of these keys are used now, for every one where the amount of times that
+    /// it counts has changed since the last time. Those that aren't selected count 0 times.
+    pub fn take_selection_changes(&mut self, keys: &[u8]) -> Vec<([u8; 3], i64)> {
+        self.selection_changes
+            .replace(Vec::new())
+            .unwrap_or_else(|| {
+                let pairs = keys.iter().flat_map(|a| keys.iter().map(|b| [*a, *b]));
+                let trigrams = pairs.flat_map(|[a, b]| keys.iter().map(move |c| [a, b, *c]));
+                let with_count = trigrams.map(|trigram| {
+                    let i = self.index(trigram);
+                    let is_selected = entry(i, self.counts[i]) >= self.cutoff;
+                    (
+                        trigram,
+                        if is_selected {
+                            self.counts[i] as i64
+                        } else {
+                            0
+                        },
+                    )
+                });
+                with_count.collect()
+            })
     }
 
     /// Adds `selected` to the trigrams near the cutoff.
@@ -468,27 +538,6 @@ impl TrigramCounts {
         };
     }
 
-    /// The selected trigrams that are made of these keys, and their counts.
-    pub fn selected<'a>(&'a self, keys: &'a [u8]) -> impl Iterator<Item = ([u8; 3], i64)> + 'a {
-        let lowest_count = (self.cutoff >> 32) as i64;
-        let pairs = keys.iter().flat_map(|a| keys.iter().map(|b| [*a, *b]));
-
-        let with_any = pairs.filter_map(move |[a, b]| {
-            let start = self.index([a, b, 0]);
-            let row = &self.counts[start..start + self.len];
-            let any = row
-                .iter()
-                .fold(false, |any, count| any | (*count as i64 >= lowest_count));
-            any.then_some((start, row))
-        });
-        with_any.flat_map(move |(start, row)| {
-            let counts = (start..).zip(row);
-            counts
-                .filter(|&(i, count)| entry(i, *count) >= self.cutoff)
-                .map(|(i, count)| (self.keys(i), *count as i64))
-        })
-    }
-
     #[cfg(test)]
     pub fn get(&self, keys: [u8; 3]) -> i64 {
         self.counts[self.index(keys)] as i64
@@ -497,6 +546,8 @@ impl TrigramCounts {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use nanorand::{Rng, WyRand};
 
     use super::*;
@@ -544,6 +595,8 @@ mod tests {
                 .enumerate()
                 .map(|(i, count)| (keys(i), *count));
             let mut counts = TrigramCounts::new(LEN, trigrams, precision);
+            let mut selection = HashMap::new();
+            counts.selection_changes = None;
 
             for round in 0..100 {
                 if round % 4 == 3 {
@@ -551,6 +604,7 @@ mod tests {
                     let trigrams = expected.iter().enumerate();
                     let trigrams = trigrams.map(|(i, count)| (keys(i), *count));
                     counts = TrigramCounts::new(LEN, trigrams, precision);
+                    counts.selection_changes = None;
                 }
                 let mut changed = expected.clone();
                 let amount = [1, 5, 40, 2500][round % 4];
@@ -582,8 +636,10 @@ mod tests {
                     counts.apply();
                     expected = changed;
 
-                    let selected = counts.selected(&all_keys);
-                    let selected = selected.map(|(keys, count)| worth(keys) * count);
+                    for (keys, count) in counts.take_selection_changes(&all_keys) {
+                        selection.insert(keys, count);
+                    }
+                    let selected = selection.iter().map(|(keys, count)| worth(*keys) * count);
                     assert_eq!(selected.sum::<i64>(), score(&expected, precision));
                 }
             }

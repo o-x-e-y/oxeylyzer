@@ -531,6 +531,8 @@ struct State<'a> {
     /// How often each key is used with the current rules.
     chars: Box<[i64]>,
     trigrams: TrigramCounts,
+    /// The keys for which counts have changed since the last [`Self::update_table`].
+    changed_keys: Vec<u8>,
     /// How often pairs of keys are used, weighed for finger speed and stretches, by the numbers of
     /// both keys.
     weighed_key_pairs: [Box<[i64]>; 2],
@@ -608,6 +610,7 @@ impl<'a> State<'a> {
             arrangement,
             chars: search.analyzer.data.chars.clone(),
             trigrams: search.trigrams.clone(),
+            changed_keys: Vec::new(),
             weighed_key_pairs: search.weighed_key_pairs.clone(),
             pairs_with_key: search.index.pairs_with_char.clone(),
             key_pairs: search.key_pairs.clone(),
@@ -730,15 +733,16 @@ impl<'a> State<'a> {
     fn restore(&mut self, saved: &Saved) {
         let moves = self.keys.moves_to(&saved.keys);
 
-        self.arrangement.clone_from(&saved.arrangement);
         self.rules.clone_from(&saved.rules);
         self.chiral.clone_from(&saved.chiral);
-        // Climbing always ends with rules that can't be improved
-        self.settled = Some(self.arrangement.keys().into());
         if !moves.is_empty() {
             self.apply_moves(&moves);
-            self.update_table();
+            self.change_table_counts(false);
         }
+        self.arrangement.clone_from(&saved.arrangement);
+        self.table.set_up_to_date(&mut self.arrangement);
+        // Climbing always ends with rules that can't be improved
+        self.settled = Some(self.arrangement.keys().into());
     }
 
     fn into_layout(mut self) -> FastLayout {
@@ -2094,6 +2098,7 @@ impl<'a> State<'a> {
         numbers.dedup();
 
         for m in moves {
+            self.changed_keys.extend([m.old_key, m.new_key]);
             let count = index.context_counts.pair(m.pair);
             self.chars[m.old_key as usize] -= count;
             self.chars[m.new_key as usize] += count;
@@ -2154,6 +2159,10 @@ impl<'a> State<'a> {
 
     /// Makes swaps use the current counts.
     fn update_table(&mut self) {
+        self.change_table_counts(true);
+    }
+
+    fn change_table_counts(&mut self, update_arrangement: bool) {
         let index = &self.search.index;
         let [same_finger, stretches] = &self.weighed_key_pairs;
         let pair_counts = |a: u8, b: u8| {
@@ -2169,12 +2178,19 @@ impl<'a> State<'a> {
             ]
         };
 
-        self.table.update_counts(
+        self.changed_keys.sort_unstable();
+        self.changed_keys.dedup();
+        let trigrams = self
+            .trigrams
+            .take_selection_changes(&self.search.layout_chars);
+        self.table.change_counts(
+            &self.changed_keys,
             |c| self.chars[c as usize],
             pair_counts,
-            self.trigrams.selected(&self.search.layout_chars),
-            &mut self.arrangement,
+            trigrams.into_iter(),
+            update_arrangement.then_some(&mut self.arrangement),
         );
+        self.changed_keys.clear();
     }
 
     fn set_key(&mut self, pair: Pair, key: u8) {
@@ -2363,17 +2379,9 @@ mod tests {
         if fresh.data.len() != len {
             return;
         }
-        let mut expected = fresh.data.gen_trigrams.clone();
-        for &(trigram, count) in &expected {
+        for &(trigram, count) in &fresh.data.gen_trigrams {
             assert_eq!(state.trigrams.get(trigram), count);
         }
-        expected.truncate(state.search.analyzer.trigram_precision);
-        expected.sort_unstable();
-        let all_keys = (0..len as u8).collect::<Vec<_>>();
-        assert_eq!(
-            state.trigrams.selected(&all_keys).collect::<Vec<_>>(),
-            expected
-        );
 
         assert_eq!(state.chars, fresh.data.chars);
         let index = &state.search.index;
