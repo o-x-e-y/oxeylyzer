@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::{OneOrMany, serde_as};
 use std::path::{Path, PathBuf};
 
-use crate::{OxeylyzerError, OxeylyzerResultExt, Result};
+use crate::{OxeylyzerError, OxeylyzerResultExt, Result, fast_layout::UsageIndices};
 
 /// A weight for each finger, the same on both hands.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -70,7 +70,7 @@ pub struct Weights {
     pub bad_redirects: f64,
     /// Penalty for uncomfortable redirects with same-finger skip.
     pub bad_redirects_sfs: f64,
-    /// Penalty for pressing any other key than the one that the finger uses the most.
+    /// Penalty for pressing any other key than the one that the finger rests on.
     #[serde(default)]
     pub off_home: WeightPerFinger,
     /// Penalty for pressing keys that are lower than where the finger rests.
@@ -126,23 +126,12 @@ pub struct AnalyzerWeights {
 }
 
 impl AnalyzerWeights {
-    /// The score for what a finger does, by how often each of its keys is used and whether that key
-    /// is on the bottom row.
-    pub(crate) fn finger_usage(
-        &self,
-        finger: usize,
-        keys: impl Iterator<Item = (i64, bool)>,
-    ) -> i64 {
-        let (mut total, mut most, mut bottom_row) = (0, 0, 0);
-        for (count, is_bottom_row) in keys {
-            total += count;
-            most = count.max(most);
-            if is_bottom_row {
-                bottom_row += count;
-            }
-        }
+    /// The score for each press of the key at a position.
+    pub(crate) fn press_cost(&self, usage: &UsageIndices, finger: usize, position: usize) -> i64 {
+        let off_home = self.off_home[finger] * usage.is_off_home[position] as i64;
+        let bottom_row = self.bottom_row[finger] * usage.is_bottom_row[position] as i64;
 
-        self.off_home[finger] * (total - most) + self.bottom_row[finger] * bottom_row
+        off_home + bottom_row
     }
 }
 

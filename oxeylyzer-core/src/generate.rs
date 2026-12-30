@@ -156,7 +156,7 @@ pub struct LayoutStats {
     pub fspeed: f64,
     /// Finger speed penalties for each finger.
     pub finger_speed: [f64; 10],
-    /// How often each finger presses another key than the one it uses the most.
+    /// How often each finger presses another key than the one it rests on.
     pub off_home: [f64; 10],
     /// How often each finger presses a key that is lower than where it rests.
     pub bottom_row: [f64; 10],
@@ -563,16 +563,19 @@ where {
             .map(|v| (v as f64 / self.data.bigram_total as f64) / 10.0);
 
         let char_percent = |count: i64| count as f64 / self.data.char_total as f64 * 100.0;
-        let off_home = Finger::FINGERS.map(|f| {
-            let counts = self.key_counts(layout, f).map(|(count, _)| count);
-            char_percent(counts.clone().sum::<i64>() - counts.max().unwrap_or(0))
-        });
-        let bottom_row = Finger::FINGERS.map(|f| {
-            let bottom_row = self
-                .key_counts(layout, f)
-                .filter(|(_, is_bottom)| *is_bottom);
-            char_percent(bottom_row.map(|(count, _)| count).sum())
-        });
+        let usage = &layout.usage_indices;
+        let usage_of = |keys: &[bool]| {
+            Finger::FINGERS.map(|f| {
+                let positions = usage.get(f).iter().filter(|&&i| keys[i]);
+                char_percent(
+                    positions
+                        .map(|&i| self.data.get_char_u(layout.keys[i]))
+                        .sum(),
+                )
+            })
+        };
+        let off_home = usage_of(&usage.is_off_home);
+        let bottom_row = usage_of(&usage.is_bottom_row);
 
         let stretches = (self.stretch_score(layout) as f64 / self.data.bigram_total as f64) * 10.0;
         let scissors =
@@ -943,23 +946,15 @@ where {
             .sum()
     }
 
-    /// How often each key of a finger is used, and whether it is on the bottom row.
-    fn key_counts(
-        &self,
-        layout: &FastLayout,
-        finger: Finger,
-    ) -> impl Iterator<Item = (i64, bool)> + Clone {
-        let indices = &layout.usage_indices;
-        let keys = indices.get(finger).iter();
-        keys.map(|&i| {
-            let count = self.data.get_char_u(layout.keys[i]);
-            (count, indices.is_bottom_row[i])
-        })
-    }
-
     fn finger_usage(&self, layout: &FastLayout, finger: Finger) -> i64 {
-        self.weights
-            .finger_usage(finger as usize, self.key_counts(layout, finger))
+        let usage = &layout.usage_indices;
+        let positions = usage.get(finger).iter();
+        positions
+            .map(|&i| {
+                let cost = self.weights.press_cost(usage, finger as usize, i);
+                cost * self.data.get_char_u(layout.keys[i])
+            })
+            .sum()
     }
 
     /// Computes the same-finger bigram penalty for a pair.

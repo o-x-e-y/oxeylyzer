@@ -151,9 +151,8 @@ pub(crate) struct SwapTable {
     pairs: [Box<[i64]>; COSTS],
     /// How often each key is used.
     counts: Box<[i64]>,
-    /// The cost of using a key at each position, see [`WeightPerFinger`](crate::weights::WeightPerFinger).
-    bottom_row: Box<[i64]>,
-    off_home: PerFinger,
+    /// The cost of each press of the key at each position.
+    press_costs: Box<[i64]>,
     patterns: PatternScores,
     distinct: Vec<DistinctTrigram>,
     repeated: Vec<RepeatedTrigram>,
@@ -228,13 +227,11 @@ impl SwapTable {
             set(2, pair, analyzer.weights.pinky_ring_bigrams);
         }
 
-        let bottom_row = layout
-            .fingers
-            .iter()
-            .zip(&layout.usage_indices.is_bottom_row)
-            .map(|(finger, is_bottom_row)| match is_bottom_row {
-                true => analyzer.weights.bottom_row[*finger as usize],
-                false => 0,
+        let fingers = layout.fingers.iter().enumerate();
+        let press_costs = fingers
+            .map(|(i, &finger)| {
+                let usage = &layout.usage_indices;
+                analyzer.weights.press_cost(usage, finger as usize, i)
             })
             .collect();
 
@@ -248,8 +245,7 @@ impl SwapTable {
             distances,
             pairs: [(); COSTS].map(|_| vec![0; len * len].into()),
             counts: vec![0; len].into(),
-            bottom_row,
-            off_home: analyzer.weights.off_home,
+            press_costs,
             patterns: PatternScores::new(analyzer),
             distinct: Vec::new(),
             repeated: Vec::new(),
@@ -357,7 +353,7 @@ impl SwapTable {
 
         for (position, costs) in costs.chunks_exact_mut(len).enumerate() {
             for (cost, count) in costs.iter_mut().zip(&self.counts) {
-                *cost = self.bottom_row[position] * count;
+                *cost = self.press_costs[position] * count;
             }
             for (distances, pairs) in self.distances.iter().zip(&self.pairs) {
                 for (other, &key) in keys.iter().enumerate() {
@@ -382,9 +378,9 @@ impl SwapTable {
             ..
         } = arrangement;
 
-        let bottom_row = keys
+        let presses = keys
             .iter()
-            .zip(&self.bottom_row)
+            .zip(&self.press_costs)
             .map(|(key, cost)| self.counts[*key as usize] * cost)
             .sum::<i64>();
 
@@ -394,7 +390,7 @@ impl SwapTable {
             .map(|(position, key)| costs[position * self.len + *key as usize])
             .sum::<i64>();
         // This has every pair twice, once from each side
-        let pairs = (costs - bottom_row) / 2;
+        let pairs = (costs - presses) / 2;
 
         let score = &self.patterns.score;
         let finger = |key: u8| fingers[key as usize] as usize;
@@ -420,17 +416,7 @@ impl SwapTable {
             .map(|&(key, count)| self.patterns.moved_all[finger(key)] * count)
             .sum::<i64>();
 
-        let mut total = [0; FINGERS];
-        let mut most_used = [0; FINGERS];
-        for (&finger, &count) in fingers.iter().zip(&self.counts) {
-            total[finger as usize] += count;
-            most_used[finger as usize] = count.max(most_used[finger as usize]);
-        }
-        let off_home = (0..FINGERS)
-            .map(|f| self.off_home[f] * (total[f] - most_used[f]))
-            .sum::<i64>();
-
-        self.constant + pairs + distinct + repeated + single + bottom_row + off_home
+        self.constant + pairs + distinct + repeated + single + presses
     }
 
     /// Whether swapping these positions can change anything.
@@ -554,7 +540,6 @@ impl SwapTable {
 
         if !is_same {
             self.score_trigram_moves(&arrangement.fingers, scratch);
-            self.score_off_home_moves(&arrangement.fingers, scratch);
             scratch.fingers.copy_from_slice(&arrangement.fingers);
             scratch.counts_version = Some(self.counts_version);
         }
@@ -601,44 +586,6 @@ impl SwapTable {
         }
 
         Some(score)
-    }
-
-    /// Adds how much moving a key to each finger changes what is off home to the trigram scores.
-    fn score_off_home_moves(&self, fingers: &[u8], scratch: &mut Scratch) {
-        // The key that each finger uses the most, and how often that and the next one are used
-        let mut most_used = [(0, 0, 0); FINGERS];
-        for (key, (&finger, &count)) in fingers.iter().zip(&self.counts).enumerate() {
-            let (home, most, second) = &mut most_used[finger as usize];
-            if count > *most {
-                (*home, *most, *second) = (key, count, *most);
-            } else {
-                *second = count.max(*second);
-            }
-        }
-
-        // Either the moved key is off home, or the one that was used the most until then
-        let most = most_used.map(|(_, most, _)| most);
-        for (moved, &count) in scratch.moved.iter_mut().zip(&self.counts) {
-            for ((score, cost), most) in moved.iter_mut().zip(&self.off_home).zip(most) {
-                *score += cost * count.min(most);
-            }
-        }
-
-        for (finger, (home, most, second)) in most_used.into_iter().enumerate() {
-            let cost = self.off_home[finger];
-            if cost == 0 || most == 0 {
-                continue;
-            }
-            // Without the most used key, the next one isn't off home anymore
-            scratch.moved[home][finger] += cost * (second - most);
-            // When that is the other key of a swap, the moved key isn't compared to it
-            for (key, &count) in self.counts.iter().enumerate() {
-                if count > second {
-                    let change = cost * (second - count.min(most));
-                    scratch.swapped[key.min(home) * self.len + key.max(home)] += change;
-                }
-            }
-        }
     }
 
     /// Calculates the trigram score for each key on each finger, and the correction for each pair

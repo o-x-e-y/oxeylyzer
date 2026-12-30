@@ -137,11 +137,11 @@ Redirects are trigrams where you press all three keys with the same hand, but th
 
 #### Off Home
 
-How often a finger presses any other key than the one it uses the most, with a weight for each finger. Pressing a key a lot is fine, like `e` on pinky, but moving a lot isn't. It is useful for columns that do well on paper but keep the finger moving, like `pnb` pinky.
+How often a finger presses any other key than the one it rests on, with a weight for each finger. Pressing a key a lot is fine, like `e` on pinky, but moving a lot isn't. It is useful for columns that do well on paper but keep the finger moving, like `pnb` pinky.
 
 #### Bottom Row
 
-How often a finger presses a key that is lower than where it rests, with a weight for each finger. Where that is depends on the keyboard and the fingering, see [docs/finger-travel.md](docs/finger-travel.md).
+How often a finger presses a key that is lower than where it rests, with a weight for each finger. Where a finger rests depends on the keyboard and the fingering, see [docs/finger-travel.md](docs/finger-travel.md).
 
 ---
 

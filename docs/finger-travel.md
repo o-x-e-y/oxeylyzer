@@ -4,10 +4,8 @@
 Everything else is about pairs and trigrams, so a finger that keeps moving, or a common letter on the
 bottom row, cost nothing as long as the pairs it's in are rare.
 
-- **`off_home`** is how often a finger presses any other key than the one it uses the most. It doesn't
-  matter where those keys are, so it works for any board.
-- **`bottom_row`** is how often a finger presses a key that is lower than where it rests. This also counts
-  the most used key.
+- **`off_home`** is how often a finger presses any other key than the one it rests on.
+- **`bottom_row`** is how often a finger presses a key that is lower than where it rests.
 
 Both have a weight for each finger, per press. `analyze` shows them for each finger.
 
@@ -26,7 +24,7 @@ fingers of a hand at once, with the lowest total of:
 - a bit for being higher up. Fingers with only two keys could rest on either, and this way a home row
   doesn't count as the bottom row.
 
-In a collection of 3843 layouts, 3683 rest on the middle row with all fingers. The others are mostly numpads,
+This works for angle mod, nokwts, meteorite and Buggy too. In a collection of 3843 layouts, 3683 rest on the middle row with all fingers. The others are mostly numpads,
 one-handed layouts and boards without three rows.
 
 ## Weights
@@ -43,18 +41,14 @@ score the best.
 
 ## Speed
 
-Off home only depends on the key that a finger uses the most and the next one, so it can be added to
-the scores that the swap table already has for each key on each finger, with a correction for swaps with
-a most used key. Bottom row is a cost for each position. With both weights at 0, normal generation is
-2% slower than without them (820 and 834 layouts/s). With the weights above it's 855, because climbs are
-shorter. Searching rules and swaps is as fast as before.
-
-The rule search adds both to its gains exactly. In its estimates, a key is either off home or not, which
-ignores that another key can become the most used one.
+Both are a cost for each position, so the swap table adds them to the costs that it already has for each
+key at each position, and the rule search adds them to its gains and estimates exactly.
+Normal generation is about 3% faster than when home was the key that a finger uses the most, and
+searching rules and swaps isn't slower.
 
 ## Decisions to check
 
-- **The most used key can be on the top row.** That counts as home, so `e` on the top row of the ring
-  finger costs nothing. The best magic layout with adaptive swaps has that, but the second best doesn't
-  and scores 0.0002 less.
+- **Home used to be the key that a finger uses the most.** That didn't need a guess, but it could be on
+  the top row for free. With angle mod, the best layout for Starling's columns had `r` on top and `y`
+  at home, just because that has slightly better stretches.
 - `verify-magic.sh` and `verify-rules.sh` compare with both weights at 0.

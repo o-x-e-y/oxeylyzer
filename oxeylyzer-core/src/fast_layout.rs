@@ -1023,6 +1023,8 @@ fn dist(k1: &PhysicalKey, k2: &PhysicalKey, f1: Finger, f2: Finger) -> f64 {
 pub struct UsageIndices {
     /// Array of key positions assigned to each finger.
     pub per_finger: Box<[Box<[usize]>; 10]>, // TODO: use Pos or something rather than usize
+    /// Whether each key is another one than where its finger rests. Never true for thumbs.
+    pub is_off_home: Box<[bool]>,
     /// Whether each key is lower than where its finger rests.
     pub is_bottom_row: Box<[bool]>,
 }
@@ -1052,15 +1054,18 @@ impl UsageIndices {
             })
             .into();
 
+        let mut is_off_home = vec![false; fingers.len()];
         let mut is_bottom_row = vec![false; fingers.len()];
         for home in home_keys(&per_finger, fingers, keyboard) {
             for &key in &per_finger[fingers[home] as usize] {
+                is_off_home[key] = key != home;
                 is_bottom_row[key] = keyboard[key].y() - keyboard[home].y() > 0.5;
             }
         }
 
         Self {
             per_finger,
+            is_off_home: is_off_home.into(),
             is_bottom_row: is_bottom_row.into(),
         }
     }
@@ -1264,6 +1269,11 @@ mod tests {
         let bottom_row = (0..layout.keys.len()).filter(|i| usage.is_bottom_row[*i]);
         let chars = |i| layout.keys[i];
 
+        for (i, finger) in layout.fingers.iter().enumerate() {
+            let is_off_home = !finger.is_thumb() && !homes.contains(&i);
+            assert_eq!(usage.is_off_home[i], is_off_home, "{}", chars(i));
+        }
+
         (
             bottom_row.map(chars).collect(),
             homes.into_iter().map(chars).collect(),
@@ -1272,15 +1282,27 @@ mod tests {
 
     #[test]
     fn bottom_row_of_each_board() {
+        let nokwts = r#"[
+            "0 1 2 2 3  6 6 7 8 9",
+            "0 1 2 3 3  6 6 7 8 9",
+            "0 1 3 3 3  6 6 7 8 9"
+        ]"#;
+        let meteorite = r#"[
+            "0 1 2 2 3  6 6 7 8 9",
+            "0 1 2 3 3  6 6 7 8 9",
+            "1 2 3 3 3  6 6 7 8 9"
+        ]"#;
         for (board, fingering) in [
-            ("ansi", "traditional"),
-            ("ansi", "angle"),
-            ("ortho", "traditional"),
-            ("colstag", "traditional"),
+            ("ansi", r#""traditional""#),
+            ("ansi", r#""angle""#),
+            ("ansi", nokwts),
+            ("ansi", meteorite),
+            ("ortho", r#""traditional""#),
+            ("colstag", r#""traditional""#),
         ] {
             let layout = format!(
                 r#"{{
-                    "name": "Qwerty", "board": "{board}", "fingering": "{fingering}",
+                    "name": "Qwerty", "board": "{board}", "fingering": {fingering},
                     "layers": {{ "main": [
                         "q w e r t  y u i o p",
                         "a s d f g  h j k l ;",

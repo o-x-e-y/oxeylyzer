@@ -1630,16 +1630,8 @@ impl<'a> State<'a> {
         self.usage_costs.clear();
         self.usage_costs.resize(index.size(), 0.0);
         for (finger, positions) in indices.per_finger.iter().enumerate() {
-            let count = |i: usize| self.data.get_char_u(self.layout.keys[i]);
-            let home = positions.iter().copied().max_by_key(|&i| count(i));
             for &i in positions.iter().filter(|&&i| self.layout.keys[i] != 0) {
-                let mut cost = 0;
-                if home != Some(i) {
-                    cost += weights.off_home[finger];
-                }
-                if indices.is_bottom_row[i] {
-                    cost += weights.bottom_row[finger];
-                }
+                let cost = weights.press_cost(indices, finger, i);
                 self.usage_costs[index.number(self.layout.keys[i])] = cost as f32;
             }
         }
@@ -1946,36 +1938,30 @@ impl<'a> State<'a> {
 
     /// The gain from fingers being off home or on the bottom row more or less often.
     fn usage_gain(&self, moves: &[Move]) -> i64 {
-        let weights = &self.search.analyzer.weights;
         let context_counts = &self.search.index.context_counts;
+
+        moves
+            .iter()
+            .map(|m| {
+                let cost = self.press_cost(m.new_key) - self.press_cost(m.old_key);
+                cost * context_counts.pair(m.pair)
+            })
+            .sum()
+    }
+
+    /// The score for each press of a key.
+    fn press_cost(&self, key: u8) -> i64 {
         let indices = &self.layout.usage_indices;
-        let mut gain = 0;
-
-        let mut is_done = [false; NO_FINGER + 1];
-        is_done[NO_FINGER] = true;
-        for key in moves.iter().flat_map(|m| [m.old_key, m.new_key]) {
-            let finger = self.fingers[key as usize] as usize;
-            if std::mem::replace(&mut is_done[finger], true) {
-                continue;
-            }
-
-            let keys = indices.per_finger[finger].iter().map(|&i| {
-                let key = self.layout.keys[i];
-                (key, self.data.get_char_u(key), indices.is_bottom_row[i])
-            });
-            let after = keys.clone().map(|(key, count, is_bottom_row)| {
-                let change = |m: &Move| match m.sign(key) {
-                    0 => 0,
-                    sign => sign * context_counts.pair(m.pair),
-                };
-                (count + moves.iter().map(change).sum::<i64>(), is_bottom_row)
-            });
-            let before = keys.map(|(_, count, is_bottom_row)| (count, is_bottom_row));
-
-            gain += weights.finger_usage(finger, after) - weights.finger_usage(finger, before);
+        let finger = self.fingers[key as usize] as usize;
+        if finger == NO_FINGER {
+            return 0;
         }
 
-        gain
+        let positions = indices.per_finger[finger].iter();
+        positions
+            .filter(|&&i| self.layout.keys[i] == key)
+            .map(|&i| self.search.analyzer.weights.press_cost(indices, finger, i))
+            .sum()
     }
 
     /// The gain from finger speed, stretches and pinky-ring bigrams.
@@ -2757,18 +2743,8 @@ impl<'a> State<'a> {
             }
         }
 
-        let indices = &self.layout.usage_indices;
-        for finger in 0..NO_FINGER {
-            let usage = |changes: &[(u8, i64)]| {
-                let keys = indices.per_finger[finger].iter().map(|&i| {
-                    let key = self.layout.keys[i];
-                    let changes = changes.iter().filter(|(c, _)| *c == key);
-                    let change = changes.map(|(_, change)| change).sum::<i64>();
-                    (self.data.get_char_u(key) + change, indices.is_bottom_row[i])
-                });
-                self.search.analyzer.weights.finger_usage(finger, keys)
-            };
-            gain += usage(&self.changes.chars) - usage(&[]);
+        for &(key, change) in &self.changes.chars {
+            gain += change * self.press_cost(key);
         }
 
         let precision = self.search.analyzer.trigram_precision;
@@ -3395,7 +3371,7 @@ mod tests {
                 error += (state.estimated_change(&[change]) - gain).abs();
                 total += gain.abs();
             }
-            assert!(error < total * 0.06, "{}", error / total);
+            assert!(error < total * 0.05, "{}", error / total);
         }
     }
 

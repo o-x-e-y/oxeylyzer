@@ -35,7 +35,7 @@ rm = 4.8
 rr = 3.6
 rp = 1.4
 
-# Per press on any key other than the one that the finger uses the most
+# Per press on any key other than the one that the finger rests on
 [weights.off_home]
 pinky = -1.0
 ring = -0.4
