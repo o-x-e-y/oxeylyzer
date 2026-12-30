@@ -719,6 +719,17 @@ mod tests {
     }
 
     #[test]
+    fn longer_skipgrams_are_exact_when_there_is_only_one_option() {
+        for text in [
+            "Eab", "Tabc", "aEbc", "abEcd", "abcdE", "eab", "abte", "Eabcd ab",
+        ] {
+            let text = cleaned_with_accents(text);
+            let errors = errors(&text, vec![], AdaptiveSwaps::new(), &common_letters());
+            assert_eq!(errors, [0.0; 6], "{text:?}");
+        }
+    }
+
+    #[test]
     fn dead_keys_survive_saving_and_swapping() {
         let layout = common_letters();
         assert_eq!(layout.keys[2], '▲');
@@ -794,6 +805,12 @@ mod tests {
         let too_many = layout(rows(&home), &format!("{{ {rules} }}"));
         assert!(matches!(too_many, Err(OxeylyzerError::TooManyDeadKeys(9))));
 
+        let base = Oxeylyzer::new("a▲".chars().collect(), Config::with_defaults());
+        assert!(matches!(
+            base.for_layout(&common_letters()),
+            Err(OxeylyzerError::ReservedCharacter('▲'))
+        ));
+
         let base = Oxeylyzer::new(monkeyracer().iter().collect(), Config::with_defaults());
         let both_hands = layout(
             rows("a s d f g  h j a k &one"),
@@ -843,6 +860,10 @@ mod tests {
         assert_eq!(
             analyzer.score_with_precision(&fast, 1000),
             without_cost.score_with_precision(&fast, 1000) + analyzer.extra_presses_score
+        );
+        assert_eq!(
+            analyzer.score(&fast),
+            without_cost.score(&fast) + analyzer.extra_presses_score
         );
     }
 

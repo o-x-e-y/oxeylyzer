@@ -21,8 +21,11 @@ the README of [libdof](https://github.com/o-x-e-y/libdof) for the format.
   loading the layout.
 - Sequences have at most three keys. Longer ones and rules that output a word stay in the `.dof`, but are
   never used.
+- Only dead keys on the main layer are used, or ones that those lead to. A dead key that is only on the
+  shift layer, like `"` on US International, is ignored.
 - Capitals are the dead key, then shift, then the letter: `È` is `&acc`, shift, `e`. That's how most
-  keyboards do it.
+  keyboards do it. The corpus has `"` as shift and `'`, so if `'` is typed with a dead key, `"` is counted in
+  this way too. A rule for `"` itself is never used.
 - Magic rules and adaptive swaps don't change the keys inside a sequence. The character after it sees `è`
   as the previous one, so a rule for `è` works.
 - In the REPL dead keys show up as ▲ (then △ ▼ ▽ ■ □ ▶ ▷). `*` also works in pins, and in swaps if there is
@@ -32,6 +35,8 @@ the README of [libdof](https://github.com/o-x-e-y/libdof) for the format.
   than one with a dead key for it.
 - `generate` keeps the rules. Dead keys together with `-r`, `-s` or a letter that is on the layout twice
   aren't supported yet and give an error.
+- The desktop app analyzes and generates with the rules too, but doesn't show them. If the language data
+  is too old for that, it leaves them out.
 - Layouts with `*` and corpus rules with `*` work the same as before.
 
 ## Analysis

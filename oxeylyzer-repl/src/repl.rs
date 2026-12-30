@@ -11,7 +11,7 @@ use oxeylyzer_core::corpus_cleaner::CorpusCleaner;
 use oxeylyzer_core::data::{Data, mix::MAX_SHARE};
 use oxeylyzer_core::{OxeylyzerError, OxeylyzerResultExt};
 use oxeylyzer_core::{
-    chiral::typed_char,
+    chiral::{can_be_chiral, typed_char},
     dead::DEAD_CHARS,
     fast_layout::*,
     generate::{Oxeylyzer, ils::IteratedLocalSearch, magic_search::MagicSearch},
@@ -498,7 +498,8 @@ impl Repl {
         let response = if max_rules.is_none() && max_swaps.is_none() && layout.chiral.is_empty() {
             let ils = IteratedLocalSearch::tuned(&analyzer);
             // Repeated keys can end up on different hands, which makes them chiral
-            let has_repeated_key = !layout.keys.iter().filter(|key| **key != 0).all_unique();
+            let keys = layout.keys.iter().map(|key| layout.mapping.get_c(*key));
+            let has_repeated_key = !keys.filter(|key| can_be_chiral(*key)).all_unique();
             if has_repeated_key && !layout.dead.is_empty() {
                 return Err(OxeylyzerError::UnsupportedWithDeadKeys("repeated keys").into());
             }
@@ -1748,6 +1749,9 @@ mod tests {
         let repeated = dof.replace("\"dead\", \"board", "\"repeated\", \"board");
         let repeated = repeated.replace("q w e r t", "q w e r a");
         std::fs::write(layouts.join("repeated.dof"), repeated).unwrap();
+        let two_shifts = dof.replace("\"dead\", \"board", "\"two-shifts\", \"board");
+        let two_shifts = two_shifts.replace("z x", "sft x").replace(". '", ". sft");
+        std::fs::write(layouts.join("two_shifts.dof"), two_shifts).unwrap();
 
         let text = "è più là perché così la città è bella"
             .replace(' ', "␣")
@@ -1793,6 +1797,8 @@ mod tests {
         repl.generate(Some("dead"), Some(2), Some("*".into()), None, None)
             .unwrap();
         repl.save("0", None).unwrap();
+        repl.generate(Some("two-shifts"), Some(1), None, None, None)
+            .unwrap();
         let name = repl
             .saved
             .keys()
