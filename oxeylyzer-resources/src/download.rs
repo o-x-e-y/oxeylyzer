@@ -1,7 +1,15 @@
-use std::io::Read;
+use std::fs;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
+use oxeylyzer_core::data::Data;
+use zip::ZipArchive;
+
 use crate::ResourceError;
+
+/// Raise this when existing installs should get the language data in `DATA_URL` again.
+const DATA_VERSION: &str = "1.1.0";
+const VERSION_FILE: &str = ".data-version";
 
 const DATA_URL: &str = "https://github.com/o-x-e-y/oxeylyzer/archive/refs/heads/data-files.zip";
 
@@ -18,10 +26,118 @@ pub enum DownloadProgress {
     Done,
 }
 
+pub fn is_downloaded(dest: &Path) -> bool {
+    dest.join(VERSION_FILE).exists()
+}
+
+pub fn is_up_to_date(dest: &Path) -> bool {
+    fs::read_to_string(dest.join(VERSION_FILE)).is_ok_and(|version| version == DATA_VERSION)
+}
+
 pub fn download_and_extract<F>(dest: &Path, progress: F) -> Result<(), ResourceError>
 where
     F: Fn(DownloadProgress) + Send + 'static,
 {
+    let mut archive = download(&progress)?;
+
+    progress(DownloadProgress::Extracting);
+
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(extraction_error)?;
+
+        let raw_name = file.name().to_string();
+        let stripped = match raw_name.strip_prefix(ZIP_INNER_PREFIX) {
+            Some(s) => s,
+            None => &raw_name,
+        };
+        if stripped.is_empty() {
+            continue;
+        }
+
+        let out_path = dest.join(stripped);
+
+        if file.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = fs::File::create(&out_path)?;
+            std::io::copy(&mut file, &mut out)?;
+        }
+    }
+
+    fs::write(dest.join(VERSION_FILE), DATA_VERSION)?;
+
+    progress(DownloadProgress::Done);
+    Ok(())
+}
+
+/// Downloads the language data again, see [`update_language_data`] for what is replaced.
+pub fn download_and_update<F>(dest: &Path, progress: F) -> Result<(), ResourceError>
+where
+    F: Fn(DownloadProgress) + Send + 'static,
+{
+    let mut archive = download(&progress)?;
+
+    progress(DownloadProgress::Extracting);
+    update_language_data(&mut archive, &dest.join("static/language_data"))?;
+    fs::write(dest.join(VERSION_FILE), DATA_VERSION)?;
+
+    progress(DownloadProgress::Done);
+    Ok(())
+}
+
+/// Adds languages that aren't there yet, and replaces data that [`is_older_version`]. Everything else
+/// could be made by the user, so that stays the same.
+fn update_language_data<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    dir: &Path,
+) -> Result<(), ResourceError> {
+    let prefix = format!("{ZIP_INNER_PREFIX}static/language_data/");
+    fs::create_dir_all(dir)?;
+
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(extraction_error)?;
+        let Some(name) = file.name().strip_prefix(&prefix).map(str::to_string) else {
+            continue;
+        };
+        if !name.ends_with(".json") || name.contains(['/', '\\']) {
+            continue;
+        }
+
+        let path = dir.join(&name);
+        let new_path = dir.join(name + ".new");
+        std::io::copy(&mut file, &mut fs::File::create(&new_path)?)?;
+
+        if !path.exists() || is_older_version(&path, &new_path) {
+            fs::rename(new_path, path)?;
+        } else {
+            fs::remove_file(new_path)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Whether `old` is the same corpus as `new`, but from before magic keys were supported.
+fn is_older_version(old: &Path, new: &Path) -> bool {
+    let (Ok(old), Ok(new)) = (Data::load(old), Data::load(new)) else {
+        return false;
+    };
+    // Counts depend a tiny bit on the number of CPU cores
+    let is_same_corpus = (old.char_total - new.char_total).abs() <= new.char_total / 1_000_000;
+
+    is_same_corpus && old.context_ngrams.is_none() && new.context_ngrams.is_some()
+}
+
+fn extraction_error(error: zip::result::ZipError) -> ResourceError {
+    ResourceError::Extraction(error.to_string())
+}
+
+fn download(
+    progress: impl Fn(DownloadProgress),
+) -> Result<ZipArchive<Cursor<Vec<u8>>>, ResourceError> {
     progress(DownloadProgress::Connecting);
 
     let resp = ureq::get(DATA_URL)
@@ -50,41 +166,62 @@ where
         });
     }
 
-    progress(DownloadProgress::Extracting);
+    ZipArchive::new(Cursor::new(body)).map_err(extraction_error)
+}
 
-    let cursor = std::io::Cursor::new(body);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|e| ResourceError::Extraction(e.to_string()))?;
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
 
-    for i in 0..archive.len() {
-        let mut file = archive
-            .by_index(i)
-            .map_err(|e| ResourceError::Extraction(e.to_string()))?;
+    use zip::{ZipWriter, write::SimpleFileOptions};
 
-        let raw_name = file.name().to_string();
-        let stripped = match raw_name.strip_prefix(ZIP_INNER_PREFIX) {
-            Some(s) => s,
-            None => &raw_name,
-        };
-        if stripped.is_empty() {
-            continue;
-        }
+    use super::*;
 
-        let out_path = dest.join(stripped);
+    #[test]
+    fn updating_only_replaces_older_versions_of_the_same_corpus() {
+        let root = std::env::temp_dir().join(format!("oxeylyzer-update-{}", std::process::id()));
+        let [new, installed] = ["new", "installed"].map(|dir| root.join(dir));
 
-        if file.is_dir() {
-            std::fs::create_dir_all(&out_path)?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)?;
+        let save = |dir: &Path, name: &str, text: &str, has_context: bool| {
+            let mut data = Data::from(text);
+            data.name = name.to_string();
+            if !has_context {
+                data.context_ngrams = None;
             }
-            let mut out = std::fs::File::create(&out_path)?;
-            std::io::copy(&mut file, &mut out)?;
+            data.save(dir).unwrap();
+        };
+        for name in ["old", "own", "current", "added"] {
+            save(&new, name, "the quick brown fox", true);
         }
+        save(&new, "unsupported", "the quick brown fox", false);
+        save(&installed, "old", "the quick brown fox", false);
+        save(&installed, "own", "jumps over the lazy dog", false);
+        save(&installed, "current", "jumps over the lazy dog", true);
+        save(&installed, "unsupported", "the quick brown fox", false);
+        let read =
+            |dir: &Path, name: &str| fs::read(dir.join(name).with_extension("json")).unwrap();
+        let [own, current] = ["own", "current"].map(|name| read(&installed, name));
+
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["old", "own", "current", "added", "unsupported"] {
+            let path = format!("{ZIP_INNER_PREFIX}static/language_data/{name}.json");
+            zip.start_file(path, SimpleFileOptions::default()).unwrap();
+            zip.write_all(&read(&new, name)).unwrap();
+        }
+        let layout = format!("{ZIP_INNER_PREFIX}static/layouts/english/qwerty.dof");
+        zip.start_file(layout, SimpleFileOptions::default())
+            .unwrap();
+        let mut archive = ZipArchive::new(zip.finish().unwrap()).unwrap();
+
+        update_language_data(&mut archive, &installed).unwrap();
+
+        for name in ["old", "added"] {
+            assert_eq!(read(&installed, name), read(&new, name), "{name}");
+        }
+        assert_eq!(read(&installed, "own"), own);
+        assert_eq!(read(&installed, "current"), current);
+        assert_eq!(fs::read_dir(&installed).unwrap().count(), 5);
+
+        fs::remove_dir_all(root).unwrap();
     }
-
-    std::fs::write(dest.join(".data-version"), "1.0.0")?;
-
-    progress(DownloadProgress::Done);
-    Ok(())
 }

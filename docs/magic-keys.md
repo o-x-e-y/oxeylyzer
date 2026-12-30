@@ -65,9 +65,9 @@ The existing file was made with 16.
 - The rule search refuses layouts with two keys for the same character. The normal scoring isn't
   consistent for those either, on `main` as well: the finger for such a character depends on earlier
   swaps, and climbing can fail a debug assertion. 14 of 816 layouts have one.
-- `data-files` only has the new tables for akl, bokmal, italian, monkeyracer and shai, which is why new
-  installs start with shai. Other languages need `load` for magic layouts, with the text of the corpus.
-  Existing installs keep the files they have, because data is only downloaded once.
+- `data-files` only has the new tables for akl, bokmal, english, italian, monkeyracer and shai. Other
+  languages need `load` for magic layouts, with the text of the corpus. Existing installs download the
+  data again when `DATA_VERSION` is raised, which only replaces older versions of the same corpora.
 - The references don't have the rounding fix of #43, so some of their normal counts are one too low.
   Scores of normal layouts are up to 0.001% different because of that, so the normal checks of
   `verify-magic.sh` need a reference that has the fix. Magic tables were always exact.

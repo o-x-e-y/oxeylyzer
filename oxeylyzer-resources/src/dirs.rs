@@ -136,4 +136,15 @@ impl OxeylyzerDirs {
     {
         seed::ensure_data(self, progress)
     }
+
+    /// Downloads the language data again if there is a newer version than what was downloaded
+    /// before. Data that the user made is kept, and so are layouts and corpus configs.
+    ///
+    /// Everything still works if this fails, it's tried again the next time.
+    pub fn update_data<F>(&self, progress: F) -> Result<(), ResourceError>
+    where
+        F: Fn(DownloadProgress) + Send + 'static,
+    {
+        seed::update_data(self, progress)
+    }
 }

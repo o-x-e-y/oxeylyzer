@@ -1396,28 +1396,30 @@ fn load_weight_preset(
 fn init_backend(app: tauri::AppHandle, dirs: OxeylyzerDirs) {
     let mut errors = Vec::new();
 
-    if dirs.is_first_run() {
+    let emitter = app.clone();
+    let emit_progress = move |p| {
         use oxeylyzer_resources::DownloadProgress;
-        let emitter = app.clone();
-        let downloaded = dirs.ensure_data(move |p| {
-            let payload = match &p {
-                DownloadProgress::Connecting => serde_json::json!({"status": "connecting"}),
-                DownloadProgress::Downloading {
-                    bytes_done,
-                    bytes_total,
-                } => serde_json::json!({
-                    "status": "downloading",
-                    "bytesDone": bytes_done,
-                    "bytesTotal": bytes_total,
-                }),
-                DownloadProgress::Extracting => serde_json::json!({"status": "extracting"}),
-                DownloadProgress::Done => serde_json::json!({"status": "done"}),
-            };
-            let _ = emitter.emit("download-progress", payload);
-        });
-        if let Err(e) = downloaded {
+        let payload = match &p {
+            DownloadProgress::Connecting => serde_json::json!({"status": "connecting"}),
+            DownloadProgress::Downloading {
+                bytes_done,
+                bytes_total,
+            } => serde_json::json!({
+                "status": "downloading",
+                "bytesDone": bytes_done,
+                "bytesTotal": bytes_total,
+            }),
+            DownloadProgress::Extracting => serde_json::json!({"status": "extracting"}),
+            DownloadProgress::Done => serde_json::json!({"status": "done"}),
+        };
+        let _ = emitter.emit("download-progress", payload);
+    };
+    if dirs.is_first_run() {
+        if let Err(e) = dirs.ensure_data(emit_progress) {
             errors.push(format!("Failed to download the data files: {e}."));
         }
+    } else if let Err(e) = dirs.update_data(emit_progress) {
+        errors.push(format!("Failed to update the language data: {e}."));
     }
 
     // ensure_config is idempotent; ensure_data already calls it on first run,

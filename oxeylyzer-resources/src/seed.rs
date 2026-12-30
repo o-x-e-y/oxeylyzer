@@ -2,7 +2,7 @@ use oxeylyzer_core::weights::Config;
 
 use crate::{
     OxeylyzerDirs, ResourceError,
-    download::{DownloadProgress, download_and_extract},
+    download::{self, DownloadProgress},
 };
 
 pub fn ensure_data<F>(dirs: &OxeylyzerDirs, progress: F) -> Result<(), ResourceError>
@@ -10,11 +10,21 @@ where
     F: Fn(DownloadProgress) + Send + 'static,
 {
     // Download data files into $XDG_DATA_HOME/oxeylyzer if not already present.
-    if !dirs.data_dir().join(".data-version").exists() {
-        download_and_extract(dirs.data_dir(), progress)?;
+    if !download::is_downloaded(dirs.data_dir()) {
+        download::download_and_extract(dirs.data_dir(), progress)?;
     }
 
     ensure_config(dirs)
+}
+
+pub fn update_data<F>(dirs: &OxeylyzerDirs, progress: F) -> Result<(), ResourceError>
+where
+    F: Fn(DownloadProgress) + Send + 'static,
+{
+    match download::is_up_to_date(dirs.data_dir()) {
+        true => Ok(()),
+        false => download::download_and_update(dirs.data_dir(), progress),
+    }
 }
 
 /// Writes a default `config.toml` to the config root if one does not exist.

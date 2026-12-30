@@ -224,8 +224,8 @@ impl Repl {
             OxeylyzerDirs::resolve()?
         };
 
-        dirs.ensure_data(|p| match p {
-            DownloadProgress::Connecting => print!("Connecting to download resources..."),
+        let print_progress = |p| match p {
+            DownloadProgress::Connecting => eprint!("Connecting to download resources..."),
             DownloadProgress::Downloading {
                 bytes_done,
                 bytes_total,
@@ -238,7 +238,11 @@ impl Repl {
             }
             DownloadProgress::Extracting => eprintln!("\nExtracting..."),
             DownloadProgress::Done => eprintln!("Done!"),
-        })?;
+        };
+        dirs.ensure_data(print_progress)?;
+        if let Err(e) = dirs.update_data(print_progress) {
+            println!("\nCould not update the language data: {e}");
+        }
 
         let mut env = Self::new(dirs)?;
 
