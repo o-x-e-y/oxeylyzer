@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use oxeylyzer_core::corpus_cleaner::CorpusCleaner;
-use oxeylyzer_core::data::Data;
+use oxeylyzer_core::data::{Data, mix::MAX_SHARE};
 use oxeylyzer_core::{OxeylyzerError, OxeylyzerResultExt};
 use oxeylyzer_core::{
     chiral::typed_char,
@@ -78,7 +78,7 @@ pub enum ReplError {
     CouldNotSerializeLayout(Box<FastLayout>),
     #[error("'{0}' needs a share when mixing languages, like `{0}:50`")]
     MissingShare(String),
-    #[error("The share in '{0}' has to be a number above 0")]
+    #[error("The share in '{0}' has to be a number above 0 and at most {MAX_SHARE}")]
     InvalidShare(String),
     #[error("'{0}' is in the mix more than once")]
     RepeatedLanguage(String),
@@ -86,7 +86,9 @@ pub enum ReplError {
     NoMixToSave,
     #[error("Can't save the mix as '{0}', because that is one of the languages in it")]
     MixReplacesLanguage(String),
-    #[error("'{0}' can't be used as the name of a language, because it has a ':' in it")]
+    #[error(
+        "'{0}' can't be used as the name of a language, because it has one of these in it: : . / \\"
+    )]
     InvalidLanguageName(String),
     #[error("Could not find corpus config for corpus '{0}'")]
     CouldNotFindCorpusConfig(String),
@@ -915,11 +917,13 @@ impl Repl {
         if languages.len() < 2 {
             return Err(ReplError::NoMixToSave);
         }
-        if languages.iter().any(|(language, _)| *language == name) {
-            return Err(ReplError::MixReplacesLanguage(name));
-        }
-        if name.contains(':') {
+        // Everything after a `.` is left out of the file name
+        if name.contains([':', '.', '/', '\\']) {
             return Err(ReplError::InvalidLanguageName(name));
+        }
+        // These are the same file on Windows and macOS
+        if languages.iter().any(|(l, _)| l.eq_ignore_ascii_case(&name)) {
+            return Err(ReplError::MixReplacesLanguage(name));
         }
 
         let folder = self.dirs.data_dir().join(&self.language_data);
@@ -1339,7 +1343,7 @@ fn parse_languages(languages: &[String]) -> Result<Vec<(String, f64)>> {
                 .rsplit_once(':')
                 .ok_or_else(|| ReplError::MissingShare(language.clone()))?;
             match share.parse::<f64>() {
-                Ok(share) if share > 0.0 && share.is_finite() => Ok((name.to_string(), share)),
+                Ok(share) if share > 0.0 && share <= MAX_SHARE => Ok((name.to_string(), share)),
                 _ => Err(ReplError::InvalidShare(language.clone())),
             }
         })
@@ -1555,6 +1559,10 @@ mod tests {
             (&["english"], Some("copy")),
             (&["italian:1", "english:1"], Some("english")),
             (&["italian:1", "english:1"], Some("a:b")),
+            (&["italian:1", "english:1"], Some("english.v2")),
+            (&["italian:1", "english:1"], Some("./english")),
+            (&["italian:1", "english:1"], Some("English")),
+            (&["italian:1e308", "english:1e308"], None),
         ] {
             let result = repl.set_languages(&to_strings(languages), save.map(String::from));
             assert!(result.is_err(), "{languages:?} {save:?}");
