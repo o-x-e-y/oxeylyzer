@@ -22,10 +22,13 @@ const NO_PAIR: u16 = u16::MAX;
 /// in [`RuleIndex::common_windows`].
 const COMMON_WINDOW_FRACTION: i64 = 50_000;
 
-/// The other characters around a pair in a trigram and the one before it, and how often that is.
+/// A trigram with the character before it, seen from one of the three pairs in that, and how often it
+/// occurs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Window {
-    pub others: [u8; 2],
+    /// The other two pairs in order, as the index of the first character times the amount of
+    /// characters plus the second one.
+    pub others: [u16; 2],
     pub count: f32,
 }
 
@@ -76,6 +79,8 @@ pub(crate) struct RuleIndex {
     /// Pairs that a rule, swap or chiral key can be about are numbered too, by both characters.
     pair_numbers: Box<[u16]>,
     pair_amount: usize,
+    /// The first ones are the common ones.
+    pub common_amount: usize,
     /// How often `[p, a, b, c]` occurs, by the pair `(p, a)` and then `b` and `c`.
     windows: Box<[i32]>,
     /// How long the part of `windows` for each `b` is.
@@ -86,7 +91,7 @@ pub(crate) struct RuleIndex {
     /// How often two pairs occur together, by the one that is not in question and then the one that
     /// is.
     pub pairs_together: Box<[BothWays]>,
-    /// How often a pair occurs together with each character, by the pair and then the character.
+    /// How often a pair occurs together with each character, by the character and then the pair.
     pub pairs_with_char: Box<[BothWays]>,
 }
 
@@ -94,11 +99,13 @@ impl RuleIndex {
     /// `chars` are all characters that keys, rules or swaps on the layout are about including magic
     /// keys, without duplicates.
     ///
-    /// `chiral` are the letters of which the key can change after every other character.
+    /// `chiral` are the letters of which the key can change after every other character. Pairs that
+    /// occur at least `common_count` times are the first ones in every table.
     pub fn new(
         context_counts: &Arc<ContextCounts>,
         chars: Box<[u8]>,
         chiral: &[u8],
+        common_count: i64,
     ) -> Result<Self> {
         let len = context_counts.mapping.len();
         let bigrams = context_counts.context_bigrams.to_vec();
@@ -127,14 +134,15 @@ impl RuleIndex {
         let in_corpus = chars.iter().copied().filter(|c| (*c as usize) < len);
         let between_chars = in_corpus.clone().cartesian_product(in_corpus);
         let to_chiral = (0..len as u8).cartesian_product(chiral.iter().copied());
+        let is_common = |&(a, b): &Pair| context_counts.pair((a, b)) >= common_count;
+        let (common, others) = between_chars
+            .chain(to_chiral)
+            .unique()
+            .partition::<Vec<_>, _>(is_common);
+        let pair_amount = common.len() + others.len();
         let mut pair_numbers = vec![NO_PAIR; len * len];
-        let mut pair_amount = 0;
-        for (a, b) in between_chars.chain(to_chiral) {
-            let pair_number = &mut pair_numbers[a as usize * len + b as usize];
-            if *pair_number == NO_PAIR {
-                *pair_number = pair_amount as u16;
-                pair_amount += 1;
-            }
+        for (&(a, b), number) in common.iter().chain(&others).zip(0..) {
+            pair_numbers[a as usize * len + b as usize] = number;
         }
         let pair_number = |a: u8, b: u8| match pair_numbers[a as usize * len + b as usize] {
             NO_PAIR => None,
@@ -146,13 +154,12 @@ impl RuleIndex {
         let mut common_windows = [(); 3].map(|_| Vec::new());
         for &([p, a, b, c], count) in middles.clone().filter(|(_, count)| *count >= needed) {
             let count = count as f32;
-            for (place, pair, others) in [
-                (0, (p, a), [b, c]),
-                (1, (a, b), [p, c]),
-                (2, (b, c), [p, a]),
-            ] {
-                if let Some(pair) = pair_number(pair.0, pair.1) {
-                    common_windows[place].push((pair, Window { others, count }));
+            let pairs = [(p, a), (a, b), (b, c)];
+            let [first, second, third] = pairs.map(|(a, b)| a as u16 * len as u16 + b as u16);
+            let others = [[second, third], [first, third], [first, second]];
+            for ((windows, (a, b)), others) in common_windows.iter_mut().zip(pairs).zip(others) {
+                if let Some(pair) = pair_number(a, b) {
+                    windows.push((pair, Window { others, count }));
                 }
             }
         }
@@ -188,10 +195,10 @@ impl RuleIndex {
             let second = pair_number(q, c);
 
             if let (Some(pair), Some(c)) = (first, number(c)) {
-                pairs_with_char[pair * size + c][distance] += count as i32;
+                pairs_with_char[c * pair_amount + pair][distance] += count as i32;
             }
             if let (Some(pair), Some(a)) = (second, number(a)) {
-                pairs_with_char[pair * size + a][4 + distance] += count as i32;
+                pairs_with_char[a * pair_amount + pair][4 + distance] += count as i32;
             }
             if let (Some(first), Some(second)) = (first, second) {
                 pairs_together[second * pair_amount + first][distance] += count as i32;
@@ -216,6 +223,7 @@ impl RuleIndex {
             numbers,
             pair_numbers: pair_numbers.into(),
             pair_amount,
+            common_amount: common.len(),
             windows: windows.into(),
             row_len,
             common_windows: common_windows.map(|w| ByPair::new(w, pair_amount)),
@@ -257,12 +265,12 @@ impl RuleIndex {
             .collect()
     }
 
-    /// All pairs that have a number, in order.
-    pub fn numbered_pairs(&self) -> Vec<Pair> {
-        let mut pairs = vec![(0, 0); self.pair_amount];
+    /// The common pairs, in order of their numbers.
+    pub fn common_pairs(&self) -> Vec<Pair> {
+        let mut pairs = vec![(0, 0); self.common_amount];
         for (i, &number) in self.pair_numbers.iter().enumerate() {
-            if number != NO_PAIR {
-                pairs[number as usize] = ((i / self.len) as u8, (i % self.len) as u8);
+            if let Some(pair) = pairs.get_mut(number as usize) {
+                *pair = ((i / self.len) as u8, (i % self.len) as u8);
             }
         }
         pairs

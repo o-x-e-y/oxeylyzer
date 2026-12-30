@@ -52,6 +52,9 @@ pub const DEFAULT_CANDIDATES: usize = 8;
 /// Pairs that are less than one in this many characters are not estimated.
 const RARE_PAIR_FRACTION: i64 = 10_000;
 
+/// How many pairs are estimated at the same time.
+const PAIR_CHUNK: usize = 16;
+
 /// The size of [`MagicSearch::scores_by_finger`]'s rows, which is a multiple of 4 to be faster.
 const FINGER_ROW: usize = 12;
 
@@ -82,8 +85,8 @@ pub struct MagicSearch {
     /// Trigram scores for each finger that one of the keys can be on, by the place of that key and the
     /// fingers of the other two.
     scores_by_finger: Vec<[f32; FINGER_ROW]>,
-    /// All pairs that occur often enough to estimate changes for.
-    common_pairs: Vec<Pair>,
+    /// How often each common pair occurs, which are the ones to estimate changes for.
+    common_pair_counts: Vec<f32>,
     /// The most rules a layout can have, over all of its magic keys. Repeats are not counted. With
     /// `None`, the rules of the layout are kept.
     max_rules: Option<usize>,
@@ -224,10 +227,14 @@ impl MagicSearch {
             .collect();
 
         let data = &analyzer.data;
-        let index = RuleIndex::new(&context_counts, chars.into(), &chiral.letters(len))?;
-        let needed = data.char_total / RARE_PAIR_FRACTION;
-        let mut common_pairs = index.numbered_pairs();
-        common_pairs.retain(|pair| context_counts.pair(*pair) >= needed);
+        let common_count = data.char_total / RARE_PAIR_FRACTION;
+        let letters = chiral.letters(len);
+        let index = RuleIndex::new(&context_counts, chars.into(), &letters, common_count)?;
+        let common_pairs = index.common_pairs();
+        let common_pair_counts = common_pairs
+            .iter()
+            .map(|pair| context_counts.pair(*pair) as f32)
+            .collect();
         let key_pairs = index.count_key_pairs(data);
         let weighed_key_pairs = weigh_key_pairs(&index, data);
         let trigrams = TrigramCounts::new(
@@ -245,7 +252,7 @@ impl MagicSearch {
             analyzer,
             trigram_scores,
             scores_by_finger,
-            common_pairs,
+            common_pair_counts,
             layout_chars: layout_chars.into(),
             chiral,
             fixed_rules,
@@ -277,9 +284,10 @@ impl MagicSearch {
         self.max_rules.is_some() || self.max_swaps.is_some()
     }
 
-    /// How far apart rows with something for each key are, so they can be added up in groups.
-    fn key_stride(&self) -> usize {
-        self.index.size().next_multiple_of(COLUMNS)
+    /// How long rows with something for each pair are. They are padded to add up to
+    /// [`PAIR_CHUNK`] of them at the same time.
+    fn pair_stride(&self) -> usize {
+        self.index.pair_amount().next_multiple_of(PAIR_CHUNK)
     }
 
     /// Swaps chiral keys that ended up on the wrong hand with a random key on the other one.
@@ -536,8 +544,12 @@ struct State<'a> {
     /// How often pairs of keys are used, weighed for finger speed and stretches, by the numbers of
     /// both keys.
     weighed_key_pairs: [Box<[i64]>; 2],
-    /// See [`RuleIndex::pairs_with_char`], but with the keys that characters are typed with.
+    /// See [`RuleIndex::pairs_with_char`], but with the keys that characters are typed with. Only up
+    /// to date for the first `tracked_pairs`, see [`Self::update_pair_rows`] for the others.
     pairs_with_key: Box<[BothWays]>,
+    tracked_pairs: usize,
+    /// How often some pairs are next to each key, by the pair and then the key.
+    pair_rows: Vec<BothWays>,
     /// How often each pair of keys occurs together, by [`RuleIndex::number`].
     key_pairs: Box<[BothWays]>,
     rules: Rules,
@@ -567,18 +579,19 @@ struct State<'a> {
     neighbors: Box<[Vec<Neighbor>]>,
     fingers: Box<[u8]>,
     candidates: Option<usize>,
-    /// How much each pair of keys costs, by the numbers of the second key and then the first.
-    key_costs: Vec<f32>,
-    pinky_ring_costs: Vec<f32>,
-    key_cost_table: CostTable,
-    pinky_ring_table: CostTable,
+    /// How much being next to other keys costs for each key, by their numbers. Without those that
+    /// don't cost anything.
+    key_costs: Vec<Vec<(usize, f32)>>,
+    pinky_ring_costs: Vec<Vec<(usize, f32)>>,
     /// How much using each key costs for being off home or on the bottom row, by its number.
     usage_costs: Vec<f32>,
-    /// How often each pair is next to each key, by the numbers of the pair and then the key.
+    /// How often each common pair is next to each key, by the numbers of the key and then the pair.
     /// Skipgrams are weighed and added up.
     weighed_pairs: Vec<f32>,
     bigrams_with_key: Vec<f32>,
     typing_fingers: Vec<u8>,
+    /// The trigram scores of each common pair for each finger, by the finger and then the pair.
+    estimates_by_finger: Vec<f32>,
     /// See [`Self::estimate`].
     estimates: Vec<f32>,
     candidate_changes: Vec<(f32, [Option<Change>; 2])>,
@@ -588,6 +601,7 @@ impl<'a> State<'a> {
     fn new(search: &'a MagicSearch, layout: FastLayout) -> Self {
         let analyzer = &search.analyzer;
         let len = analyzer.data.len();
+        let size = search.index.size();
         let from = search
             .layout_chars
             .iter()
@@ -613,6 +627,11 @@ impl<'a> State<'a> {
             changed_keys: Vec::new(),
             weighed_key_pairs: search.weighed_key_pairs.clone(),
             pairs_with_key: search.index.pairs_with_char.clone(),
+            tracked_pairs: match search.candidates {
+                Some(_) => search.index.common_amount,
+                None => search.index.pair_amount(),
+            },
+            pair_rows: Vec::new(),
             key_pairs: search.key_pairs.clone(),
             rules: search.fixed_rules.clone(),
             chiral: search.chiral.clone(),
@@ -629,15 +648,14 @@ impl<'a> State<'a> {
             neighbors: vec![Vec::new(); len].into(),
             fingers: vec![NO_FINGER as u8; len].into(),
             candidates: search.candidates,
-            key_costs: Vec::new(),
-            pinky_ring_costs: Vec::new(),
-            key_cost_table: CostTable::default(),
-            pinky_ring_table: CostTable::default(),
+            key_costs: vec![Vec::new(); size],
+            pinky_ring_costs: vec![Vec::new(); size],
             usage_costs: Vec::new(),
-            weighed_pairs: vec![0.0; search.index.pair_amount() * search.key_stride()],
-            bigrams_with_key: vec![0.0; search.index.pair_amount() * search.key_stride()],
+            weighed_pairs: vec![0.0; size * search.pair_stride()],
+            bigrams_with_key: vec![0.0; size * search.pair_stride()],
             typing_fingers: Vec::new(),
-            estimates: vec![0.0; search.index.pair_amount() * search.key_stride()],
+            estimates_by_finger: vec![0.0; FINGER_ROW * search.pair_stride()],
+            estimates: vec![0.0; size * search.pair_stride()],
             candidate_changes: Vec::new(),
             layout,
         };
@@ -706,8 +724,25 @@ impl<'a> State<'a> {
         }
     }
 
+    /// Keeps the counts for all pairs up to date from now on.
+    fn track_all_pairs(&mut self) {
+        let index = &self.search.index;
+        self.tracked_pairs = index.pair_amount();
+        self.pairs_with_key.copy_from_slice(&index.pairs_with_char);
+
+        for &(previous, c) in &self.moved_pairs {
+            let m = Move {
+                pair: (previous, c),
+                old_key: c,
+                new_key: self.keys.get(previous, c),
+            };
+            move_pairs(index, &m, &mut self.pairs_with_key, self.tracked_pairs);
+        }
+    }
+
     fn try_all_rules(&mut self) {
         if self.candidates.take().is_some() {
+            self.track_all_pairs();
             self.settled = None;
         }
         let has_swaps = self.search.max_swaps.is_some();
@@ -1526,7 +1561,7 @@ impl<'a> State<'a> {
     }
 
     /// Estimates how much every pair would add to the score if it was typed with each key, by the
-    /// numbers of the pair and then the key. The difference between two keys is an estimate for
+    /// numbers of the key and then the pair. The difference between two keys is an estimate for
     /// [`Self::gain`] of moving the pair from one to the other.
     ///
     /// This is a lot faster than calculating the gain of everything that can be changed. It ignores
@@ -1535,26 +1570,35 @@ impl<'a> State<'a> {
     fn estimate(&mut self) {
         let index = &self.search.index;
         let weights = &self.search.analyzer.config_weights;
-        let stride = self.search.key_stride();
+        let stride = self.search.pair_stride();
         let len = index.len();
+        let used_keys = || {
+            let keys = index.chars.iter().enumerate();
+            keys.map(|(number, key)| (number, *key as usize))
+        };
 
         // How much each count of a pair of keys adds to the score
-        self.key_costs.clear();
-        self.key_costs.resize(index.size() * stride, 0.0);
-        self.pinky_ring_costs.clear();
-        self.pinky_ring_costs.resize(index.size() * stride, 0.0);
-        for (number, &key) in index.chars.iter().enumerate() {
-            for neighbor in &self.neighbors[key as usize] {
-                let i = index.number(neighbor.key) * stride + number;
-                let cost = weights.sfbs * neighbor.fspeed as f64
-                    + weights.stretches * neighbor.stretch as f64;
-                self.key_costs[i] = cost as f32;
-                self.pinky_ring_costs[i] = neighbor.pinky_ring as f32;
+        for (number, key) in used_keys() {
+            let neighbors = self.neighbors[key].iter();
+            let others = neighbors.map(|neighbor| (index.number(neighbor.key), neighbor));
+            for (costs, cost_of) in [
+                (
+                    &mut self.key_costs[number],
+                    &(|neighbor: &Neighbor| {
+                        weights.sfbs * neighbor.fspeed as f64
+                            + weights.stretches * neighbor.stretch as f64
+                    }) as &dyn Fn(&Neighbor) -> f64,
+                ),
+                (&mut self.pinky_ring_costs[number], &|neighbor| {
+                    neighbor.pinky_ring as f64
+                }),
+            ] {
+                let with_cost = others.clone().map(|(other, n)| (other, cost_of(n) as f32));
+                costs.clear();
+                costs.extend(with_cost.filter(|(_, cost)| *cost != 0.0));
+                costs.sort_unstable_by_key(|(other, _)| *other);
             }
         }
-
-        self.key_cost_table.update(&self.key_costs, stride);
-        self.pinky_ring_table.update(&self.pinky_ring_costs, stride);
 
         let weights = &self.search.analyzer.weights;
         let indices = &self.layout.usage_indices;
@@ -1575,69 +1619,78 @@ impl<'a> State<'a> {
             self.typing_fingers
                 .extend(keys.map(|key| fingers[key as usize]));
         }
-        let finger = |a: u8, b: u8| self.typing_fingers[a as usize * len + b as usize] as usize;
 
-        for &(p, o) in &self.search.common_pairs {
-            let pair = index.pair_number((p, o));
-            let rows = pair * stride..(pair + 1) * stride;
-            let estimates = &mut self.estimates[rows.clone()];
-            estimates.fill(0.0);
-
-            let counts = &self.weighed_pairs[rows.clone()];
-            self.key_cost_table.add_products(estimates, counts);
-            let bigrams = &self.bigrams_with_key[rows];
-            self.pinky_ring_table.add_products(estimates, bigrams);
-
+        for pair in 0..index.common_amount {
             let mut by_finger = [0.0; FINGER_ROW];
-            let [first, second, third] = &index.common_windows;
-            let scores = |place: usize| {
-                let amount = (NO_FINGER + 1).pow(2);
-                &self.search.scores_by_finger[place * amount..][..amount]
-            };
-            add_windows(&mut by_finger, first.get(pair), scores(0), |[a, b]| {
-                [finger(o, a), finger(a, b)]
-            });
-            add_windows(&mut by_finger, second.get(pair), scores(1), |[a, b]| {
-                [finger(a, p), finger(o, b)]
-            });
-            add_windows(&mut by_finger, third.get(pair), scores(2), |[a, b]| {
-                [finger(a, b), finger(b, p)]
-            });
-            let count = index.context_counts.pair((p, o)) as f32;
-            let keys = index.chars.iter().zip(&self.usage_costs);
-            for (estimate, (&key, usage_cost)) in estimates.iter_mut().zip(keys) {
-                *estimate += by_finger[fingers[key as usize] as usize] + count * usage_cost;
+            let amount = (NO_FINGER + 1).pow(2);
+            let scores = self.search.scores_by_finger.chunks_exact(amount);
+            for (windows, scores) in index.common_windows.iter().zip(scores) {
+                add_windows(
+                    &mut by_finger,
+                    windows.get(pair),
+                    scores,
+                    &self.typing_fingers,
+                );
+            }
+            for (finger, score) in by_finger.into_iter().enumerate() {
+                self.estimates_by_finger[finger * stride + pair] = score;
+            }
+        }
+
+        let padded = index.common_amount.next_multiple_of(PAIR_CHUNK);
+        for (number, key) in used_keys() {
+            let estimates = &mut self.estimates[number * stride..][..padded];
+            estimates.fill(0.0);
+            for (costs, counts) in [
+                (&self.key_costs[number], &self.weighed_pairs),
+                (&self.pinky_ring_costs[number], &self.bigrams_with_key),
+            ] {
+                add_products(estimates, costs, counts, stride);
+            }
+
+            let finger = fingers[key] as usize;
+            let by_finger = &self.estimates_by_finger[finger * stride..][..padded];
+            let usage_cost = self.usage_costs[number];
+            let counts = &self.search.common_pair_counts;
+            for ((estimate, trigrams), count) in estimates.iter_mut().zip(by_finger).zip(counts) {
+                *estimate += trigrams + count * usage_cost;
             }
         }
     }
 
     /// Updates the counts for [`Self::estimate`] of pairs next to these keys, by the keys' numbers.
-    fn weigh_pairs_with(&mut self, keys: impl Iterator<Item = usize> + Clone) {
+    fn weigh_pairs_with(&mut self, keys: impl Iterator<Item = usize>) {
         let index = &self.search.index;
-        let stride = self.search.key_stride();
+        let stride = self.search.pair_stride();
         let [r1, r2, r3] = self.pair_weights.ratios();
 
-        for &pair in &self.search.common_pairs {
-            let pair = index.pair_number(pair);
-            let with_key = &self.pairs_with_key[pair * index.size()..][..index.size()];
-            for key in keys.clone() {
-                let counts = &with_key[key];
+        for key in keys {
+            let counts = &self.pairs_with_key[key * index.pair_amount()..][..index.common_amount];
+            let bigrams = &mut self.bigrams_with_key[key * stride..];
+            let weighed = &mut self.weighed_pairs[key * stride..];
+            for ((counts, bigrams), weighed) in counts.iter().zip(bigrams).zip(weighed) {
                 let both = |d: usize| (counts[d] + counts[4 + d]) as f32;
-                let i = pair * stride + key;
-                self.bigrams_with_key[i] = both(0);
-                self.weighed_pairs[i] = both(0) + both(1) * r1 + both(2) * r2 + both(3) * r3;
+                *bigrams = both(0);
+                *weighed = both(0) + both(1) * r1 + both(2) * r2 + both(3) * r3;
             }
         }
+    }
+
+    /// The estimate for typing a pair with this key.
+    #[inline]
+    fn estimate_of(&self, pair_number: usize, key_number: usize) -> f32 {
+        self.estimates[key_number * self.search.pair_stride() + pair_number]
     }
 
     /// Estimates the gain of typing a pair with a different key.
     #[inline]
     fn estimated_gain(&self, pair: Pair, new_key: u8) -> f32 {
         let index = &self.search.index;
-        let estimates = &self.estimates[index.pair_number(pair) * self.search.key_stride()..];
         let old_key = self.keys.get(pair.0, pair.1);
+        let [new, old] = [new_key, old_key].map(|key| index.number(key));
+        let pair = index.pair_number(pair);
 
-        estimates[index.number(new_key)] - estimates[index.number(old_key)]
+        self.estimate_of(pair, new) - self.estimate_of(pair, old)
     }
 
     /// Estimates the gain of changes to rules or swaps.
@@ -1760,16 +1813,17 @@ impl<'a> State<'a> {
 
         // The most any removal can add to the gain of a swap
         let highest_removal = best_removal.map_or(0.0, |(gain, ..)| gain.max(0.0));
-        let stride = self.search.key_stride();
         for possible in self.possible_swaps.iter() {
             let PossibleSwap {
                 swap,
                 pairs,
                 keys: [a, b],
             } = *possible;
-            let [first, second] = pairs.map(|pair| &self.estimates[pair as usize * stride..]);
+            let [first, second] = pairs.map(|pair| pair as usize);
             let (a, b) = (a as usize, b as usize);
-            let gain = first[b] - first[a] + second[a] - second[b];
+            let gain = self.estimate_of(first, b) - self.estimate_of(first, a)
+                + self.estimate_of(second, a)
+                - self.estimate_of(second, b);
             // Being typed with a magic key only makes the gain different, so check that later
             let is_moved = |c: u8| self.keys.get(swap.after, c) != c;
             if !candidates.has_place(gain + highest_removal) && !swap.keys.into_iter().any(is_moved)
@@ -1846,6 +1900,7 @@ impl<'a> State<'a> {
             return 0;
         }
 
+        self.update_pair_rows(moves);
         self.pair_gain(moves) + self.usage_gain(moves) + self.trigram_gain(moves)
     }
 
@@ -1875,6 +1930,41 @@ impl<'a> State<'a> {
             .filter(|&&i| self.layout.keys[i] == key)
             .map(|&i| self.search.analyzer.weights.press_cost(indices, finger, i))
             .sum()
+    }
+
+    /// Puts how often these pairs are next to each key in `pair_rows`.
+    fn update_pair_rows(&mut self, moves: &[Move]) {
+        let index = &self.search.index;
+        let amount = index.pair_amount();
+        self.pair_rows.clear();
+
+        for m in moves {
+            let number = index.pair_number(m.pair);
+            let is_tracked = number < self.tracked_pairs;
+            let counts = match is_tracked {
+                true => &self.pairs_with_key,
+                false => &index.pairs_with_char,
+            };
+            let start = self.pair_rows.len();
+            self.pair_rows
+                .extend(counts.iter().skip(number).step_by(amount));
+            if is_tracked {
+                continue;
+            }
+
+            let row = &mut self.pair_rows[start..];
+            let together = &index.pairs_together[number * amount..][..amount];
+            for &(previous, c) in &self.moved_pairs {
+                let [after, before] = halves(&together[index.pair_number((previous, c))]);
+                let key = self.keys.get(previous, c);
+                for (key, sign) in [(c, -1), (key, 1)] {
+                    let row = &mut row[index.number(key)];
+                    for (count, change) in row.iter_mut().zip(before.into_iter().chain(after)) {
+                        *count += sign * change;
+                    }
+                }
+            }
+        }
     }
 
     /// The gain from finger speed, stretches and pinky-ring bigrams.
@@ -1915,8 +2005,7 @@ impl<'a> State<'a> {
                 };
 
                 let other_moves = affected[..amount].contains(&other);
-                for m in moves {
-                    let with_key = &self.pairs_with_key[index.pair_number(m.pair) * size..][..size];
+                for (m, with_key) in moves.iter().zip(self.pair_rows.chunks_exact(size)) {
                     let sign = m.sign(key) as i32;
                     if sign != 0 {
                         add(sign, &with_key[other_number]);
@@ -2102,8 +2191,9 @@ impl<'a> State<'a> {
             let count = index.context_counts.pair(m.pair);
             self.chars[m.old_key as usize] -= count;
             self.chars[m.new_key as usize] += count;
+            self.update_pair_rows(&[*m]);
             self.change_key_pairs(m);
-            move_pairs(index, m, &mut self.pairs_with_key);
+            move_pairs(index, m, &mut self.pairs_with_key, self.tracked_pairs);
             self.set_key(m.pair, m.new_key);
             self.change_trigrams(m);
         }
@@ -2140,8 +2230,7 @@ impl<'a> State<'a> {
         };
 
         let number = index.pair_number(m.pair);
-        let with_key = &self.pairs_with_key[number * size..][..size];
-        for (other, counts) in with_key.iter().enumerate() {
+        for (other, counts) in self.pair_rows.iter().enumerate() {
             let (after, before) = counts.split_at(4);
             add(old, other, after, -1);
             add(new, other, after, 1);
@@ -2239,73 +2328,65 @@ fn weigh_key_pairs(index: &RuleIndex, data: &AnalyzerData) -> [Box<[i64]>; 2] {
     })
 }
 
-/// Updates how often pairs are next to each key after typing a pair with a different one.
-fn move_pairs(index: &RuleIndex, m: &Move, pairs_with_key: &mut [BothWays]) {
+/// Updates how often the first `amount` pairs are next to each key after typing a pair with a
+/// different one.
+fn move_pairs(index: &RuleIndex, m: &Move, pairs_with_key: &mut [BothWays], amount: usize) {
     let together = &index.pairs_together[index.pair_number(m.pair) * index.pair_amount()..];
-    let (old, new) = (index.number(m.old_key), index.number(m.new_key));
+    let rows = [m.old_key, m.new_key].map(|key| {
+        let start = index.number(key) * index.pair_amount();
+        start..start + amount
+    });
+    let Ok([old, new]) = pairs_with_key.get_disjoint_mut(rows) else {
+        unreachable!("the keys are different");
+    };
 
-    for (with_key, counts) in pairs_with_key.chunks_exact_mut(index.size()).zip(together) {
-        for (i, count) in counts.iter().enumerate() {
-            with_key[old][i] -= count;
-            with_key[new][i] += count;
+    for ((old, new), counts) in old.iter_mut().zip(new).zip(together) {
+        for i in 0..8 {
+            old[i] -= counts[i];
+            new[i] += counts[i];
         }
     }
 }
 
-/// Adds the scores of trigrams for each finger, by the fingers of the other two keys.
+fn halves(&[a, b, c, d, e, f, g, h]: &BothWays) -> [[i32; 4]; 2] {
+    [[a, b, c, d], [e, f, g, h]]
+}
+
+/// Adds the scores of trigrams for each finger, given what finger types each other pair.
 #[inline]
 fn add_windows(
     by_finger: &mut [f32; FINGER_ROW],
     windows: &[Window],
     scores: &[[f32; FINGER_ROW]],
-    fingers: impl Fn([u8; 2]) -> [usize; 2],
+    typing_fingers: &[u8],
 ) {
-    // Like in `CostTable::add_products`, this shouldn't be in memory
+    // Not writing these to memory after every trigram is a lot faster
     let mut sums = *by_finger;
     for window in windows {
-        let [a, b] = fingers(window.others);
+        let [a, b] = window.others.map(|i| typing_fingers[i as usize] as usize);
         let scores = &scores[a * (NO_FINGER + 1) + b];
         sums = std::array::from_fn(|i| sums[i] + window.count * scores[i]);
     }
     *by_finger = sums;
 }
 
-/// The columns of a table of costs that are added up at the same time.
-const COLUMNS: usize = 16;
-
-/// Costs for each pair of keys, without the parts that are all zeros.
-#[derive(Default)]
-struct CostTable {
-    /// Rows with their number, for each group of columns.
-    groups: Vec<Vec<(usize, [f32; COLUMNS])>>,
-}
-
-impl CostTable {
-    /// The length of the rows has to be a multiple of [`COLUMNS`].
-    fn update(&mut self, costs: &[f32], stride: usize) {
-        self.groups.resize_with(stride / COLUMNS, Default::default);
-        for (i, rows) in self.groups.iter_mut().enumerate() {
-            rows.clear();
-            let columns = costs.chunks_exact(stride).map(|row| row.as_chunks().0[i]);
-            rows.extend(
-                columns
-                    .enumerate()
-                    .filter(|(_, costs)| *costs != [0.0; COLUMNS]),
-            );
+/// Adds the rows of `counts` to the totals, multiplied by the cost for each of them. Everything is
+/// padded to a multiple of [`PAIR_CHUNK`].
+fn add_products(totals: &mut [f32], costs: &[(usize, f32)], counts: &[f32], stride: usize) {
+    for (chunk, totals) in totals
+        .as_chunks_mut::<PAIR_CHUNK>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let mut sums = [0.0; PAIR_CHUNK];
+        for (row, cost) in costs {
+            let start = row * stride + chunk * PAIR_CHUNK;
+            let counts = counts[start..].first_chunk::<PAIR_CHUNK>();
+            let counts = counts.expect("rows are padded");
+            sums = std::array::from_fn(|i| sums[i] + counts[i] * cost);
         }
-    }
-
-    /// Adds each row to the totals, multiplied by the factor for that row.
-    fn add_products(&self, totals: &mut [f32], factors: &[f32]) {
-        for (rows, totals) in self.groups.iter().zip(totals.as_chunks_mut::<COLUMNS>().0) {
-            // Not writing these to memory after every row is a lot faster
-            let mut sums = [0.0; COLUMNS];
-            for (row, costs) in rows {
-                let factor = factors[*row];
-                sums = std::array::from_fn(|i| sums[i] + factor * costs[i]);
-            }
-            *totals = std::array::from_fn(|i| totals[i] + sums[i]);
-        }
+        *totals = std::array::from_fn(|i| totals[i] + sums[i]);
     }
 }
 
