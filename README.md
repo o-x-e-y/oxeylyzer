@@ -145,41 +145,62 @@ How often a finger presses a key that is lower than where it rests, with a weigh
 
 ---
 
-## Importing raw text
+## Making your own language data
 
-You can import raw text for creating your own corpus and corpus rules. To do this create a folder in `/static/text/` and place your text within that folder. The name of the folder will be the name used for loading the text in the REPL. For example we create the folder `icelandic` (no capitals allowed) within `/static/text/`, place `icelandic_sentences.txt` within and load the text with `load icelandic`.
+You need two things: a text, and a corpus config with the same name that says how to clean it. Both go in the data folder:
 
-## Creating your own corpus rules
+| | Data folder |
+|---|---|
+| Linux | `~/.local/share/oxeylyzer` |
+| macOS | `~/Library/Application Support/oxeylyzer` |
+| Windows | `%APPDATA%\oxeylyzer\data` |
 
-You can generate language data files using your own rules now! There are a few settings that you can use for them. As a shortcut, if your corpus is just English, you can create a `.toml` file with a single line: `inherits = ["default"]`. That should cover everything you need.
+For example, for Icelandic:
+
+1. Put your text in `static/text/icelandic/`. It can be any number of plain text files (UTF-8), with any name.
+2. Make `static/corpus_configs/custom/icelandic.toml`:
+   ```toml
+   sources = ["../../text/icelandic"]
+   inherits = ["../provided/default.toml"]
+   letters_to_lowercase = "áðéíóúýþæö"
+   ```
+3. Run `load icelandic` in the REPL. This makes `static/language_data/icelandic.json` and switches to it.
+
+After that, `language icelandic` is enough. Layouts are saved separately for each language, use `include` to add those of another one. There already are configs for a lot of languages in `static/corpus_configs/provided/`, and for those you only need the text.
+
+If you want to use what you type yourself, any log works as long as it's a file with the text you typed, without things like timestamps and key names.
 
 ### Corpus config files
 
-Using the `.toml` files found in the subfolders of `./corpus_config`, you set the exact keys you want to treat differently. When you run `load <language> [--raw]`, the matching corpus config file's rules will be selected. `--raw` means everything barring control characters will be maintained, and is useful if you're not sure on what rules to create yet.
+These set the exact keys you want to treat differently. When you run `load <language>`, the config file with that name is used. With `--raw`, everything barring control characters will be maintained, which is useful if you're not sure on what rules to create yet.
 
-All direct subfolders are searched for this, so you can keep your own rulesets in a different folder to keep things nice and tidy. All characters not specified will be simulated but discarded in the final result. The allowed fields are the following:
+All folders in `static/corpus_configs` are searched for this, so you can keep your own rulesets in a different folder to keep things nice and tidy. All characters not specified will be simulated but discarded in the final result. Paths are relative to the config file. The allowed fields are the following:
+
+#### sources
+
+An array `[]` of files and folders with text. All of them are added together, so larger ones count for more.
 
 #### inherits
 
-This is an array `[]` that contain references to other config files. Most provided configs use `default`, which has a couple of useful formatting features like unshifting latin characters and some punctuation and changing some unconventional quotation marks to the more common appostrophe (which itself is the unshifted version of `"`). One caveat is that this does not check for circular references, so if you have one file `A` that references `B` and have `B` reference `A`, that _will_ get stuck in an infinite loop. Don't do that :thumbsup:
+This is an array `[]` that contain references to other config files. Most provided configs use `./default.toml`, which has a couple of useful formatting features like unshifting latin characters and some punctuation and changing some unconventional quotation marks to the more common appostrophe (which itself is the unshifted version of `"`). One caveat is that what those files inherit themselves isn't used, so list everything you need: `dutch_en` inherits both `./default.toml` and `./dutch.toml`.
 
 #### letters_to_lowercase
 
-This takes a string of lowercase characters. What this will do is that in the data, it will retain the lowercase letters provided as normal, and store the uppercase variants (if a proper one exists) as ` <char>`. That space is essentially a simulated shift press, where for example on qwerty `mU` would not actually be a true sfb because there's a shift press inbetween `m` and `u`. This does not work for e.g. symbols, which have their own function.
+This takes a string of lowercase characters. What this will do is that in the data, it will retain the lowercase letters provided as normal, and store the uppercase variants (if a proper one exists) as `⇑<char>`. That `⇑` is a shift press, where for example on qwerty `mU` would not actually be a true sfb because there's a shift press inbetween `m` and `u`. This does not work for e.g. symbols, which have their own function.
 
 #### punct_unshifted
 
-This takes two strings: `from`, a string which contains the UPPERCASE version of the punct, and `to`, which is a string of equal length what the uppercase punct will be transformed into (also with a simulated shift press like uppercase letters). You can use this to test different combinations of punct if you want, though the default ones are probably fine for most use cases.
+This takes two strings: `from`, a string which contains the UPPERCASE version of the punct, and `to`, which is a string of equal length what the uppercase punct will be transformed into (also with a shift press like uppercase letters). You can use this to test different combinations of punct if you want, though the default ones are probably fine for most use cases.
 
 #### one_to_one
 
-This basically does what `punct_unshifted` does, except it doesn't add the simulated shift press. This is useful if you have certain characters you'd rather transform into something else. I use this to normalize some uncommon punctuation, but there are probably other usecases for this.
+This basically does what `punct_unshifted` does, except it doesn't add the shift press. This is useful if you have certain characters you'd rather transform into something else. I use this to normalize some uncommon punctuation, but there are probably other usecases for this.
 
-#### to_multiple
+#### multiple
 
-This takes a `list` attribute which is an array `[]` of arrays. The arrays inside contain two elements: a single character, and the sequence of keys this character should be converted into. In the `default.toml` config this is used to convert ellipsis into three separate `.` characters, but this is very useful for languages like Spanish or French where you can use an accent key (denoted by `*` in those languages) to collapse all kinds of accented keys into a single key + letter. You don't need to change the corpus for this at all, it's purely handled within these corpus rules.
+This takes a `list` attribute which is an array `[]` of arrays. The arrays inside contain two elements: a single character, and the sequence of keys this character should be converted into. This is very useful for languages like Spanish or French where you can use an accent key (denoted by `*` in those languages) to collapse all kinds of accented keys into a single key + letter. You don't need to change the corpus for this at all, it's purely handled within these corpus rules. On a layout, the accent key is a `*` on the main layer.
 
-This also takes an optional argument `uppercase_versions`, which takes a `true/false` value. This is false by default, but when set to true it will also generate uppercase versions of these sequences. For example, if you have an `["ç", "*c"]` rule, you will get `["Ç", " *c"]` completely for free which is useful for these alphabetic conversions.
+This also takes an optional argument `uppercase_versions`, which takes a `true/false` value. This is false by default, but when set to true it will also generate uppercase versions of these sequences. For example, if you have an `["ç", "*c"]` rule, you will get `["Ç", "*c"]` completely for free which is useful for these alphabetic conversions. This doesn't add a shift press.
 
 ### Coming up with good rules
 
@@ -187,7 +208,7 @@ Having made rules for a lot of languages at this point, I've found a decent work
 
 #### Latin languages
 
-1. Run `load <language> --raw`. This will create a data file in `static/language_data_raw` with letters unshifted and all control keys removed. It will however maintain everything else.
+1. Run `load <language> --raw`. This will create a data file in `static/language_data` with all control keys removed. It will however maintain everything else. It has the same name as the normal data, so run `load <language>` again when you're done.
 
 2. Once you have this file, you use it to get an idea on what keys are common, what keys should get a dedicated key on main layer, if you maybe want an accent key and for what keys, that kinda stuff.
 
@@ -200,8 +221,8 @@ You could theoretically use two accent keys, but I think this is only useful if 
 
 4. If you know some double keys are very common, you can consider using them as dedicated keys as well. This has to be done as corpus preprocessing with your own script, and cannot be set by these rules. I do have plans to change this however.
 
-5. Once you have this figured out, this is _usually_ enough to create a full ruleset. You use `inherits = ["default"]`, add the non-default alphabet keys that you think deserve a dedicated key to `letters_to_lowercase`, and create a list `to_multiple` for keys that require the accent key.
+5. Once you have this figured out, this is _usually_ enough to create a full ruleset. You use `inherits = ["../provided/default.toml"]`, add the non-default alphabet keys that you think deserve a dedicated key to `letters_to_lowercase`, and create a list `multiple` for keys that require the accent key.
 
 #### Non-latin languages
 
-The workflow for this is a bit different. You still use step 1 and 2 just fine, but the amount of characters might be wildly different, and you wouldn't want to use `inherits = ["default"]` because keeping latin characters is not what you want. Especially if there are a (lot) more characters in the alphabet, you will have to dive deeper into how typing is usually done within that lanugage if you're not sure, and how to optimize it. It might for example be a good idea to create rules with the language-specific IME/prediction in mind, if possible. Also keep in mind you might need to add script-specific punctuation if such a thing exists.
+The workflow for this is a bit different. You still use step 1 and 2 just fine, but the amount of characters might be wildly different, and you wouldn't want to inherit `default.toml` because keeping latin characters is not what you want. Especially if there are a (lot) more characters in the alphabet, you will have to dive deeper into how typing is usually done within that lanugage if you're not sure, and how to optimize it. It might for example be a good idea to create rules with the language-specific IME/prediction in mind, if possible. Also keep in mind you might need to add script-specific punctuation if such a thing exists.
