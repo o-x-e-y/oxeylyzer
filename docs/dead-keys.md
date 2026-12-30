@@ -80,11 +80,13 @@ for every layout with the same rules, so it doesn't change what `generate` finds
 ## The `italian` data
 
 This is the first language that has its accents back. `*` was 0.59% of all characters, and is now `à è ì ò ù`.
-`é` wasn't in the old rules, so it was counted as an unknown character. It's 0.037%, and `&acc r` on the
-layouts.
+`é` wasn't in the old rules, so it was counted as an unknown character. It's 0.037%,
+about half as common as `z` in English.
 
-The nine Italian layouts with `*` have `&acc` now. Their scores are 0.017 to 0.035 lower than before,
-mostly because of the cost above, and their order is the same.
+The nine Italian layouts with `*` have `&acc` now. The vowels give the same accents on all of them. `é` is on
+the consonant that gives each layout the best score, because `e` already types `è`. `generate` keeps the key
+of the base layout, which isn't always the best one for the new layout. Scores are 0.017 to 0.022 lower than
+before, mostly because of the cost above, and their order is the same.
 
 Existing installs keep their old data and layouts, because both have to change together. Other languages
 with `*` need their original text to be converted.

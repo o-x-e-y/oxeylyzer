@@ -9,7 +9,7 @@ use crate::ResourceError;
 
 /// The commit on the `data-files` branch with the data for this version. Existing installs update
 /// their language data when this changes.
-const DATA_COMMIT: &str = "618dbfed4f0d6c43101fb8d44254383c25c95145";
+const DATA_COMMIT: &str = "1484604cab88022c89cdd8c9021b2f11369adf00";
 const VERSION_FILE: &str = ".data-version";
 
 /// The amount of characters in each `english` that was in the data files before it became a mix.
