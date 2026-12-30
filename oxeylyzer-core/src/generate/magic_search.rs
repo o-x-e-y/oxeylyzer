@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use itertools::Itertools;
-use libdof::prelude::Hand;
+use libdof::prelude::{Finger, Hand};
 use nanorand::{Rng, WyRand};
 
 use crate::{
@@ -55,8 +55,10 @@ const RARE_PAIR_FRACTION: i64 = 10_000;
 /// How many pairs are estimated at the same time.
 const PAIR_CHUNK: usize = 16;
 
-/// The size of [`MagicSearch::scores_by_finger`]'s rows, which is a multiple of 4 to be faster.
-const FINGER_ROW: usize = 12;
+/// The fingers that can have different estimates, for layouts that don't have keys on thumbs.
+const COLUMNS_WITHOUT_THUMBS: usize = 8;
+/// The same for layouts that do. Two of these are never used, but this is a faster size.
+const COLUMNS: usize = 16;
 
 /// Stands for the finger of keys that aren't on the layout.
 const NO_FINGER: usize = 10;
@@ -82,9 +84,13 @@ pub struct MagicSearch {
     /// The magic rules and swaps that are not searched for.
     fixed_rules: Rules,
     fixed_moves: Vec<Move>,
+    /// Which column of [`Self::scores_by_finger`] each finger has. The one for [`NO_FINGER`] is always 0
+    /// and comes after the others, so it's not in there.
+    columns: [usize; NO_FINGER + 1],
+    column_amount: usize,
     /// Trigram scores for each finger that one of the keys can be on, by the place of that key and the
     /// fingers of the other two.
-    scores_by_finger: Vec<[f32; FINGER_ROW]>,
+    scores_by_finger: Vec<f32>,
     /// How often each common pair occurs, which are the ones to estimate changes for.
     common_pair_counts: Vec<f32>,
     /// The most rules a layout can have, over all of its magic keys. Repeats are not counted. With
@@ -211,20 +217,31 @@ impl MagicSearch {
                 }
             })
             .collect::<Box<[i64]>>();
-        let scores_by_finger = (0..3 * fingers * fingers)
-            .map(|i| {
-                let (place, a, b) = (i / (fingers * fingers), i / fingers % fingers, i % fingers);
-                std::array::from_fn(|own| {
-                    let own = own.min(NO_FINGER);
-                    let [x, y, z] = match place {
-                        0 => [own, a, b],
-                        1 => [a, own, b],
-                        _ => [a, b, own],
-                    };
-                    trigram_scores[(x * fingers + y) * fingers + z] as f32
-                })
-            })
-            .collect();
+        let has_thumbs = fast_layout.fingers.iter().any(|finger| finger.is_thumb());
+        let column_amount = match has_thumbs {
+            true => COLUMNS,
+            false => COLUMNS_WITHOUT_THUMBS,
+        };
+        let mut columns = [column_amount; NO_FINGER + 1];
+        let used_fingers = Finger::FINGERS.into_iter();
+        let used_fingers = used_fingers.filter(|finger| has_thumbs || !finger.is_thumb());
+        for (column, finger) in used_fingers.enumerate() {
+            columns[finger as usize] = column;
+        }
+        let mut scores_by_finger = vec![0.0; 3 * fingers * fingers * column_amount];
+        for (i, row) in scores_by_finger.chunks_exact_mut(column_amount).enumerate() {
+            let (place, a, b) = (i / (fingers * fingers), i / fingers % fingers, i % fingers);
+            for (own, &column) in columns[..NO_FINGER].iter().enumerate() {
+                let [x, y, z] = match place {
+                    0 => [own, a, b],
+                    1 => [a, own, b],
+                    _ => [a, b, own],
+                };
+                if let Some(score) = row.get_mut(column) {
+                    *score = trigram_scores[(x * fingers + y) * fingers + z] as f32;
+                }
+            }
+        }
 
         let data = &analyzer.data;
         let common_count = data.char_total / RARE_PAIR_FRACTION;
@@ -251,6 +268,8 @@ impl MagicSearch {
             weighed_key_pairs,
             analyzer,
             trigram_scores,
+            columns,
+            column_amount,
             scores_by_finger,
             common_pair_counts,
             layout_chars: layout_chars.into(),
@@ -654,7 +673,7 @@ impl<'a> State<'a> {
             weighed_pairs: vec![0.0; size * search.pair_stride()],
             bigrams_with_key: vec![0.0; size * search.pair_stride()],
             typing_fingers: Vec::new(),
-            estimates_by_finger: vec![0.0; FINGER_ROW * search.pair_stride()],
+            estimates_by_finger: vec![0.0; (search.column_amount + 1) * search.pair_stride()],
             estimates: vec![0.0; size * search.pair_stride()],
             candidate_changes: Vec::new(),
             layout,
@@ -1620,21 +1639,9 @@ impl<'a> State<'a> {
                 .extend(keys.map(|key| fingers[key as usize]));
         }
 
-        for pair in 0..index.common_amount {
-            let mut by_finger = [0.0; FINGER_ROW];
-            let amount = (NO_FINGER + 1).pow(2);
-            let scores = self.search.scores_by_finger.chunks_exact(amount);
-            for (windows, scores) in index.common_windows.iter().zip(scores) {
-                add_windows(
-                    &mut by_finger,
-                    windows.get(pair),
-                    scores,
-                    &self.typing_fingers,
-                );
-            }
-            for (finger, score) in by_finger.into_iter().enumerate() {
-                self.estimates_by_finger[finger * stride + pair] = score;
-            }
+        match self.search.column_amount {
+            COLUMNS_WITHOUT_THUMBS => self.estimate_trigrams::<COLUMNS_WITHOUT_THUMBS>(),
+            _ => self.estimate_trigrams::<COLUMNS>(),
         }
 
         let padded = index.common_amount.next_multiple_of(PAIR_CHUNK);
@@ -1648,12 +1655,31 @@ impl<'a> State<'a> {
                 add_products(estimates, costs, counts, stride);
             }
 
-            let finger = fingers[key] as usize;
-            let by_finger = &self.estimates_by_finger[finger * stride..][..padded];
+            let column = self.search.columns[self.fingers[key] as usize];
+            let by_finger = &self.estimates_by_finger[column * stride..][..padded];
             let usage_cost = self.usage_costs[number];
             let counts = &self.search.common_pair_counts;
             for ((estimate, trigrams), count) in estimates.iter_mut().zip(by_finger).zip(counts) {
                 *estimate += trigrams + count * usage_cost;
+            }
+        }
+    }
+
+    /// Updates `estimates_by_finger`, for this many columns.
+    fn estimate_trigrams<const C: usize>(&mut self) {
+        let index = &self.search.index;
+        let stride = self.search.pair_stride();
+        let scores = self.search.scores_by_finger.as_chunks::<C>().0;
+        let scores = scores.as_chunks::<{ (NO_FINGER + 1).pow(2) }>().0;
+
+        for pair in 0..index.common_amount {
+            let mut by_finger = [0.0; C];
+            for (windows, scores) in index.common_windows.iter().zip(scores) {
+                let windows = windows.get(pair);
+                add_windows(&mut by_finger, windows, scores, &self.typing_fingers);
+            }
+            for (column, score) in by_finger.into_iter().enumerate() {
+                self.estimates_by_finger[column * stride + pair] = score;
             }
         }
     }
@@ -2117,27 +2143,35 @@ impl<'a> State<'a> {
 
         // The second key, unless it's also the first one. That one is typed with the key for the
         // first character of the pair, which depends on what comes before that.
-        let mut move_second = |first: u8, c: u8, count: i32| {
-            if count != 0 {
+        let mut move_second = |first: u8, counts: &[i32], sign: i32| {
+            if sign > 0 {
+                trigrams.subtract_row(first, old_key, counts);
+                trigrams.add_row(first, new_key, counts);
+            } else {
+                trigrams.add_row(first, old_key, counts);
+                trigrams.subtract_row(first, new_key, counts);
+            }
+            let after_second = self.moved_pairs.iter().filter(|(b, _)| *b == o);
+            let own = (p == o).then_some(&pair);
+            for &(_, c) in after_second.filter(is_moved).chain(own) {
+                let count = sign * counts[c as usize];
                 let (old_third, new_third) = both_keys(o, c);
+                trigrams.change([first, old_key, c], count);
                 trigrams.change([first, old_key, old_third], -count);
+                trigrams.change([first, new_key, c], -count);
                 trigrams.change([first, new_key, new_third], count);
             }
         };
-        let [after, before] = &index.neighbors;
-        for &(c, count) in after.get(number) {
-            let mut rest = count;
-            if (p, p) == pair {
-                rest -= index.window(pair, o, c);
+        move_second(p, index.after(number), 1);
+        if p == o {
+            move_second(p, index.windows_with(number, o), -1);
+        }
+        for &(previous, first) in &self.moved_from[p as usize] {
+            if (previous, p) != pair {
+                let counts = index.windows_with(index.pair_number((previous, p)), o);
+                move_second(p, counts, -1);
+                move_second(first, counts, 1);
             }
-            for &(previous, first) in &self.moved_from[p as usize] {
-                if (previous, p) != pair {
-                    let count = index.window((previous, p), o, c);
-                    rest -= count;
-                    move_second(first, c, count);
-                }
-            }
-            move_second(p, c, rest);
         }
 
         // The third key, unless it's also one of the others
@@ -2147,7 +2181,7 @@ impl<'a> State<'a> {
                 trigrams.change([first, second, new_key], count);
             }
         };
-        for &(a, count) in before.get(number) {
+        for &(a, count) in index.before.get(number) {
             if (a, p) == pair {
                 continue;
             }
@@ -2354,10 +2388,10 @@ fn halves(&[a, b, c, d, e, f, g, h]: &BothWays) -> [[i32; 4]; 2] {
 
 /// Adds the scores of trigrams for each finger, given what finger types each other pair.
 #[inline]
-fn add_windows(
-    by_finger: &mut [f32; FINGER_ROW],
+fn add_windows<const C: usize>(
+    by_finger: &mut [f32; C],
     windows: &[Window],
-    scores: &[[f32; FINGER_ROW]],
+    scores: &[[f32; C]],
     typing_fingers: &[u8],
 ) {
     // Not writing these to memory after every trigram is a lot faster

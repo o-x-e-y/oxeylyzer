@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ahash::AHashMap as HashMap;
 use itertools::Itertools;
@@ -13,6 +13,7 @@ use crate::chiral::{ChiralKeys, right_key};
 use crate::data::Data;
 use crate::fast_layout::*;
 use crate::generate::climber::Climber;
+use crate::generate::swap_table::PatternScores;
 use crate::layout::{Layout, PosPair};
 use crate::magic::{ContextCounts, KeyTable, MAGIC_CHARS, MagicKey};
 use crate::trigram_patterns::{TrigramPattern, get_trigram_combinations};
@@ -236,6 +237,8 @@ pub struct Oxeylyzer {
     /// Weights used for scoring layouts.
     pub weights: AnalyzerWeights,
     config_weights: Weights,
+    /// What swapping keys needs to know about trigrams, without and with keys on thumbs.
+    pattern_scores: [OnceLock<Arc<PatternScores>>; 2],
 
     /// The magic keys and swaps that `data` is typed with.
     magic: Arc<[MagicKey]>,
@@ -300,6 +303,7 @@ where {
 
             weights: weights.clone().into(),
             config_weights: weights,
+            pattern_scores: Default::default(),
 
             magic,
             adaptive,

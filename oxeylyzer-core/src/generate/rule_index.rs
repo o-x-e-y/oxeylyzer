@@ -67,8 +67,11 @@ pub(crate) struct RuleIndex {
     pub context_counts: Arc<ContextCounts>,
     /// Which characters come directly after each pair, with another one after that.
     pub followers: ByPair<u8>,
-    /// How often each character comes directly after a pair, and directly before it.
-    pub neighbors: [ByPair<(u8, i32)>; 2],
+    /// How often each character comes directly after a pair, by the number of the pair and then the
+    /// character.
+    after: Box<[i32]>,
+    /// How often each character comes directly before a pair.
+    pub before: ByPair<(u8, i32)>,
 
     /// The amount of characters in the corpus, without magic keys.
     len: usize,
@@ -178,13 +181,15 @@ impl RuleIndex {
             .map(|(i, _)| (i / len, (i % len) as u8))
             .collect();
 
-        let mut neighbors = [(); 2].map(|_| Vec::new());
+        let mut after = vec![0; pair_amount * row_len];
+        let mut before = Vec::new();
         for (i, &count) in trigram_counts.iter().enumerate().filter(|(_, n)| **n != 0) {
             let [a, b, c] = [i / (len * len), i / len % len, i % len].map(|u| u as u8);
-            for (side, pair, other) in [(0, (a, b), c), (1, (b, c), a)] {
-                if let Some(pair) = pair_number(pair.0, pair.1) {
-                    neighbors[side].push((pair, (other, count as i32)));
-                }
+            if let Some(pair) = pair_number(a, b) {
+                after[pair * row_len + c as usize] = count as i32;
+            }
+            if let Some(pair) = pair_number(b, c) {
+                before.push((pair, (a, count as i32)));
             }
         }
 
@@ -217,7 +222,8 @@ impl RuleIndex {
         Ok(Self {
             context_counts: context_counts.clone(),
             followers: ByPair::new(followers, pair_amount),
-            neighbors: neighbors.map(|n| ByPair::new(n, pair_amount)),
+            after: after.into(),
+            before: ByPair::new(before, pair_amount),
             len,
             chars,
             numbers,
@@ -291,6 +297,12 @@ impl RuleIndex {
     #[inline]
     pub fn window(&self, pair: Pair, b: u8, c: u8) -> i32 {
         self.windows_with(self.pair_number(pair), b)[c as usize]
+    }
+
+    /// How often each character comes directly after a pair.
+    #[inline]
+    pub fn after(&self, pair_number: usize) -> &[i32] {
+        &self.after[pair_number * self.row_len..][..self.row_len]
     }
 
     /// How often `[p, a, b, c]` occurs by `c`, for the number of the pair `(p, a)`.

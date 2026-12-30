@@ -128,6 +128,11 @@ pub(crate) struct TrigramCounts {
     /// key.
     changed_rows: Vec<u32>,
     is_changed_row: Box<[bool]>,
+    /// Trigrams that can have changed without that row being in there. Can have the same one
+    /// multiple times.
+    changed: Vec<u32>,
+    /// What is in `changes` for those, without duplicates.
+    single_changes: Vec<(u32, i32)>,
     /// How often trigrams are used that started or stopped being selected, or changed while they are.
     /// Nothing if that's not known. See [`Self::take_selection_changes`].
     selection_changes: Option<Vec<([u8; 3], i64)>>,
@@ -159,6 +164,8 @@ impl TrigramCounts {
             changes: vec![0; size].into(),
             changed_rows: Vec::new(),
             is_changed_row: vec![false; 1 << (2 * bits)].into(),
+            changed: Vec::new(),
+            single_changes: Vec::new(),
             selection_changes: Some(Vec::new()),
             selected: Vec::new(),
             not_selected: Vec::new(),
@@ -191,10 +198,27 @@ impl TrigramCounts {
 
     /// Changes how often a trigram occurs, until [`Self::gain`] or [`Self::apply`].
     #[inline]
-    pub fn change(&mut self, [first, second, third]: [u8; 3], count: i32) {
-        let change = &mut self.row_to_change(first, second)[third as usize];
+    pub fn change(&mut self, keys: [u8; 3], count: i32) {
+        let i = self.index(keys);
+        let change = &mut self.changes[i];
+        if *change == 0 && !self.is_changed_row[i >> self.bits] {
+            self.changed.push(i as u32);
+        }
         // Only the final change is sure to fit
         *change = change.wrapping_add(count);
+    }
+
+    /// Puts what changed outside of `changed_rows` in `single_changes`.
+    fn collect_single_changes(&mut self) {
+        self.single_changes.clear();
+        for &i in &self.changed {
+            let change = self.changes[i as usize];
+            // The second time it's the marker from below
+            if change != 0 && change != i32::MIN && !self.is_changed_row[i as usize >> self.bits] {
+                self.single_changes.push((i, change));
+                self.changes[i as usize] = i32::MIN;
+            }
+        }
     }
 
     /// Makes trigrams with these first two keys occur more often, by the third key.
@@ -217,6 +241,7 @@ impl TrigramCounts {
 
     /// How much the changes add to the score. Forgets the changes.
     pub fn gain(&mut self, worth: &Worth) -> i64 {
+        self.collect_single_changes();
         let gain = loop {
             // How many more trigrams are selected without changing the cutoff
             let (gain, added) = self.gain_with_same_cutoff(worth);
@@ -239,8 +264,28 @@ impl TrigramCounts {
         self.not_selected.clear();
         let lowest_count = (self.lowest >> 32) as i32;
 
-        for row in &self.changed_rows {
-            let row = *row as usize;
+        let mut change = |i: usize, old_count: i32, new_count: i32, worth: i64| {
+            let old = entry(i, old_count);
+            let new = entry(i, new_count);
+            let was_selected = old >= self.cutoff;
+            let is_selected = new >= self.cutoff;
+
+            let old_count = if was_selected { old_count as i64 } else { 0 };
+            let new_count = if is_selected { new_count as i64 } else { 0 };
+            gain += worth * (new_count - old_count);
+            added += is_selected as isize - was_selected as isize;
+
+            // The others are too far from the cutoff to be needed there
+            if (self.lowest..=self.highest).contains(&new) {
+                match is_selected {
+                    true => self.selected.push(new),
+                    false => self.not_selected.push(new),
+                }
+            }
+        };
+
+        for &row in &self.changed_rows {
+            let row = row as usize;
             let [first, second, _] = keys_of(row, self.bits);
             let worth = worth.row(first, second);
 
@@ -248,26 +293,19 @@ impl TrigramCounts {
                 let counts = chunk(&self.counts, row + start);
                 let changes = chunk(&self.changes, row + start);
                 for i in changes_that_matter(counts, changes, lowest_count) {
-                    let (old_count, new_count) = (counts[i], counts[i] + changes[i]);
                     let third = start + i;
-                    let old = entry(row + third, old_count);
-                    let new = entry(row + third, new_count);
-                    let was_selected = old >= self.cutoff;
-                    let is_selected = new >= self.cutoff;
-
-                    let old_count = if was_selected { old_count as i64 } else { 0 };
-                    let new_count = if is_selected { new_count as i64 } else { 0 };
-                    gain += worth.of(third) * (new_count - old_count);
-                    added += is_selected as isize - was_selected as isize;
-
-                    // The others are too far from the cutoff to be needed there
-                    if (self.lowest..=self.highest).contains(&new) {
-                        match is_selected {
-                            true => self.selected.push(new),
-                            false => self.not_selected.push(new),
-                        }
-                    }
+                    let new_count = counts[i] + changes[i];
+                    change(row + third, counts[i], new_count, worth.of(third));
                 }
+            }
+        }
+        for &(i, added) in &self.single_changes {
+            let i = i as usize;
+            let count = self.counts[i];
+            if count.max(count + added) >= lowest_count {
+                let [first, second, third] = keys_of(i, self.bits);
+                let worth = worth.row(first, second).of(third as usize);
+                change(i, count, count + added, worth);
             }
         }
 
@@ -279,6 +317,9 @@ impl TrigramCounts {
         for start in self.changed_rows.drain(..) {
             self.changes[start as usize..][..len].fill(0);
             self.is_changed_row[start as usize >> self.bits] = false;
+        }
+        for i in self.changed.drain(..) {
+            self.changes[i as usize] = 0;
         }
     }
 
@@ -348,10 +389,23 @@ impl TrigramCounts {
 
     /// Makes the changes permanent.
     pub fn apply(&mut self) {
-        let is_near = |entry: Entry| (self.lowest..=self.highest).contains(&entry);
+        self.collect_single_changes();
         let mut any_removed = false;
         let mut changed = Vec::new();
         self.selected.clear();
+
+        let is_near = |entry: Entry| (self.lowest..=self.highest).contains(&entry);
+        let mut change = |i: usize, old_count: i32, new_count: i32| {
+            let old = entry(i, old_count);
+            let new = entry(i, new_count);
+            self.before += (new > self.highest) as usize;
+            self.before -= (old > self.highest) as usize;
+            any_removed |= is_near(old);
+            changed.push((old, new));
+            if is_near(new) {
+                self.selected.push(new);
+            }
+        };
 
         let lowest_count = (self.lowest >> 32) as i32;
         for &row in &self.changed_rows {
@@ -359,18 +413,9 @@ impl TrigramCounts {
                 let counts = chunk(&self.counts, start);
                 let changes = chunk(&self.changes, start);
                 for i in changes_that_matter(counts, changes, lowest_count) {
-                    let old = entry(start + i, counts[i]);
-                    let new = entry(start + i, counts[i] + changes[i]);
-                    self.before += (new > self.highest) as usize;
-                    self.before -= (old > self.highest) as usize;
-                    any_removed |= is_near(old);
-                    changed.push((old, new));
-                    if is_near(new) {
-                        self.selected.push(new);
-                    }
+                    change(start + i, counts[i], counts[i] + changes[i]);
                 }
 
-                let changes = *changes;
                 let (mut old_total, mut new_total) = (0, 0);
                 for (count, change) in self.counts[start..][..CHUNK].iter_mut().zip(changes) {
                     old_total += (*count != 0) as u32;
@@ -380,6 +425,16 @@ impl TrigramCounts {
                 self.total += new_total as usize;
                 self.total -= old_total as usize;
             }
+        }
+        for &(i, added) in &self.single_changes {
+            let count = &mut self.counts[i as usize];
+            let new_count = *count + added;
+            if new_count.max(*count) >= lowest_count {
+                change(i as usize, *count, new_count);
+            }
+            self.total += (new_count != 0) as usize;
+            self.total -= (*count != 0) as usize;
+            *count = new_count;
         }
 
         if any_removed {

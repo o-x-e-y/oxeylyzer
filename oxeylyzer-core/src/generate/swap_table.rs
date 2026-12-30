@@ -12,6 +12,8 @@
 //! All of this is exact: the scores are the same integers as those from `score_swap_cached`. They are
 //! added up as `f64`, which is exact for integers up to 2^53 and a lot faster to multiply than `i64`.
 
+use std::sync::Arc;
+
 use libdof::prelude::{Finger, Hand};
 
 use crate::{
@@ -75,7 +77,9 @@ impl PlaceScores {
 }
 
 /// Everything about trigram patterns that swaps need, for one set of weights.
-struct PatternScores {
+pub(crate) struct PatternScores {
+    /// The score for each combination of three fingers, which the rest is made from.
+    scores: Vec<f64>,
     places: [PlaceScores; 3],
     /// Trigrams that have one key twice, by the place of the key that is there once. First for when
     /// the key itself is the repeated one, and then for when it's the other one. By the finger of
@@ -86,21 +90,29 @@ struct PatternScores {
 }
 
 impl PatternScores {
+    /// Takes the ones that `analyzer` already has if possible, so all threads use the same memory.
     /// `fingers` are the ones on the layout, in the order they are numbered.
-    fn new(analyzer: &Oxeylyzer, fingers: &[usize]) -> Self {
-        let len = fingers.len();
-        let trigrams = || {
-            let fingers = move || 0..len;
-            fingers()
-                .flat_map(move |a| fingers().flat_map(move |b| fingers().map(move |c| [a, b, c])))
-        };
-        let scores = trigrams()
+    fn get(analyzer: &Oxeylyzer, fingers: &[usize]) -> Arc<Self> {
+        let scores = combinations(fingers.len())
             .map(|trigram| {
                 let [a, b, c] = trigram.map(|f| fingers[f]);
                 let pattern = analyzer.trigram_patterns[a * 100 + b * 10 + c];
                 analyzer.pattern_weight(pattern) as f64
             })
             .collect::<Vec<_>>();
+        let new = || Arc::new(Self::new(scores.clone(), fingers.len()));
+
+        let has_thumbs = fingers.len() == FINGERS;
+        let shared = analyzer.pattern_scores[has_thumbs as usize].get_or_init(new);
+        // Weights can be changed after making the analyzer
+        match shared.scores == scores {
+            true => shared.clone(),
+            false => new(),
+        }
+    }
+
+    fn new(scores: Vec<f64>, len: usize) -> Self {
+        let trigrams = || combinations(len);
         let score = |[a, b, c]: [usize; 3]| scores[(a * len + b) * len + c];
 
         let pairs = || (0..len).flat_map(|a| (0..len).map(move |b| (a, b)));
@@ -165,8 +177,14 @@ impl PatternScores {
                     .collect()
             }),
             single: (0..len).map(|f| score([f; 3])).collect(),
+            scores,
         }
     }
+}
+
+/// All combinations of three fingers.
+fn combinations(fingers: usize) -> impl Iterator<Item = [usize; 3]> {
+    (0..fingers.pow(3)).map(move |i| [i / (fingers * fingers), i / fingers % fingers, i % fingers])
 }
 
 /// Counts in a table that is mostly empty, where rows can be read without looking at the zeros.
@@ -288,7 +306,7 @@ pub(crate) struct SwapTable {
     counts: Box<[f64]>,
     /// The cost of each press of the key at each position.
     press_costs: Box<[f64]>,
-    patterns: PatternScores,
+    patterns: Arc<PatternScores>,
     /// Trigrams of three different keys, by the key at each place and then the other two in order.
     distinct: [SparseTable; 3],
     /// The same, but faster to read. Only for as long as the counts don't change.
@@ -543,7 +561,7 @@ impl SwapTable {
             pairs: [(); COSTS].map(|_| vec![0.0; len * len].into()),
             counts: vec![0.0; len].into(),
             press_costs: press_costs(analyzer, layout).map(|c| c as f64).collect(),
-            patterns: PatternScores::new(analyzer, &used_fingers),
+            patterns: PatternScores::get(analyzer, &used_fingers),
             distinct: [(); 3].map(|_| SparseTable::new(len * len, len)),
             lists: None,
             repeated: [(); REPEATED_KINDS].map(|_| SparseTable::new(len, len)),
