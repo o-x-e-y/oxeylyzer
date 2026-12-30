@@ -4,6 +4,8 @@
 //! counts, a trigram can only become one of those or stop being one if it's near the last one. So
 //! only the ones around that are kept in order.
 
+use std::ops::Range;
+
 /// A trigram with its count, as the count and then the inverted index. Higher is more frequent, or
 /// earlier for the same count.
 type Entry = u64;
@@ -38,12 +40,6 @@ fn keys_of(index: usize, bits: u32) -> [u8; 3] {
     [index >> (2 * bits), index >> bits & mask, index & mask].map(|key| key as u8)
 }
 
-#[inline]
-fn chunk(table: &[i32], start: usize) -> &[i32; CHUNK] {
-    let chunk = table[start..].first_chunk();
-    chunk.expect("rows are padded")
-}
-
 /// See [`TrigramCounts::start_gain`].
 #[derive(Default)]
 pub(crate) struct PartialGain {
@@ -52,24 +48,45 @@ pub(crate) struct PartialGain {
     added: isize,
 }
 
-/// Which of these trigrams change while being frequent enough to be near the cutoff or selected,
-/// before or after that.
+/// How many trigrams of a row to look at before going over those that matter. That there are fewer
+/// but longer loops is faster, because it's hard to predict when each of them ends.
+const BLOCK: usize = 64;
+
+/// The parts of a row for `len` keys to look at one by one.
 #[inline]
-fn changes_that_matter(
-    counts: &[i32; CHUNK],
-    changes: &[i32; CHUNK],
+fn blocks(len: usize) -> impl Iterator<Item = Range<usize>> {
+    let len = len.next_multiple_of(CHUNK);
+    (0..len.div_ceil(BLOCK)).map(move |i| i * BLOCK..((i + 1) * BLOCK).min(len))
+}
+
+/// Which of these up to [`BLOCK`] trigrams change while being frequent enough to be near the cutoff or
+/// selected, before or after that.
+#[inline]
+fn changes_that_matter<const NEGATE: bool>(
+    counts: &[i32],
+    changes: &[i32],
     lowest_count: i32,
-) -> impl Iterator<Item = usize> + use<> {
-    let mut matters = 0u32;
-    for (i, (count, change)) in counts.iter().zip(changes).enumerate() {
-        let is_frequent = (*count >= lowest_count) | (count.wrapping_add(*change) >= lowest_count);
-        matters |= ((is_frequent & (*change != 0)) as u32) << i;
+) -> impl Iterator<Item = usize> + use<NEGATE> {
+    let mut matters = 0u64;
+    let chunks = counts.as_chunks::<CHUNK>().0.iter();
+    let chunks = chunks.zip(changes.as_chunks::<CHUNK>().0);
+    for (chunk, (counts, changes)) in chunks.enumerate() {
+        let mut in_chunk = 0u32;
+        for (i, (count, change)) in counts.iter().zip(changes).enumerate() {
+            let new_count = match NEGATE {
+                true => count.wrapping_sub(*change),
+                false => count.wrapping_add(*change),
+            };
+            let is_frequent = (*count >= lowest_count) | (new_count >= lowest_count);
+            in_chunk |= ((is_frequent & (*change != 0)) as u32) << i;
+        }
+        matters |= (in_chunk as u64) << (chunk * CHUNK);
     }
 
     std::iter::from_fn(move || {
         let next = matters.trailing_zeros() as usize;
         matters &= matters.wrapping_sub(1);
-        (next < CHUNK).then_some(next)
+        (next < BLOCK).then_some(next)
     })
 }
 
@@ -302,10 +319,11 @@ impl TrigramCounts {
             let [first, second, _] = keys_of(row, self.bits);
             let worth = worth.row(first, second);
 
-            for start in (0..self.len).step_by(CHUNK) {
-                let counts = chunk(&self.counts, row + start);
-                let changes = chunk(&self.changes, row + start);
-                for i in changes_that_matter(counts, changes, lowest_count) {
+            for block in blocks(self.len) {
+                let start = block.start;
+                let counts = &self.counts[row..][block.clone()];
+                let changes = &self.changes[row..][block];
+                for i in changes_that_matter::<false>(counts, changes, lowest_count) {
                     let third = start + i;
                     let new_count = counts[i] + changes[i];
                     change(row + third, counts[i], new_count, worth.of(third));
@@ -356,16 +374,13 @@ impl TrigramCounts {
         let worth = worth.row(first, second);
         let lowest_count = (self.lowest >> 32) as i32;
 
-        for (chunk_number, changes) in changes.as_chunks().0.iter().enumerate() {
-            let changes = match NEGATE {
-                true => changes.map(i32::wrapping_neg),
-                false => *changes,
-            };
-            let start = chunk_number * CHUNK;
-            let counts = *chunk(&self.counts, row + start);
-            for i in changes_that_matter(&counts, &changes, lowest_count) {
+        for (block, changes) in blocks(self.len).zip(changes.chunks(BLOCK)) {
+            let start = block.start;
+            let counts = &self.counts[row..][block];
+            for i in changes_that_matter::<NEGATE>(counts, changes, lowest_count) {
                 let third = start + i;
-                self.add_gain(partial, row + third, changes[i], worth.of(third));
+                let change = if NEGATE { -changes[i] } else { changes[i] };
+                self.add_gain(partial, row + third, change, worth.of(third));
             }
         }
     }
@@ -521,15 +536,17 @@ impl TrigramCounts {
 
         let lowest_count = (self.lowest >> 32) as i32;
         for &row in &self.changed_rows {
-            for start in (row as usize..row as usize + self.len).step_by(CHUNK) {
-                let counts = chunk(&self.counts, start);
-                let changes = chunk(&self.changes, start);
-                for i in changes_that_matter(counts, changes, lowest_count) {
+            let row = row as usize;
+            for block in blocks(self.len) {
+                let start = row + block.start;
+                let counts = &mut self.counts[row..][block.clone()];
+                let changes = &self.changes[row..][block];
+                for i in changes_that_matter::<false>(counts, changes, lowest_count) {
                     change(start + i, counts[i], counts[i] + changes[i]);
                 }
 
                 let (mut old_total, mut new_total) = (0, 0);
-                for (count, change) in self.counts[start..][..CHUNK].iter_mut().zip(changes) {
+                for (count, change) in counts.iter_mut().zip(changes) {
                     old_total += (*count != 0) as u32;
                     *count += change;
                     new_total += (*count != 0) as u32;
@@ -537,7 +554,6 @@ impl TrigramCounts {
                 self.total += new_total as usize;
                 self.total -= old_total as usize;
             }
-            let row = row as usize;
             let counts = &self.counts[row..row + self.len];
             let highest = counts.iter().fold(0, |highest, count| highest.max(*count));
             self.highest_in_row[row >> self.bits] = highest;

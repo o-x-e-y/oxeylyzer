@@ -190,7 +190,8 @@ fn combinations(fingers: usize) -> impl Iterator<Item = [usize; 3]> {
 /// Counts in a table that is mostly empty, where rows can be read without looking at the zeros.
 struct SparseTable {
     row_len: usize,
-    counts: Box<[f64]>,
+    /// Half as large as `f64`, since this doesn't fit in the cache with everything else.
+    counts: Box<[u32]>,
     /// A bit for each count that isn't zero, with this many numbers for each row.
     is_used: Box<[u64]>,
     words: usize,
@@ -202,14 +203,14 @@ impl SparseTable {
 
         Self {
             row_len,
-            counts: vec![0.0; rows * row_len].into(),
+            counts: vec![0; rows * row_len].into(),
             is_used: vec![0; rows * words].into(),
             words,
         }
     }
 
     fn set(&mut self, row: usize, column: usize, count: f64) {
-        self.counts[row * self.row_len + column] = count;
+        self.counts[row * self.row_len + column] = count as u32;
         let used = &mut self.is_used[row * self.words + column / 64];
         let bit = 1 << (column % 64);
         if count == 0.0 {
@@ -220,7 +221,7 @@ impl SparseTable {
     }
 
     fn get(&self, row: usize, column: usize) -> f64 {
-        self.counts[row * self.row_len + column]
+        self.counts[row * self.row_len + column] as f64
     }
 
     fn is_empty(&self, row: usize) -> bool {
@@ -242,7 +243,7 @@ impl SparseTable {
                 }
                 let column = word * 64 + used.trailing_zeros() as usize;
                 used &= used - 1;
-                Some((column, counts[column]))
+                Some((column, counts[column] as f64))
             })
         })
     }
@@ -636,7 +637,10 @@ impl SwapTable {
         let presses = highest(&mut press_costs(analyzer, layout)) * chars;
 
         // No sum has everything in it more than 16 times
-        16.0 * (pairs.sum::<f64>() + trigrams + presses) < (1u64 << f64::MANTISSA_DIGITS) as f64
+        let fits_in_table = highest(&mut data.trigrams.iter().copied()) <= u32::MAX as f64;
+        fits_in_table
+            && 16.0 * (pairs.sum::<f64>() + trigrams + presses)
+                < (1u64 << f64::MANTISSA_DIGITS) as f64
     }
 
     /// Changes the counts that the score is based on: how often each of these characters is used, how
