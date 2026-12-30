@@ -54,10 +54,8 @@ export type RuleUsage = {
 
 export type Layout = {
   name: string;
-  /** One character per key. Use `typedChar` for what a key types. */
+  /** One character per key */
   keys: string;
-  /** What the right keys of letters with a key on both hands type */
-  chiral: string[];
   /** How often each key is pressed, in % */
   key_usage: number[];
   rules: RuleUsage;
@@ -70,13 +68,13 @@ export type Layout = {
   shape: number[];
 };
 
-/** The right key of a letter with a key on both hands has a private character of its own. */
-export function typedChar(key: string, chiral: string[] = []): string {
-  return chiral[(key.codePointAt(0) ?? 0) - 0xe000] ?? key;
-}
-
 /** Something that couldn't be loaded or analyzed. */
-export type Skipped = { name: string; error: string };
+export type Skipped = {
+  name: string;
+  error: string;
+  /** Whether it's a layout that is loaded but can't be analyzed, which can still be deleted */
+  is_loaded: boolean;
+};
 
 export type Language = {
   description: string;

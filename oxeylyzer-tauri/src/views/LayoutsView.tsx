@@ -1,4 +1,4 @@
-import { createEffect, createResource, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Show } from "solid-js";
 import KeyboardDisplay from "../components/KeyboardDisplay";
 import Dropdown from "../components/Dropdown";
 import { appStore, refreshStore } from "../store";
@@ -37,7 +37,8 @@ export default function LayoutsView(props: Props) {
   const [languageError, setLanguageError] = createSignal("");
   const [pendingLang, setPendingLang] = createSignal("english");
   // Follow switches made from the Language view.
-  createEffect(() => setPendingLang(appStore.language.languages[0]?.[0] ?? "english"));
+  const currentName = createMemo(() => appStore.language.languages[0]?.[0] ?? "english");
+  createEffect(() => setPendingLang(currentName()));
   const [layoutLanguages] = createResource(listLayoutLanguages);
   const included = () => appStore.language.included;
   const notIncluded = () =>
@@ -250,6 +251,15 @@ export default function LayoutsView(props: Props) {
               {(s) => (
                 <div class="mt-1 break-words">
                   <span class="text-neutral-200">{s.name}</span>: {s.error}
+                  <Show when={s.is_loaded}>
+                    <button
+                      class="ml-2 border border-neutral-700 px-1.5 text-neutral-500 hover:bg-neutral-700 hover:text-red-400"
+                      onClick={() => handleDelete(s.name)}
+                      onMouseLeave={() => setConfirmDelete(null)}
+                    >
+                      {confirmDelete() === s.name ? "really delete?" : "Delete"}
+                    </button>
+                  </Show>
                 </div>
               )}
             </For>
@@ -329,7 +339,6 @@ export default function LayoutsView(props: Props) {
                     keys={layout.keys}
                     keyboard={layout.keyboard}
                     shape={layout.shape}
-                    chiral={layout.chiral}
                     heatmap={layout.key_usage}
                   />
                   <div class="mt-2 flex gap-4 text-xs font-mono text-neutral-400">

@@ -1,4 +1,4 @@
-import { batch, createEffect, createSignal, For, on, Show, untrack } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, on, Show, untrack } from "solid-js";
 import KeyboardDisplay from "../components/KeyboardDisplay";
 import BigramList from "../components/BigramList";
 import LayoutSearch from "../components/LayoutSearch";
@@ -31,7 +31,6 @@ export default function AnalyzeView(props: Props) {
   const [keys, setKeys] = createSignal("");
   // Disabled positions move with their keys when keys are swapped.
   const [disabled, setDisabled] = createSignal<Set<number>>(new Set());
-  const [chiral, setChiral] = createSignal<string[]>([]);
   const [keyUsage, setKeyUsage] = createSignal<number[]>([]);
   const [rules, setRules] = createSignal<RuleUsage | null>(null);
   const [stats, setStats] = createSignal<LayoutStats | null>(null);
@@ -73,10 +72,8 @@ export default function AnalyzeView(props: Props) {
     }
   }
 
-  // The backend decides again which letters have a key on both hands, so the keys can change too.
   function setAnalysis(l: Layout) {
     setKeys(l.keys);
-    setChiral(l.chiral);
     setKeyUsage(l.key_usage);
     setRules(l.rules);
     setStats(l.stats);
@@ -141,7 +138,9 @@ export default function AnalyzeView(props: Props) {
   // Modified arrangements pass their keys/disabled positions so the lists
   // describe what's on screen, not the original saved layout.
   let ngramSeq = 0;
+  const fetched = createMemo(() => Math.max(50, count()));
   createEffect(() => {
+    const amount = fetched();
     const b = base();
     const tab = activeTab();
     const k = keys();
@@ -154,8 +153,8 @@ export default function AnalyzeView(props: Props) {
     const disabledArg = d.length > 0 ? d : undefined;
     const request =
       tab.kind === "bigram"
-        ? getBigrams(b.name, tab.id, 50, customKeys, disabledArg)
-        : getTrigrams(b.name, tab.id, 50, customKeys, disabledArg).then((entries) =>
+        ? getBigrams(b.name, tab.id, amount, customKeys, disabledArg)
+        : getTrigrams(b.name, tab.id, amount, customKeys, disabledArg).then((entries) =>
             entries.map((e) => ({ bigram: e.trigram, percent: e.percent })),
           );
     request
@@ -284,7 +283,6 @@ export default function AnalyzeView(props: Props) {
                 keys={keys()}
                 keyboard={b().keyboard}
                 shape={b().shape}
-                chiral={chiral()}
                 heatmap={keyUsage()}
                 highlight={highlightedKeys().length > 0 ? highlightedKeys() : undefined}
                 draggable={true}
@@ -339,11 +337,10 @@ export default function AnalyzeView(props: Props) {
                     class="bg-neutral-800 border border-neutral-600 text-sm px-2 py-1 w-16 text-right"
                     value={count()}
                     min={1}
-                    max={50}
                     onInput={(e) => {
                       // Leave an empty or partial field alone while typing; blur restores it.
                       const n = parseInt(e.currentTarget.value);
-                      if (n >= 1) setCount(Math.min(n, 50));
+                      if (n >= 1) setCount(n);
                     }}
                     onBlur={(e) => (e.currentTarget.value = String(count()))}
                   />

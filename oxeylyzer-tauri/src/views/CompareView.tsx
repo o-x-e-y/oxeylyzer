@@ -69,7 +69,6 @@ export default function CompareView() {
                   keys={l1.keys}
                   keyboard={l1.keyboard}
                   shape={l1.shape}
-                  chiral={l1.chiral}
                   heatmap={l1.key_usage}
                 />
                 <RuleList rules={l1.rules} />
@@ -80,7 +79,6 @@ export default function CompareView() {
                   keys={l2.keys}
                   keyboard={l2.keyboard}
                   shape={l2.shape}
-                  chiral={l2.chiral}
                   heatmap={l2.key_usage}
                 />
                 <RuleList rules={l2.rules} />

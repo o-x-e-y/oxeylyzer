@@ -126,6 +126,11 @@ export async function saveCustomLayout(
   return invoke("save_custom_layout", { baseName, keys, newName });
 }
 
+/** The results of the last generation with the current language and weights. */
+export async function analyzeGenerated(): Promise<Layout[]> {
+  return invoke("analyze_generated");
+}
+
 /** Saves a result of the last generation. Without a name, it gets the default one. */
 export async function saveGeneratedLayout(index: number, newName: string): Promise<Layout> {
   return invoke("save_generated_layout", { index, newName });

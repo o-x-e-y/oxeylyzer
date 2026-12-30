@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
 import { appStore, refreshStore } from "../store";
 import Dropdown from "../components/Dropdown";
@@ -16,10 +16,12 @@ export default function LanguageView() {
   const [langError, setLangError] = createSignal("");
   const [sourceDir, setSourceDir] = createSignal("");
   onMount(() => textDir().then(setSourceDir));
-  // Follow switches made from the Layouts view.
+  // Follow switches made from the Layouts view, but keep a mix that is being set up when something
+  // else is refreshed.
+  const current = createMemo(() => JSON.stringify(appStore.language.languages));
   createEffect(() => {
-    const { languages } = appStore.language;
-    if (languages.length > 0) setPending(languages.map(([name, share]) => [name, share]));
+    const languages: [string, number][] = JSON.parse(current());
+    if (languages.length > 0) setPending(languages);
   });
 
   const updatePending = (i: number, change: Partial<{ name: string; share: number }>) =>

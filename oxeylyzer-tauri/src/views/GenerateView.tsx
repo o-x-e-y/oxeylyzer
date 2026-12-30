@@ -1,11 +1,13 @@
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import KeyboardDisplay from "../components/KeyboardDisplay";
 import LayoutSearch from "../components/LayoutSearch";
 import RuleList from "../components/RuleList";
 import Dropdown from "../components/Dropdown";
-import { appStore } from "../store";
-import { startGenerate, saveGeneratedLayout, cancelGenerate } from "../api";
-import { typedChar, type Layout } from "../types";
+import FingerStats from "../components/FingerStats";
+import { AnalyzeStatColumns } from "../components/StatColumns";
+import { appStore, dataVersion } from "../store";
+import { analyzeGenerated, startGenerate, saveGeneratedLayout, cancelGenerate } from "../api";
+import type { Layout } from "../types";
 import { listen } from "@tauri-apps/api/event";
 
 type SaveState = { name: string; savedAs: string | null };
@@ -89,12 +91,15 @@ export default function GenerateView() {
   const searchesRules = () => wantsRules() && hasMagicKeys() && !hasDeadKeys();
   const searchesSwaps = () => wantsSwaps() && !hasDeadKeys();
   const usesAlgorithm = () =>
-    !searchesRules() && !searchesSwaps() && (baseLayout()?.chiral.length ?? 0) === 0;
+    !searchesRules() && !searchesSwaps() && (baseLayout()?.rules.chiral.length ?? 0) === 0;
 
   const [countStr, setCountStr] = createSignal<string | null>(null);
   const defaultCount = () =>
     searchesRules() || searchesSwaps() ? DEFAULT_COUNT_WITH_SEARCH : DEFAULT_COUNT;
-  const count = () => Math.max(1, parseInt(countStr() ?? "") || defaultCount());
+  const count = () => {
+    const n = parseInt(countStr() ?? "");
+    return isNaN(n) ? defaultCount() : Math.max(1, n);
+  };
   const [visibleCount, setVisibleCount] = createSignal(10);
   const [pinnedChars, setPinnedChars] = createSignal<Set<string>>(new Set());
   const [algorithm, setAlgorithm] = createSignal("ils");
@@ -117,6 +122,28 @@ export default function GenerateView() {
   // Whether the shown results have rules of their own.
   const [foundRules, setFoundRules] = createSignal(false);
   const [saveStates, setSaveStates] = createSignal<SaveState[]>([]);
+  const [expanded, setExpanded] = createSignal<number | null>(null);
+  // The stats of the results are for the language and weights at this version of the data.
+  let resultsVersion = 0;
+
+  /** Results keep their order, since that's how they are saved. */
+  async function updateResults() {
+    const version = dataVersion();
+    if (running() || results().length === 0 || version === resultsVersion) return;
+    resultsVersion = version;
+    try {
+      const updated = await analyzeGenerated();
+      if (running() || version !== dataVersion()) return;
+      setError("");
+      // Unchanged ones stay the same objects, so typing a name isn't interrupted
+      setResults((prev) =>
+        updated.map((l, i) => (l.stats.score === prev[i]?.stats.score ? prev[i] : l)),
+      );
+    } catch (e) {
+      setError(`These results still have the stats from before the last change: ${e}`);
+    }
+  }
+  createEffect(on(dataVersion, updateResults, { defer: true }));
   const [error, setError] = createSignal("");
 
   onMount(() => {
@@ -133,6 +160,9 @@ export default function GenerateView() {
         setRunning(false);
         setCancelling(false);
         setProgress(null);
+        setExpanded(null);
+        // The language can have changed while it was running
+        updateResults();
       }),
     ];
     onCleanup(() => unlisteners.forEach((u) => u.then((unlisten) => unlisten())));
@@ -146,6 +176,7 @@ export default function GenerateView() {
     setProgress({ done: 0, total: count() });
     setError("");
     setFoundRules(searchesRules() || searchesSwaps());
+    resultsVersion = dataVersion();
 
     try {
       await startGenerate({
@@ -209,8 +240,8 @@ export default function GenerateView() {
             class="bg-neutral-800 border border-neutral-600 text-neutral-100 font-mono text-sm px-2 py-1 w-28"
             value={countStr() ?? defaultCount()}
             min={1}
-            max={10000}
             onInput={(e) => setCountStr(e.currentTarget.value || null)}
+            onBlur={(e) => (e.currentTarget.value = String(count()))}
           />
         </div>
 
@@ -269,11 +300,10 @@ export default function GenerateView() {
                     keys={bl().keys}
                     keyboard={bl().keyboard}
                     shape={bl().shape}
-                    chiral={bl().chiral}
                     heatmap={bl().key_usage}
                     interactive={true}
                     pinned={pinnedChars()}
-                    onKeyClick={(ch) => togglePin(typedChar(ch, bl().chiral))}
+                    onKeyClick={(ch) => togglePin(ch)}
                   />
                 </div>
               )}
@@ -366,6 +396,12 @@ export default function GenerateView() {
                     <span class="text-neutral-500 text-xs">
                       sfb: {layout.stats.sfb.toFixed(3)}%
                     </span>
+                    <button
+                      class="ml-auto border border-neutral-600 text-xs font-mono px-2 py-0.5 hover:bg-neutral-700"
+                      onClick={() => setExpanded((prev) => (prev === i() ? null : i()))}
+                    >
+                      {expanded() === i() ? "▲ hide" : "▼ stats"}
+                    </button>
                   </div>
 
                   <div class="pl-8 w-96">
@@ -373,13 +409,19 @@ export default function GenerateView() {
                       keys={layout.keys}
                       keyboard={layout.keyboard}
                       shape={layout.shape}
-                      chiral={layout.chiral}
                       heatmap={layout.key_usage}
                     />
                   </div>
-                  <Show when={foundRules()}>
+                  <Show when={foundRules() || expanded() === i()}>
                     <div class="pl-8">
                       <RuleList rules={layout.rules} />
+                    </div>
+                  </Show>
+
+                  <Show when={expanded() === i()}>
+                    <div class="pl-8 flex flex-col gap-4">
+                      <AnalyzeStatColumns stats={layout.stats} />
+                      <FingerStats stats={layout.stats} />
                     </div>
                   </Show>
 

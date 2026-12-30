@@ -69,10 +69,9 @@ pub struct LayoutStatsDto {
 #[derive(Serialize, Clone)]
 pub struct LayoutDto {
     pub name: String,
-    /// One character per key. The right key of a chiral letter has a character of its own.
+    /// What each key types. Letters with a key on both hands are in here twice, since which one is the
+    /// right key can change with every swap.
     pub keys: String,
-    /// What the right keys of chiral letters type, in order.
-    pub chiral: Vec<char>,
     /// How often each key is pressed, in %.
     pub key_usage: Vec<f64>,
     pub rules: RuleUsage,
@@ -90,6 +89,8 @@ pub struct LayoutDto {
 pub struct SkippedDto {
     pub name: String,
     pub error: String,
+    /// Whether it's a layout that is loaded but can't be analyzed, which can still be deleted.
+    pub is_loaded: bool,
 }
 
 #[derive(Serialize)]
@@ -352,8 +353,7 @@ fn layout_to_dto(
 
     Ok(LayoutDto {
         name: layout.name.clone(),
-        keys: layout.keys.iter().collect(),
-        chiral: layout.chiral.to_vec(),
+        keys: typed_keys(layout),
         key_usage,
         rules: RuleUsage::new(&engine, &fl).map_err(|e| e.to_string())?,
         board: board_name(layout),
@@ -417,6 +417,7 @@ fn load_all_layouts(
             Err(e) => errors.push(SkippedDto {
                 name: path.display().to_string(),
                 error: e.to_string(),
+                is_loaded: false,
             }),
         }
     }
@@ -499,6 +500,11 @@ fn write_layout(
         },
     );
     Ok(layout)
+}
+
+fn typed_keys(layout: &Layout) -> String {
+    let keys = layout.keys.iter();
+    keys.map(|&key| typed_char(key, &layout.chiral)).collect()
 }
 
 /// The layout with other keys in the same places, written like the keys in [`LayoutDto`].
@@ -593,7 +599,9 @@ fn load_with(
             let corpus = dirs.data_dir().join(&config.corpus);
             let data = Data::load(&corpus)
                 .map_err(|e| format!("Failed to load corpus '{}': {e}", corpus.display()))?;
-            let languages = vec![(data.name.clone(), 1.0)];
+            // Data can have another name than its file, and switching to it uses the file name
+            let name = corpus.file_stem().unwrap_or_default().to_string_lossy();
+            let languages = vec![(name.into_owned(), 1.0)];
             (data, languages)
         }
     };
@@ -764,6 +772,7 @@ fn layout_list(state: &AppState) -> LayoutListDto {
                 Err(error) => Either::Right(SkippedDto {
                     name: layout.name.clone(),
                     error,
+                    is_loaded: true,
                 }),
             });
     layouts.sort_by(|a, b| {
@@ -1211,7 +1220,11 @@ fn load_all_languages(
         on_start(&name);
         match make_language_data(state, &name, &path, raw) {
             Ok(()) => result.loaded.push(name),
-            Err(error) => result.failed.push(SkippedDto { name, error }),
+            Err(error) => result.failed.push(SkippedDto {
+                name,
+                error,
+                is_loaded: false,
+            }),
         }
     }
     Ok(result)
@@ -1246,7 +1259,8 @@ fn run_generation(
         run.max_rules,
         run.max_swaps,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .with_cancel_flag(run.cancel.clone());
     let pool = ThreadPoolBuilder::new()
         .num_threads(run.max_cores)
         .build()
@@ -1257,7 +1271,7 @@ fn run_generation(
         // batches — this is what makes cancellation actually stop the work
         // instead of merely discarding its results.
         let batch = rayon::current_num_threads();
-        let mut results = Vec::with_capacity(run.count);
+        let mut results = Vec::new();
         let mut last_emit = std::time::Instant::now();
 
         while results.len() < run.count && !run.cancel.load(Ordering::Relaxed) {
@@ -1279,8 +1293,21 @@ fn run_generation(
 }
 
 /// Keeps generated layouts so they can be saved, and names each one the way it's saved by default.
-fn show_generated(state: &AppState, layouts: Vec<Layout>) -> Result<Vec<LayoutDto>, String> {
-    let engine = state.engine.lock().unwrap().clone();
+fn show_generated(
+    state: &AppState,
+    engine: &Arc<Oxeylyzer>,
+    layouts: Vec<Layout>,
+) -> Result<Vec<LayoutDto>, String> {
+    let dtos = generated_dtos(state, engine, &layouts)?;
+    *state.generated.lock().unwrap() = layouts;
+    Ok(dtos)
+}
+
+fn generated_dtos(
+    state: &AppState,
+    engine: &Arc<Oxeylyzer>,
+    layouts: &[Layout],
+) -> Result<Vec<LayoutDto>, String> {
     let named = {
         let loaded = state.layouts.lock().unwrap();
         let language = layout_language(state);
@@ -1295,12 +1322,18 @@ fn show_generated(state: &AppState, layouts: Vec<Layout>) -> Result<Vec<LayoutDt
             })
             .collect::<Result<Vec<_>, String>>()?
     };
-    let dtos = named
+    named
         .par_iter()
-        .map(|layout| layout_to_dto(&engine, layout, &[]))
-        .collect::<Result<_, _>>()?;
-    *state.generated.lock().unwrap() = layouts;
-    Ok(dtos)
+        .map(|layout| layout_to_dto(engine, layout, &[]))
+        .collect()
+}
+
+/// The last results with the current language and weights.
+#[tauri::command(async)]
+fn analyze_generated(state: tauri::State<'_, AppState>) -> Result<Vec<LayoutDto>, String> {
+    let engine = state.engine.lock().unwrap().clone();
+    let layouts = state.generated.lock().unwrap().clone();
+    generated_dtos(&state, &engine, &layouts)
 }
 
 /// Generates layouts from a base layout. With `max_rules` or `max_swaps` it searches for magic rules
@@ -1355,7 +1388,9 @@ async fn start_generate(
                     serde_json::json!({ "done": done, "total": run.count }),
                 );
             })?;
-            let layouts = show_generated(&app_handle.state::<AppState>(), layouts)?;
+            // The language can have changed since the start
+            let state = app_handle.state::<AppState>();
+            let layouts = show_generated(&state, &run.engine, layouts)?;
             Ok::<_, String>((layouts, cancelled))
         })) {
             Ok(Ok((results, cancelled))) => {
@@ -1842,6 +1877,7 @@ pub fn run() {
             delete_layout,
             save_custom_layout,
             save_generated_layout,
+            analyze_generated,
             get_session,
             set_session,
             get_config,
@@ -1924,7 +1960,8 @@ mod tests {
         }
     }
 
-    /// Set `OXEYLYZER_PARITY_DATA` to a data folder to compare all layouts in it.
+    /// Set `OXEYLYZER_PARITY_DATA` to a copy of a data folder to compare all layouts in it. This
+    /// writes a config to it.
     #[test]
     fn everything_is_the_same_as_in_the_repl() {
         use oxeylyzer_repl::repl::{Repl, ReplResponse, Result as ReplResult};
@@ -1977,7 +2014,8 @@ mod tests {
             let trigrams = &stats.trigram_stats;
 
             assert_eq!(dto.rules, RuleUsage::new(&analyzer, &layout).unwrap());
-            assert_eq!(dto.chiral, layout.chiral.to_vec());
+            let letters = dto.rules.chiral.iter().map(|c| c.letter);
+            assert_eq!(letters.collect::<Vec<_>>(), layout.chiral.to_vec());
             assert_eq!(dto.stats.off_home, stats.off_home, "{name}");
             assert_eq!(dto.stats.bottom_row, stats.bottom_row, "{name}");
             assert_eq!(
@@ -2033,7 +2071,12 @@ mod tests {
                 // Empty keys are only left out here
                 let in_repl = printed(command(&repl, name, Some(10)));
                 let in_repl = in_repl.lines().skip(1).map(str::to_string);
-                let in_repl = in_repl.filter(|line| !line.contains(REPLACEMENT_CHAR));
+                let (empty, in_repl) =
+                    in_repl.partition::<Vec<_>, _>(|line| line.contains(REPLACEMENT_CHAR));
+                match empty.is_empty() {
+                    true => assert_eq!(entries.len(), in_repl.len(), "{category} of {name}"),
+                    false => assert!(entries.len() >= in_repl.len(), "{category} of {name}"),
+                }
                 for (entry, in_repl) in entries.zip(in_repl) {
                     assert_eq!(entry, in_repl, "{category} of {name}");
                 }
@@ -2093,7 +2136,7 @@ mod tests {
                 ..run_for(&state, &base.name, Algorithm::default(), 6)
             };
             let (results, _) = run_generation(&run, &|_| {}).unwrap();
-            let results = show_generated(&state, results).unwrap();
+            let results = show_generated(&state, &run.engine, results).unwrap();
             let generated = state.generated.lock().unwrap().clone();
 
             assert!(results.is_sorted_by(|a, b| a.stats.score >= b.stats.score));
@@ -2118,7 +2161,7 @@ mod tests {
         };
         let (results, _) = run_generation(&run, &|_| {}).unwrap();
         let found = results[0].clone();
-        let shown = show_generated(&state, results).unwrap();
+        let shown = show_generated(&state, &run.engine, results).unwrap();
         assert!(shown[0].name.ends_with("1-ma"), "{}", shown[0].name);
         assert!(shown[0].rules.magic[0].rules.len() <= 3);
 
@@ -2165,7 +2208,7 @@ mod tests {
         let without_left = layout_to_dto(&engine, &neon, &[left]).unwrap();
         assert_eq!(without_left.key_usage[left], 0.0);
         // The keys on screen don't change, but the other one is used for everything now
-        assert_eq!(without_left.keys, neon.keys.iter().collect::<String>());
+        assert_eq!(without_left.keys, typed_keys(&neon));
         assert!(without_left.rules.chiral.iter().all(|c| c.letter != letter));
 
         let other_hand = (0..neon.keys.len()).find(|&i| {
@@ -2177,6 +2220,93 @@ mod tests {
         let moved = with_keys(&neon, &keys.iter().collect::<String>()).unwrap();
         assert!(!moved.chiral.contains(&letter));
         assert_eq!(moved.keys.iter().filter(|c| **c == letter).count(), 2);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Which letters are chiral changes with these swaps, and with it what stands for the right keys.
+    #[test]
+    fn swapping_keys_again_never_changes_a_letter() {
+        let (state, root) = state_with_rules("swapped-again");
+        let layout = r#"{
+            "name": "repeated", "board": "ortho", "fingering": "traditional",
+            "layers": { "main": [
+                "a b c d e  a b c d f", "g h i j k  l m n o p", "q r s t u  v w x y z"
+            ] }
+        }"#;
+        let path = state.dirs.layouts_dir().join("english/repeated.dof");
+        std::fs::write(path, layout).unwrap();
+        reload_layouts(&state);
+        let engine = state.engine.lock().unwrap().clone();
+        let layout = get_layout(&state, "repeated").unwrap();
+        assert_eq!(layout.chiral[..], ['a', 'b', 'c', 'd']);
+
+        let mut expected = typed_keys(&layout).chars().collect::<Vec<_>>();
+        let mut on_screen = typed_keys(&layout);
+        for (a, b) in [(0, 9), (5, 11), (1, 17), (2, 3), (6, 24), (0, 9), (8, 19)] {
+            expected.swap(a, b);
+            let mut keys = on_screen.chars().collect::<Vec<_>>();
+            keys.swap(a, b);
+            let keys = keys.into_iter().collect::<String>();
+            let swapped = with_keys(&layout, &keys).unwrap();
+            on_screen = layout_to_dto(&engine, &swapped, &[]).unwrap().keys;
+            assert_eq!(on_screen, expected.iter().collect::<String>());
+        }
+        let saved = with_keys(&layout, &on_screen).unwrap();
+        let saved = save_new_layout(&state, &saved, "").unwrap();
+        assert_eq!(saved.keys, on_screen);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_search_for_rules_does_not_wait_for_all_rounds() {
+        let (state, root) = state_with_rules("cancel-rules");
+        let run = GenerateRun {
+            max_rules: Some(10),
+            max_swaps: Some(8),
+            ..run_for(&state, "opal", Algorithm::default(), 1_000_000_000)
+        };
+        run.cancel.store(true, Ordering::Relaxed);
+        let engine = run.engine.clone();
+        let (analyzer, base) = prepare(&engine, &run.base, &[]).unwrap();
+        let time = |cancelled: bool| {
+            let search = Search::new(
+                &engine,
+                &analyzer,
+                &base,
+                run.algorithm,
+                run.max_rules,
+                run.max_swaps,
+            );
+            let search = search
+                .unwrap()
+                .with_cancel_flag(Arc::new(AtomicBool::new(cancelled)));
+            let start = std::time::Instant::now();
+            search.generate_n(1, &base, &[]).for_each(|layout| {
+                layout.unwrap();
+            });
+            start.elapsed()
+        };
+        assert!(time(true) * 2 < time(false));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn results_survive_a_change_of_language() {
+        let (state, root) = state_with_rules("changed-language");
+        let run = run_for(&state, "opal", Algorithm::default(), 2);
+        let (results, _) = run_generation(&run, &|_| {}).unwrap();
+        let mut data = Data::from("the tea he ate there");
+        data.context_ngrams = None;
+        let old_data = Arc::new(Oxeylyzer::new(data, Config::with_defaults()));
+        *state.engine.lock().unwrap() = old_data.clone();
+
+        let shown = show_generated(&state, &run.engine, results.clone()).unwrap();
+        assert_eq!(shown.len(), results.len());
+        assert_eq!(state.generated.lock().unwrap().len(), results.len());
+        assert!(generated_dtos(&state, &old_data, &results).is_err());
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2197,7 +2327,9 @@ mod tests {
         names.sort();
         assert_eq!(names, ["gust", "neon"]);
         assert_eq!(list.skipped.len(), 4, "{:?}", list.skipped);
-        assert!(list.skipped.iter().any(|s| s.name.ends_with("bad.dof")));
+        let bad = list.skipped.iter().find(|s| s.name.ends_with("bad.dof"));
+        assert!(!bad.unwrap().is_loaded);
+        assert_eq!(list.skipped.iter().filter(|s| s.is_loaded).count(), 3);
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2380,7 +2512,8 @@ mod tests {
         )
         .unwrap();
         let state = state_for(dirs);
-        assert_eq!(layout_language(&state), "shai");
+        assert_eq!(layout_language(&state), "english");
+        assert!(state.layouts.lock().unwrap().contains_key("gust"));
 
         let config = state.config.lock().unwrap().clone();
         apply_config(&state, config).unwrap();

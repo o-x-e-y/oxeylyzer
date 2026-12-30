@@ -7,7 +7,7 @@ import {
   useDragDropContext,
   type DragEvent,
 } from "@thisbeyond/solid-dnd";
-import { typedChar, type PhysKey } from "../types";
+import type { PhysKey } from "../types";
 import { heatStyleFor } from "../heat";
 
 /* eslint-disable no-unused-vars */
@@ -28,8 +28,6 @@ type Props = {
   keys: string | string[];
   keyboard: PhysKey[];
   shape: number[];
-  /** What the right keys of letters with a key on both hands type */
-  chiral?: string[];
   class?: string;
   highlight?: string[];
   /** How often each key is pressed in %, by position or by character */
@@ -200,10 +198,7 @@ export default function KeyboardDisplay(props: Props) {
     return { kw, ym, heightCss: dy * kw, fontSizeCqw: kw / 2.25, minX, minY, json: JSON.stringify(kb) };
   }, undefined, { equals: (a, b) => a?.json === b?.json });
 
-  const chars = () =>
-    (typeof props.keys === "string" ? Array.from(props.keys) : props.keys).map((key) =>
-      typedChar(key, props.chiral),
-    );
+  const chars = () => (typeof props.keys === "string" ? Array.from(props.keys) : props.keys);
 
   const isHighlighted = (key: string) => props.highlight?.includes(key) ?? false;
   const isPinned = (key: string) => props.pinned?.has(key) ?? false;
