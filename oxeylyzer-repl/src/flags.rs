@@ -15,7 +15,8 @@ xflags::xflags! {
         /// swap sturdy ab -> swaps ab
         /// swap sturdy abc -> swaps a -> b -> c
         /// swap sturdy ab abc -> swaps a -> b and then a -> b -> c
-        /// `*` is the magic key. For a letter on both hands, uppercase is the one on the right.
+        /// `*` is the magic key, or the dead key if there is no magic key. For a letter on both hands,
+        /// uppercase is the one on the right.
         cmd swap {
             required name: String
             repeated swaps: String
@@ -30,7 +31,7 @@ xflags::xflags! {
             optional name: String
             optional count: usize
             /// Sets pinned characters on the layout to optimize, `-p abc` pins `abc`. `*` pins the
-            /// magic key.
+            /// magic and dead keys.
             optional -p, --pins pins: String
             /// Also search for the best rules for the magic key. Without this, generated layouts
             /// keep the magic rules of the base layout.

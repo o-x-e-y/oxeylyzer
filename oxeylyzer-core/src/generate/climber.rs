@@ -53,7 +53,8 @@ impl Position {
 impl<'a> Climber<'a> {
     pub fn new(analyzer: &'a Oxeylyzer, layout: FastLayout) -> (Self, Position) {
         let (table, position) = match SwapTable::new(analyzer, &layout) {
-            Some((table, arrangement)) => {
+            Some((table, mut arrangement)) => {
+                arrangement.score += analyzer.extra_presses_score;
                 let scratch = table.scratch();
                 (Some((table, scratch)), Position::Table(arrangement))
             }
@@ -181,6 +182,7 @@ impl<'a> Climber<'a> {
 
         if let (Position::Table(arrangement), Some((table, _))) = (position, &self.table) {
             table.update_score(arrangement);
+            arrangement.score += self.analyzer.extra_presses_score;
         }
     }
 
@@ -193,5 +195,25 @@ impl<'a> Climber<'a> {
             (Position::Cached(layout, _), _) => *layout,
             (Position::Table(_), None) => unreachable!("made together with a table"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generate::test_util::{analyzer, qwerty};
+
+    #[test]
+    fn extra_presses_always_count() {
+        let mut analyzer = analyzer().clone();
+        analyzer.extra_presses_score = -123_456_789;
+        let (climber, mut position) = Climber::new(&analyzer, qwerty().clone());
+        assert!(matches!(position, Position::Table(_)));
+        let score = |layout: &FastLayout| analyzer.initialize_cache(layout).total_score();
+        assert_eq!(position.score(), score(qwerty()));
+
+        climber.perturb(&mut position, 1, || PosPair(0, 15));
+        let perturbed = position.score();
+        assert_eq!(perturbed, score(&climber.into_layout(position)));
     }
 }

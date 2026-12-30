@@ -265,6 +265,14 @@ impl ContextCounts {
         })
     }
 
+    /// How often a character is in the corpus.
+    pub fn char(&self, c: char) -> i64 {
+        match self.mapping.get_u(c) {
+            0 => 0,
+            u => self.chars[u as usize],
+        }
+    }
+
     pub fn char_total(&self) -> i64 {
         self.chars.iter().sum()
     }

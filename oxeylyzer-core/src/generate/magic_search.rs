@@ -125,6 +125,12 @@ impl MagicSearch {
         max_rules: Option<usize>,
         max_swaps: Option<usize>,
     ) -> Result<Self> {
+        if !layout.dead.is_empty() {
+            return Err(OxeylyzerError::UnsupportedWithDeadKeys(
+                "a search for magic rules or adaptive swaps",
+            ));
+        }
+
         let without_rules = layout
             .magic
             .iter()

@@ -12,6 +12,7 @@ use oxeylyzer_core::data::{Data, mix::MAX_SHARE};
 use oxeylyzer_core::{OxeylyzerError, OxeylyzerResultExt};
 use oxeylyzer_core::{
     chiral::typed_char,
+    dead::DEAD_CHARS,
     fast_layout::*,
     generate::{Oxeylyzer, ils::IteratedLocalSearch, magic_search::MagicSearch},
     layout::{Layout, PosPair},
@@ -319,7 +320,7 @@ impl Repl {
         self.temp_command_layouts.clear();
     }
 
-    /// The analyzer for this layout's magic rules.
+    /// The analyzer for this layout's rules.
     fn analyzer_for(&self, layout: &Layout) -> Result<Arc<Oxeylyzer>> {
         match layout.has_rules() {
             false => Ok(self.layout_gen.clone()),
@@ -428,9 +429,10 @@ impl Repl {
             .enumerate()
             .filter_map(|(i, k)| {
                 let is_magic = MAGIC_CHARS[..layout.magic.len()].contains(&k);
+                let is_dead = layout.dead.chars().contains(&k);
 
                 let k = typed_char(k, &layout.chiral);
-                (m.contains(&k) || is_magic && m.contains(&'*')).then_some(i)
+                (m.contains(&k) || (is_magic || is_dead) && m.contains(&'*')).then_some(i)
             })
             .collect()
     }
@@ -497,6 +499,9 @@ impl Repl {
             let ils = IteratedLocalSearch::tuned(&analyzer);
             // Repeated keys can end up on different hands, which makes them chiral
             let has_repeated_key = !layout.keys.iter().filter(|key| **key != 0).all_unique();
+            if has_repeated_key && !layout.dead.is_empty() {
+                return Err(OxeylyzerError::UnsupportedWithDeadKeys("repeated keys").into());
+            }
             let same_analyzer = |l: &FastLayout| match has_repeated_key {
                 true => prepare(l),
                 false => Ok((analyzer.clone(), l.clone())),
@@ -524,12 +529,13 @@ impl Repl {
     }
 
     /// The first four keys of the home row and a number, then `-` and which of `m`agic,
-    /// `a`daptive and `c`hiral keys the layout has, if any.
+    /// `a`daptive, `c`hiral and `d`ead keys the layout has, if any.
     fn placeholder_name(&self, layout: &FastLayout) -> Result<String> {
         let features = [
             ('m', !layout.magic.is_empty()),
             ('a', !layout.adaptive.is_empty()),
             ('c', !layout.chiral.is_empty()),
+            ('d', !layout.dead.is_empty()),
         ];
         let features = features.iter().filter(|(_, used)| *used).map(|(c, _)| c);
         let mut suffix = features.collect::<String>();
@@ -550,6 +556,7 @@ impl Repl {
                 .collect::<String>()
                 .replace('*', "-")
                 .replace(MAGIC_CHARS, "-")
+                .replace(DEAD_CHARS, "-")
                 + &suffix;
 
             if !self.saved.contains_key(&new_name) {
@@ -668,11 +675,15 @@ impl Repl {
         let (_, mut layout) = self.layout(name)?;
         let position = |layout: &FastLayout, c: char| {
             let mut keys = layout.keys.iter().map(|u| layout.mapping.get_c(*u));
+            let first_special = match layout.magic.is_empty() {
+                true => DEAD_CHARS[0],
+                false => MAGIC_CHARS[0],
+            };
             keys.position(|k| {
                 // The right one of two keys for the same letter is written in uppercase
                 let is_right = typed_char(k, &layout.chiral) != k;
                 k == c
-                    || (c == '*' && k == MAGIC_CHARS[0])
+                    || (c == '*' && k == first_special)
                     || (is_right && c.to_lowercase().eq([typed_char(k, &layout.chiral)]))
             })
         };
@@ -935,7 +946,7 @@ impl Repl {
         println!("Saved {} as {name}", describe_languages(&languages));
         if !mix.missing_context.is_empty() {
             println!(
-                "It can't be used for magic, adaptive and chiral keys, because these languages have \
+                "It can't be used for magic, adaptive, chiral and dead keys, because these languages have \
                 no data for them: {}",
                 mix.missing_context.join(", ")
             );
@@ -1715,6 +1726,95 @@ mod tests {
         all.chiral = neon.chiral.clone();
         assert_eq!(repl.placeholder_name(&all).unwrap(), "nstd1-mac");
         assert_eq!(REPL.placeholder_name(&QWERTY).unwrap(), "asdf1");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn layouts_with_dead_keys_can_be_analyzed_generated_and_saved() {
+        let root = std::env::temp_dir().join(format!("oxeylyzer-dead-{}", std::process::id()));
+        let layouts = root.join("static/layouts/dead");
+        std::fs::create_dir_all(&layouts).unwrap();
+        let dof = r#"{
+            "name": "dead", "board": "ortho", "fingering": "traditional",
+            "layers": { "main": [
+                "q w e r t  y u i o p",
+                "a s d f g  h j k l &acc",
+                "z x c v b  n m , . '"
+            ] },
+            "dead": { "acc": { "e": "è", "a": "à", "n": "&acute" }, "acute": { "e": "é" } }
+        }"#;
+        std::fs::write(layouts.join("dead.dof"), dof).unwrap();
+        let repeated = dof.replace("\"dead\", \"board", "\"repeated\", \"board");
+        let repeated = repeated.replace("q w e r t", "q w e r a");
+        std::fs::write(layouts.join("repeated.dof"), repeated).unwrap();
+
+        let text = "è più là perché così la città è bella"
+            .replace(' ', "␣")
+            .repeat(20);
+        let data = Data {
+            name: "dead".to_string(),
+            ..text.as_str().into()
+        };
+        data.save(root.join("static/language_data")).unwrap();
+        let config = Config {
+            corpus: "static/language_data/dead.json".into(),
+            layouts: vec!["static/layouts/dead/*.dof".into()],
+            ..Default::default()
+        };
+        std::fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+        let mut repl = Repl::new(OxeylyzerDirs::with_override(root.clone())).unwrap();
+
+        let ReplResponse::SingleLayout { printable, .. } = repl.analyze("dead").unwrap() else {
+            panic!("analyze returns a layout")
+        };
+        let (_, dead) = repl.layout("dead").unwrap();
+        for shown in [
+            "Dead key ▲ (acc): 13.514%",
+            "e -> è 5.405%",
+            "a -> à 5.405%",
+            "n e -> é 2.703%",
+            "Can't be typed: 5.405%",
+            "ì 2.703%   ù 2.703%",
+        ] {
+            assert!(printable.contains(shown), "{shown} is not in {printable}");
+        }
+        repl.compare("dead", "dead").unwrap();
+        repl.rank().unwrap();
+
+        assert_eq!(repl.pin_positions(&dead, "*a".into()), [10, 19]);
+        assert_eq!(repl.pin_positions(&dead, "▲".into()), [19]);
+        let ReplResponse::SingleLayout { layout, .. } = repl.swap("dead", &["p*".into()]).unwrap()
+        else {
+            panic!("swap returns a layout")
+        };
+        assert_eq!(layout.keys[9], '▲');
+
+        repl.generate(Some("dead"), Some(2), Some("*".into()), None, None)
+            .unwrap();
+        repl.save("0", None).unwrap();
+        let name = repl
+            .saved
+            .keys()
+            .find(|name| name.ends_with("1-d"))
+            .unwrap();
+        let saved = Repl::new(repl.dirs.clone()).unwrap();
+        let (_, saved) = saved.layout(name).unwrap();
+        assert_eq!(saved.dead, dead.dead);
+        assert_eq!(saved.mapping.get_c(saved.keys[19]), '▲');
+
+        for (max_rules, max_swaps) in [(None, Some(2)), (None, None)] {
+            let name = match max_swaps {
+                Some(_) => "dead",
+                None => "repeated",
+            };
+            let error = repl.generate(Some(name), Some(1), None, max_rules, max_swaps);
+            let error = error.unwrap_err().to_string();
+            assert!(
+                error.contains("Dead keys can't be used together with"),
+                "{error}"
+            );
+        }
 
         std::fs::remove_dir_all(root).unwrap();
     }

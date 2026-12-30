@@ -2525,9 +2525,9 @@ checksum = "b5b646652bf6661599e1da8901b3b9522896f01e736bad5f723fe7a3a27f899d"
 
 [[package]]
 name = "libdof"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "984b0519e6fa75d61fc026505be3a845bd8f6672315bb3a7020713c557311cd5"
+checksum = "be591de6309a23137c3cc4df072514ebf496a2bafd59d3a609b1590bf87b0900"
 dependencies = [
  "serde",
  "serde_with",

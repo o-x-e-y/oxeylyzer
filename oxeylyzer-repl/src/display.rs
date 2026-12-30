@@ -17,6 +17,9 @@ use oxeylyzer_core::{analyzer_data::AnalyzerData, generate::Oxeylyzer};
 use ansi_rgb::{Colorable, rgb};
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressStyle};
 
+/// The most characters to show that a layout can't type.
+const MAX_UNTYPABLE: usize = 8;
+
 /// Shows `shown`, colored by how often `key` is pressed.
 fn heatmap_heat(key: char, shown: char, data: &AnalyzerData) -> String {
     let complement = 215.0 - (data.get_char(key) as f64 / data.char_total as f64) * 1720.0;
@@ -30,10 +33,10 @@ pub fn heatmap_string(layout: &FastLayout, data: &AnalyzerData) -> String {
     layout.formatted_with(|key| heatmap_heat(key, typed_char(key, &layout.chiral), data))
 }
 
-/// Shows the rules of each magic key and the adaptive swaps, and how much they are used. Empty for
-/// layouts that have neither.
+/// Shows the rules of each magic and dead key and the adaptive swaps with how much they are used, and
+/// what the layout can't type.
 pub fn rules_string(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<String> {
-    let mut buf = magic_string(analyzer)?;
+    let mut buf = magic_string(analyzer)? + &dead_string(analyzer)?;
 
     if !analyzer.adaptive().is_empty() {
         writeln!(&mut buf, "Adaptive swaps:")?;
@@ -76,6 +79,53 @@ pub fn rules_string(analyzer: &Oxeylyzer, layout: &FastLayout) -> Result<String>
                 Hand::Right => "right",
             }
         )?;
+    }
+
+    let untypable = analyzer.untypable(layout);
+    if !untypable.is_empty() {
+        let total = untypable.iter().map(|(_, usage)| usage).sum::<f64>();
+        let shown = untypable.iter().take(MAX_UNTYPABLE);
+        let shown = shown.map(|(c, usage)| format!("{c} {:.3}%", usage * 100.0));
+        let more = match untypable.len().saturating_sub(MAX_UNTYPABLE) {
+            0 => String::new(),
+            more => format!("   and {more} more"),
+        };
+        writeln!(
+            &mut buf,
+            "Can't be typed: {:.3}% of all characters\n  {}{more}",
+            total * 100.0,
+            shown.collect::<Vec<_>>().join("   ")
+        )?;
+    }
+
+    Ok(buf)
+}
+
+/// Shows what is typed with each dead key and how much, most used first.
+fn dead_string(analyzer: &Oxeylyzer) -> Result<String> {
+    let mut buf = String::new();
+    let dead = analyzer.dead();
+
+    for (i, (label, &dead_char)) in dead.labels.iter().zip(dead.chars()).enumerate() {
+        let sequences = dead.sequences.iter();
+        let rules = sequences
+            .filter(|(_, keys)| keys[0] == dead_char)
+            .map(|(&output, keys)| {
+                let usage = analyzer.typed_with_dead_key(output)? * 100.0;
+                Ok((keys[1..].iter().join(" "), output, usage))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        writeln!(
+            &mut buf,
+            "Dead key {dead_char} ({label}): {:.3}% of all characters",
+            analyzer.dead_usage(i) * 100.0
+        )?;
+        let rules = rules.into_iter().sorted_by(|a, b| b.2.total_cmp(&a.2));
+        for row in &rules.chunks(5) {
+            let row = row.map(|(keys, output, usage)| format!("{keys} -> {output} {usage:.3}%"));
+            writeln!(&mut buf, "  {}", row.collect::<Vec<_>>().join("   "))?;
+        }
     }
 
     Ok(buf)
