@@ -68,7 +68,9 @@ The existing file was made with 16.
 - `data-files` only has the new tables for akl, bokmal, italian, monkeyracer and shai, which is why new
   installs start with shai. Other languages need `load` for magic layouts, with the text of the corpus.
   Existing installs keep the files they have, because data is only downloaded once.
-- PR #43 (rounding) isn't included. Magic tables are always exact, normal ones can be one too low.
+- The references don't have the rounding fix of #43, so some of their normal counts are one too low.
+  Scores of normal layouts are up to 0.001% different because of that, so the normal checks of
+  `verify-magic.sh` need a reference that has the fix. Magic tables were always exact.
 
 ## Rule search
 
