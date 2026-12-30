@@ -57,6 +57,7 @@ The REPL supports the following main commands:
 - **compare** — Compare two layouts and see how their stats differ.
 - **rank** — Rank all loaded layouts by a specific metric.
 - **generate** (alias **improve**) — Generate new layouts. `generate semimak 1000` uses the keys, board and fingering of `semimak` as the base; its arrangement is shuffled first, so you get fresh layouts rather than tweaks of it. Without a name (`generate 1000`), the best-ranked loaded layout is the base. Run with `1000` iterations usually, though `500` gives pretty good results too.
+- **language** — Switch to another language, or to a mix: `language italian:70 english:30` counts 70% of the typed characters as Italian and 30% as English. The numbers don't have to add up to 100. Add `--save <name>` to keep the mix as a language of its own. See [docs/mix-languages.md](docs/mix-languages.md).
 - **load** — Load a language corpus. Use `--raw` to load without any corpus rules applied.
 - **config** — Edit analyzer weights from within the REPL.
 - **save** / **remove** — Save or remove a layout.
@@ -171,6 +172,8 @@ For example, for Icelandic:
 3. Run `load icelandic` in the REPL. This makes `static/language_data/icelandic.json` and switches to it.
 
 After that, `language icelandic` is enough. Layouts are saved separately for each language, use `include` to add those of another one. There already are configs for a lot of languages in `static/corpus_configs/provided/`, and for those you only need the text.
+
+To combine languages, make data for each of them and mix those with `language`, instead of putting the texts in one folder. That way the size of the texts doesn't matter, and each language keeps its own rules.
 
 If you want to use what you type yourself, any log works as long as it's a file with the text you typed, without things like timestamps and key names.
 

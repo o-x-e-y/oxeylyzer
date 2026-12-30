@@ -55,6 +55,7 @@ The root `Cargo.toml` is both the workspace manifest and the binary crate; the b
 Raw text files (static/text/<lang>/)
   → CorpusCleaner (corpus_cleaner.rs, rules from corpus_config/*.toml)
   → Data (data.rs) — character / bigram / trigram counts, serialized as JSON
+  → Data::mix / Data::capped (data/mix.rs) — optional mix of languages, and at most 2 billion characters
   → AnalyzerData (analyzer_data.rs) — pre-weighted flat arrays (i64), baked from Data + Config
   → Oxeylyzer (generate.rs) — holds AnalyzerData + per-char trigram groups, entry point for scoring/generation
 ```
