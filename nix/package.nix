@@ -2,11 +2,11 @@
 
 stdenv.mkDerivation rec {
   pname = "oxeylyzer";
-  version = "0.3.1";
+  version = "0.3.2";
 
   src = fetchurl {
     url = "https://github.com/o-x-e-y/oxeylyzer/releases/download/oxeylyzer-v${version}/oxeylyzer_${version}_amd64.deb";
-    hash = "sha256-dzkAYSoGtxdFz2Y6VX+mBUlA5KN95me7jhxv2Q2EpTE=";
+    hash = "sha256-Tal9GcReqqHdxXHzGJc0hwPudmtBTltrkUJf9qe9cRM=";
   };
 
   nativeBuildInputs = [
