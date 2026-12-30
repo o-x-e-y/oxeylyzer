@@ -247,6 +247,8 @@ pub struct Oxeylyzer {
     adaptive: Arc<AdaptiveSwaps>,
     chiral_defaults: Vec<Hand>,
     context_counts: Option<Arc<ContextCounts>>,
+    /// The languages in a mix because of which there are no `context_counts`.
+    missing_context: Vec<String>,
 }
 
 impl Oxeylyzer {
@@ -260,8 +262,10 @@ impl Oxeylyzer {
     /// let oxeylyzer = Oxeylyzer::new(data, config);
     /// assert_eq!(oxeylyzer.language, "");
     /// ```
-    pub fn new(mut data: Data, config: Config) -> Self
+    pub fn new(data: Data, config: Config) -> Self
 where {
+        let mut data = data.capped();
+        let missing_context = std::mem::take(&mut data.missing_context);
         let context_data = Data {
             chars: data.chars.clone(),
             bigrams: data.bigrams.clone(),
@@ -273,14 +277,17 @@ where {
         let data = AnalyzerData::new(data, &config.weights);
         let context_counts = ContextCounts::new(&context_data, &data.mapping).map(Arc::new);
 
-        Self::from_analyzer_data(
-            data,
-            config.weights,
-            config.trigram_precision,
-            Default::default(),
-            Default::default(),
-            context_counts,
-        )
+        Self {
+            missing_context,
+            ..Self::from_analyzer_data(
+                data,
+                config.weights,
+                config.trigram_precision,
+                Default::default(),
+                Default::default(),
+                context_counts,
+            )
+        }
     }
 
     fn from_analyzer_data(
@@ -311,6 +318,7 @@ where {
             adaptive,
             chiral_defaults: Vec::new(),
             context_counts,
+            missing_context: Vec::new(),
         }
     }
 
@@ -407,9 +415,12 @@ where {
     }
 
     pub(crate) fn context_counts(&self) -> Result<&Arc<ContextCounts>> {
-        self.context_counts
-            .as_ref()
-            .ok_or_else(|| OxeylyzerError::MissingContextNgrams(self.language.clone()))
+        self.context_counts.as_ref().ok_or_else(|| {
+            OxeylyzerError::MissingContextNgrams(match self.missing_context.as_slice() {
+                [] => vec![self.language.clone()],
+                languages => languages.to_vec(),
+            })
+        })
     }
 
     /// The magic keys this analyzer was made for.

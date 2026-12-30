@@ -121,13 +121,20 @@ pub enum OxeylyzerError {
     /// A layout has multiple keys for the same character, which the rule search doesn't support.
     #[error("Searching for magic rules needs a layout with only one key for '{0}'.")]
     RepeatedKey(char),
-    /// The language data is too old to analyze magic keys with.
+    /// The data of these languages is too old to analyze magic keys with.
     #[error(
-        "The data for language '{0}' doesn't contain what is needed to analyze magic keys and \
+        "The data for language '{}' doesn't contain what is needed to analyze magic keys and \
         adaptive swaps. \
-        Run `load {0}` to generate it again from the corpus."
+        Run `load {}` to generate it again from the corpus.",
+        .0.join("' and '"), .0.join("` and `load ")
     )]
-    MissingContextNgrams(String),
+    MissingContextNgrams(Vec<String>),
+    /// The share of a language in a mix isn't above 0.
+    #[error("The share of '{0}' has to be a number above 0, not {1}.")]
+    InvalidShare(String, f64),
+    /// A language without any characters can't be part of a mix.
+    #[error("The data for language '{0}' is empty.")]
+    EmptyData(String),
 
     /// Wrapper for general anyhow errors.
     #[error("{0:#}")]

@@ -247,7 +247,7 @@ impl MagicSearch {
         let data = &analyzer.data;
         let common_count = data.char_total / RARE_PAIR_FRACTION;
         let letters = chiral.letters(len);
-        let index = RuleIndex::new(&context_counts, chars.into(), &letters, common_count)?;
+        let index = RuleIndex::new(&context_counts, chars.into(), &letters, common_count);
         let common_pairs = index.common_pairs();
         let common_pair_counts = common_pairs
             .iter()
@@ -2621,7 +2621,7 @@ fn add_products(totals: &mut [f32], costs: &[(usize, f32)], counts: &[f32], stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generate::test_util;
+    use crate::{corpus_cleaner::CorpusCleaner, data::Data, generate::test_util, weights::Config};
 
     /// Only does one round, so tests don't take too long.
     fn search(layout: &Layout, max_rules: Option<usize>, max_swaps: Option<usize>) -> MagicSearch {
@@ -3354,6 +3354,34 @@ mod tests {
             assert_eq!(generated.keys[2], opal.keys[2]);
             assert_eq!(generated.keys[10], opal.keys[10]);
         }
+    }
+
+    #[test]
+    fn layouts_for_a_mix_have_the_same_score_when_analyzed() {
+        let text = "der schnelle braune fuchs springt über den faulen hund ".repeat(500);
+        let other = text.replace(' ', "␣").as_str().into();
+        let cleaner = CorpusCleaner::builder().with_chars('a'..='z').build();
+        let path = concat!(
+            std::env!("CARGO_MANIFEST_DIR"),
+            "/../static/text/monkeyracer/mr.txt"
+        );
+        let monkeyracer = Data::from_paths(&[path], "monkeyracer", &cleaner).unwrap();
+        let mix = Data::mix(&[(monkeyracer, 2.0), (other, 1.0)]).unwrap();
+        let analyzer = Oxeylyzer::new(mix, Config::with_defaults());
+
+        let opal = test_util::opal();
+        let search = MagicSearch::new(&analyzer, &opal, Some(5), Some(2)).unwrap();
+        let layout = search.analyzer.fast_layout(&opal, &[]);
+        let swaps = Swaps::from(filtered_swaps(&layout, &[]));
+        let mut state = State::new(&search, layout);
+        state.climb_to_new(&swaps);
+        state.finish(&swaps);
+        let score = state.score();
+
+        let generated = Layout::from(state.into_layout());
+        let fresh = analyzer.for_layout(&generated).unwrap();
+        let generated = fresh.fast_layout(&generated, &[]);
+        assert_eq!(fresh.initialize_cache(&generated).total_score(), score);
     }
 
     #[test]
