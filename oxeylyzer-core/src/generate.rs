@@ -392,6 +392,23 @@ where {
         Ok(best.expect("there is always at least one combination").1)
     }
 
+    /// The analyzer for the rules of a layout, and the layout for that analyzer.
+    pub fn prepare(self: &Arc<Self>, layout: &Layout) -> Result<(Arc<Self>, FastLayout)> {
+        // Layouts with a letter on both hands also have to work with language data from before
+        // chiral keys were supported
+        if !layout.chiral.is_empty() && !self.supports_rules() {
+            return self.prepare(&layout.without_chiral());
+        }
+
+        let analyzer = match layout.has_rules() {
+            false => self.clone(),
+            true => Arc::new(self.for_layout(layout)?),
+        };
+        let fast_layout = analyzer.fast_layout(layout, &[]);
+
+        Ok((analyzer, fast_layout))
+    }
+
     /// [`Self::for_layout`] for layouts with dead keys.
     ///
     /// An extra press also adds a trigram. All of those count as if they subtract the best possible
@@ -1472,6 +1489,8 @@ pub mod depth;
 
 /// Searches for magic rules and key positions at the same time.
 pub mod magic_search;
+
+pub mod search;
 
 mod climber;
 mod rule_index;

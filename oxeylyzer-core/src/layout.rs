@@ -112,6 +112,50 @@ impl Layout {
         }
     }
 
+    /// The same layout with other keys in the same places. A letter with a key on both hands is
+    /// chiral, wherever those keys were before.
+    pub fn with_keys(&self, keys: &[char]) -> Self {
+        let typed = keys.iter().map(|&c| chiral::typed_char(c, &self.chiral));
+        let mut keys = typed.collect::<Vec<_>>();
+        let chiral = chiral::mark_right_keys(&mut keys, &self.fingers).into();
+
+        Self {
+            keys: keys.into(),
+            chiral,
+            ..self.clone()
+        }
+    }
+
+    /// The first four keys of the home row and a number, then `-` and which of `m`agic,
+    /// `a`daptive, `c`hiral and `d`ead keys the layout has, if any. The number is the first one with a
+    /// name that isn't taken.
+    pub fn default_name(&self, is_taken: impl Fn(&str) -> bool) -> Option<String> {
+        let features = [
+            ('m', !self.magic.is_empty()),
+            ('a', !self.adaptive.is_empty()),
+            ('c', !self.chiral.is_empty()),
+            ('d', !self.dead.is_empty()),
+        ];
+        let features = features.iter().filter(|(_, used)| *used).map(|(c, _)| c);
+        let mut suffix = features.collect::<String>();
+        if !suffix.is_empty() {
+            suffix.insert(0, '-');
+        }
+
+        let home_row = self.shape.inner().first().copied().unwrap_or_default();
+        let keys = self.keys.iter().skip(home_row).take(4);
+        let keys = keys
+            .map(|&key| chiral::typed_char(key, &self.chiral))
+            .collect::<String>()
+            .replace('*', "-")
+            .replace(MAGIC_CHARS, "-")
+            .replace(DEAD_CHARS, "-");
+
+        (1..1000)
+            .map(|i| format!("{keys}{i}{suffix}"))
+            .find(|name| !is_taken(name))
+    }
+
     /// Whether some characters aren't always typed with only their own key.
     pub fn has_rules(&self) -> bool {
         !self.magic.is_empty()

@@ -1,20 +1,21 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use itertools::Itertools;
-use oxeylyzer_core::corpus_cleaner::CorpusCleaner;
 use oxeylyzer_core::data::{Data, mix::MAX_SHARE};
 use oxeylyzer_core::{OxeylyzerError, OxeylyzerResultExt};
 use oxeylyzer_core::{
-    chiral::{can_be_chiral, typed_char},
+    chiral::typed_char,
     dead::DEAD_CHARS,
     fast_layout::*,
-    generate::{Oxeylyzer, ils::IteratedLocalSearch, magic_search::MagicSearch},
+    generate::{
+        Oxeylyzer,
+        search::{Algorithm, Search, pin_positions},
+    },
     layout::{Layout, PosPair},
     magic::MAGIC_CHARS,
     rayon,
@@ -31,6 +32,7 @@ use thiserror::Error;
 
 use crate::corpus_transposition::CorpusConfig;
 use crate::display::*;
+use crate::languages::*;
 
 pub const EXIT_MESSAGE: &str = "Exiting analyzer...";
 pub const MD5_HASH_LEN: usize = 16;
@@ -48,8 +50,6 @@ pub enum ReplError {
     UnknownLayout(String),
     #[error("No layouts are loaded to generate from. Add some to `layouts` in config.toml.")]
     NoLayoutsLoaded,
-    #[error("This layout has no magic key to search rules for. Add one to its .dof as `&name`.")]
-    NoMagicKeys,
     #[error("Could not find a placeholder name, try `save <index> <your own name>` instead")]
     FailedToFindPlaceholderName,
     #[error("Path '{0}' either doesn't exist or is not a directory")]
@@ -320,25 +320,8 @@ impl Repl {
         self.temp_command_layouts.clear();
     }
 
-    /// The analyzer for this layout's rules.
-    fn analyzer_for(&self, layout: &Layout) -> Result<Arc<Oxeylyzer>> {
-        match layout.has_rules() {
-            false => Ok(self.layout_gen.clone()),
-            true => Ok(Arc::new(self.layout_gen.for_layout(layout)?)),
-        }
-    }
-
     fn prepare(&self, layout: &Layout) -> Result<(Arc<Oxeylyzer>, FastLayout)> {
-        // Layouts with a letter on both hands also have to work with language data from before
-        // chiral keys were supported
-        if !layout.chiral.is_empty() && !self.layout_gen.supports_rules() {
-            return self.prepare(&layout.without_chiral());
-        }
-
-        let analyzer = self.analyzer_for(layout)?;
-        let fast_layout = analyzer.fast_layout(layout, &[]);
-
-        Ok((analyzer, fast_layout))
+        Ok(self.layout_gen.prepare(layout)?)
     }
 
     pub fn layout(&self, name: &str) -> Result<(Arc<Oxeylyzer>, FastLayout)> {
@@ -419,24 +402,6 @@ impl Repl {
         Ok(ReplResponse::no_layout(buf))
     }
 
-    pub fn pin_positions(&self, layout: &FastLayout, pin_chars: String) -> Vec<usize> {
-        let m = HashSet::<char>::from_iter(pin_chars.chars());
-
-        layout
-            .keys
-            .iter()
-            .map(|u| layout.mapping.get_c(*u))
-            .enumerate()
-            .filter_map(|(i, k)| {
-                let is_magic = MAGIC_CHARS[..layout.magic.len()].contains(&k);
-                let is_dead = layout.dead.chars().contains(&k);
-
-                let k = typed_char(k, &layout.chiral);
-                (m.contains(&k) || (is_magic || is_dead) && m.contains(&'*')).then_some(i)
-            })
-            .collect()
-    }
-
     /// The best-scoring loaded layout, which `generate` uses when no base is named.
     fn best_layout(&self) -> Result<FastLayout> {
         self.scored_layouts()
@@ -485,38 +450,20 @@ impl Repl {
             Some(_) => 250,
             None => 700,
         });
-        let pins = match pin_chars {
-            Some(chars) => self.pin_positions(&layout, chars),
-            None => vec![],
-        };
+        let pins = pin_positions(&layout, &pin_chars.unwrap_or_default());
 
-        if max_rules.is_some() && layout.magic.is_empty() {
-            return Err(ReplError::NoMagicKeys);
-        }
-        let prepare = |l: &FastLayout| self.prepare(&l.clone().into());
-        // ILS needs the same key presses for every layout
-        let response = if max_rules.is_none() && max_swaps.is_none() && layout.chiral.is_empty() {
-            let ils = IteratedLocalSearch::tuned(&analyzer);
-            // Repeated keys can end up on different hands, which makes them chiral
-            let keys = layout.keys.iter().map(|key| layout.mapping.get_c(*key));
-            let has_repeated_key = !keys.filter(|key| can_be_chiral(*key)).all_unique();
-            if has_repeated_key && !layout.dead.is_empty() {
-                return Err(OxeylyzerError::UnsupportedWithDeadKeys("repeated keys").into());
-            }
-            let same_analyzer = |l: &FastLayout| match has_repeated_key {
-                true => prepare(l),
-                false => Ok((analyzer.clone(), l.clone())),
-            };
-
-            self.thread_pool
-                .install(|| generate_layouts(&ils, same_analyzer, count, &layout, &pins))?
-        } else {
-            let basis = layout.clone().into();
-            let search = MagicSearch::new(&self.layout_gen, &basis, max_rules, max_swaps)?;
-
-            self.thread_pool
-                .install(|| generate_layouts(&search, prepare, count, &layout, &pins))?
-        };
+        let algorithm = Algorithm::default();
+        let search = Search::new(
+            &self.layout_gen,
+            &analyzer,
+            &layout,
+            algorithm,
+            max_rules,
+            max_swaps,
+        )?;
+        let response = self
+            .thread_pool
+            .install(|| generate_layouts(&search, count, &layout, &pins))?;
 
         use ReplResponse as RR;
 
@@ -529,42 +476,10 @@ impl Repl {
         }
     }
 
-    /// The first four keys of the home row and a number, then `-` and which of `m`agic,
-    /// `a`daptive, `c`hiral and `d`ead keys the layout has, if any.
     fn placeholder_name(&self, layout: &FastLayout) -> Result<String> {
-        let features = [
-            ('m', !layout.magic.is_empty()),
-            ('a', !layout.adaptive.is_empty()),
-            ('c', !layout.chiral.is_empty()),
-            ('d', !layout.dead.is_empty()),
-        ];
-        let features = features.iter().filter(|(_, used)| *used).map(|(c, _)| c);
-        let mut suffix = features.collect::<String>();
-        if !suffix.is_empty() {
-            suffix.insert(0, '-');
-        }
-
-        let home_row = layout.shape.inner().first().copied().unwrap_or_default();
-
-        for i in 1..1000usize {
-            let new_name = layout
-                .keys
-                .iter()
-                .skip(home_row)
-                .take(4)
-                .map(|u| typed_char(layout.mapping.get_c(*u), &layout.chiral))
-                .chain(i.to_string().chars())
-                .collect::<String>()
-                .replace('*', "-")
-                .replace(MAGIC_CHARS, "-")
-                .replace(DEAD_CHARS, "-")
-                + &suffix;
-
-            if !self.saved.contains_key(&new_name) {
-                return Ok(new_name);
-            }
-        }
-        Err(ReplError::FailedToFindPlaceholderName)
+        Layout::from(layout.clone())
+            .default_name(|name| self.saved.contains_key(name))
+            .ok_or(ReplError::FailedToFindPlaceholderName)
     }
 
     pub fn save(&mut self, name_or_nr: &str, name: Option<String>) -> Result<ReplResponse> {
@@ -926,24 +841,8 @@ impl Repl {
             return self.reset_with_languages(languages);
         };
 
-        if languages.len() < 2 {
-            return Err(ReplError::NoMixToSave);
-        }
-        // Everything after a `.` is left out of the file name
-        if name.contains([':', '.', '/', '\\']) {
-            return Err(ReplError::InvalidLanguageName(name));
-        }
-        // These are the same file on Windows and macOS
-        if languages.iter().any(|(l, _)| l.eq_ignore_ascii_case(&name)) {
-            return Err(ReplError::MixReplacesLanguage(name));
-        }
-
         let folder = self.dirs.data_dir().join(&self.language_data);
-        let mix = Data {
-            name: name.clone(),
-            ..load_languages(&folder, &languages)?
-        };
-        mix.save(folder)?;
+        let mix = save_mix(&folder, &languages, &name)?;
         println!("Saved {} as {name}", describe_languages(&languages));
         if !mix.missing_context.is_empty() {
             println!(
@@ -1008,15 +907,13 @@ impl Repl {
         Ok(ReplResponse::no_layout(buf))
     }
 
-    fn load_one_with_cleaner<P: AsRef<Path>>(
-        &mut self,
-        language: &str,
-        cleaner: CorpusCleaner,
-        corpus_paths: &[P],
-    ) -> Result<()> {
-        let language_data_path = self.dirs.data_dir().join(&self.language_data);
+    fn load_one(&self, config: &Path, language: &str, raw: bool) -> Result<()> {
+        let config = CorpusConfig::load(config)?;
+        let raw_data = if raw { "raw data" } else { "data" };
+        println!("loading {raw_data} for language: {language}...");
 
-        match Data::from_paths(corpus_paths, language, &cleaner) {
+        let language_data_path = self.dirs.data_dir().join(&self.language_data);
+        match config.make_data(language, raw) {
             Ok(data) => match data.save(language_data_path) {
                 Ok(_) => println!("Saved data for {language}!"),
                 Err(e) => println!("Failed to save data for {language}: {e}"),
@@ -1028,91 +925,25 @@ impl Repl {
     }
 
     pub fn load(&mut self, language: String, all: bool, raw: bool) -> Result<ReplResponse> {
-        let corpus_configs = self.dirs.data_dir().join(&self.corpus_configs);
+        let configs = corpus_configs(&self.dirs.data_dir().join(&self.corpus_configs))?;
 
-        match (all, raw) {
-            (true, true) => {
-                glob::glob(&corpus_configs.to_string_lossy())
-                    .path_context(&corpus_configs)?
-                    .flat_map(|p| p.inspect_err(|e| eprintln!("{e}")))
-                    .map(|path| {
-                        let config = CorpusConfig::load(&path)?;
-                        let sources = config.sources().to_vec();
-                        let cleaner = CorpusCleaner::raw();
-                        let language = path
-                            .file_stem()
-                            .ok_or_else(|| ReplError::NoCorpusConfigFileName(path.clone()))?
-                            .to_string_lossy();
-
-                        println!("loading raw data for language: {language}...");
-
-                        self.load_one_with_cleaner(&language, cleaner, &sources)
-                    })
-                    .for_each(|res| {
-                        let _ = res.inspect_err(|e| eprintln!("{e}"));
-                    });
+        if all {
+            for (language, config) in configs {
+                let _ = self
+                    .load_one(&config, &language, raw)
+                    .inspect_err(|e| eprintln!("{e}"));
             }
-            (true, false) => {
-                glob::glob(&corpus_configs.to_string_lossy())
-                    .path_context(&corpus_configs)?
-                    .flat_map(|p| p.inspect_err(|e| eprintln!("{e}")))
-                    .map(|path| {
-                        let config = CorpusConfig::load(&path)?;
-                        let sources = config.sources().to_vec();
-                        let cleaner = config.into();
-                        let language = path
-                            .file_stem()
-                            .ok_or_else(|| ReplError::NoCorpusConfigFileName(path.clone()))?
-                            .to_string_lossy();
+            return Ok(ReplResponse::Nothing);
+        }
 
-                        println!("loading data for language: {language}...");
-
-                        self.load_one_with_cleaner(&language, cleaner, &sources)
-                    })
-                    .for_each(|res| {
-                        let _ = res.inspect_err(|e| eprintln!("{e}"));
-                    });
-            }
-            (false, true) => {
-                let config_path = glob::glob(&corpus_configs.to_string_lossy())
-                    .path_context(&corpus_configs)?
-                    .flatten()
-                    .find(|path| {
-                        path.file_stem()
-                            .map(|n| n == language.as_str())
-                            .unwrap_or(false)
-                    })
-                    .ok_or_else(|| ReplError::CouldNotFindCorpusConfig(language.clone()))?;
-
-                let config = CorpusConfig::load(config_path)?;
-                let sources = config.sources();
-                let cleaner = CorpusCleaner::raw();
-
-                println!("loading raw data for language: {language}...");
-
-                self.load_one_with_cleaner(&language, cleaner, sources)?;
-            }
-            (false, false) => {
-                let config_path = glob::glob(&corpus_configs.to_string_lossy())
-                    .path_context(&corpus_configs)?
-                    .flatten()
-                    .find(|path| {
-                        path.file_stem()
-                            .map(|n| n == language.as_str())
-                            .unwrap_or(false)
-                    })
-                    .ok_or_else(|| ReplError::CouldNotFindCorpusConfig(language.clone()))?;
-
-                let config = CorpusConfig::load(config_path)?;
-                let sources = config.sources().to_vec();
-                let cleaner = CorpusCleaner::from(config);
-
-                println!("loading data for {language}...");
-
-                self.load_one_with_cleaner(&language, cleaner, &sources)?;
-                self.language(&[language], None)?;
-            }
-        };
+        let (_, config) = configs
+            .into_iter()
+            .find(|(name, _)| *name == language)
+            .ok_or_else(|| ReplError::CouldNotFindCorpusConfig(language.clone()))?;
+        self.load_one(&config, &language, raw)?;
+        if !raw {
+            self.language(&[language], None)?;
+        }
 
         Ok(ReplResponse::Nothing)
     }
@@ -1340,66 +1171,6 @@ impl Repl {
     }
 }
 
-/// Languages with their share, like `italian:70`. Only a language on its own can go without one.
-fn parse_languages(languages: &[String]) -> Result<Vec<(String, f64)>> {
-    if let [language] = languages
-        && !language.contains(':')
-    {
-        return Ok(vec![(language.clone(), 1.0)]);
-    }
-
-    let languages = languages
-        .iter()
-        .map(|language| {
-            let (name, share) = language
-                .rsplit_once(':')
-                .ok_or_else(|| ReplError::MissingShare(language.clone()))?;
-            match share.parse::<f64>() {
-                Ok(share) if share > 0.0 && share <= MAX_SHARE => Ok((name.to_string(), share)),
-                _ => Err(ReplError::InvalidShare(language.clone())),
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    match languages.iter().map(|(name, _)| name).duplicates().next() {
-        Some(name) => Err(ReplError::RepeatedLanguage(name.clone())),
-        None => Ok(languages),
-    }
-}
-
-fn load_languages(folder: &Path, languages: &[(String, f64)]) -> Result<Data> {
-    let load = |language: &String| Data::load(folder.join(language).with_extension("json"));
-
-    if let [(language, _)] = languages {
-        return Ok(load(language)?);
-    }
-
-    let languages = languages
-        .iter()
-        .map(|(language, share)| {
-            let data = Data {
-                name: language.clone(),
-                ..load(language)?
-            };
-            Ok((data, *share))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(Data::mix(&languages)?)
-}
-
-fn describe_languages(languages: &[(String, f64)]) -> String {
-    if let [(language, _)] = languages {
-        return language.clone();
-    }
-
-    let total = languages.iter().map(|(_, share)| share).sum::<f64>();
-    languages
-        .iter()
-        .map(|(language, share)| format!("{language} ({:.1}%)", share / total * 100.0))
-        .join(", ")
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_layouts<P: AsRef<Path>>(path: P) -> Result<HashMap<String, Layout>> {
     let base = path.as_ref().to_path_buf();
@@ -1437,6 +1208,7 @@ pub fn is_md5_hash(value: &str) -> bool {
 mod tests {
     use once_cell::sync::Lazy;
     use oxeylyzer_core::chiral::right_key;
+    use oxeylyzer_core::corpus_cleaner::CorpusCleaner;
 
     use super::*;
 
@@ -1469,10 +1241,10 @@ mod tests {
 
     #[test]
     fn pins() {
-        let pins = REPL.pin_positions(&QWERTY, "qwerty".to_string());
+        let pins = pin_positions(&QWERTY, "qwerty");
         assert_eq!(pins, vec![0, 1, 2, 3, 4, 5]);
 
-        let pins = REPL.pin_positions(&QWERTY, "wasd".to_string());
+        let pins = pin_positions(&QWERTY, "wasd");
         assert_eq!(pins, vec![1, 10, 11, 12]);
     }
 
@@ -1512,7 +1284,7 @@ mod tests {
         ));
         assert!(matches!(
             repl.generate(Some("gust"), Some(1), None, Some(10), None),
-            Err(ReplError::NoMagicKeys)
+            Err(ReplError::OxeylyzerError(OxeylyzerError::NoMagicKeys))
         ));
 
         std::fs::remove_dir_all(root).unwrap();
@@ -1663,7 +1435,7 @@ mod tests {
             .layout("neon2")
             .unwrap();
         assert_eq!(saved.keys, neon.keys);
-        assert_eq!(repl.pin_positions(&neon, "y".into()), [0, 9]);
+        assert_eq!(pin_positions(&neon, "y"), [0, 9]);
         let ReplResponse::SingleLayout { layout, .. } = repl.swap("neon", &["Yo".into()]).unwrap()
         else {
             panic!("swap returns a layout")
@@ -1723,9 +1495,11 @@ mod tests {
             repl.save(layout, None).unwrap();
             assert!(repl.saved.contains_key(name), "{name}");
         }
-        let mut all = opal_adaptive.clone();
-        all.chiral = neon.chiral.clone();
-        assert_eq!(repl.placeholder_name(&all).unwrap(), "nstd1-mac");
+        let all = Layout {
+            chiral: neon.chiral.clone(),
+            ..opal_adaptive.clone().into()
+        };
+        assert_eq!(all.default_name(|_| false).unwrap(), "nstd1-mac");
         assert_eq!(REPL.placeholder_name(&QWERTY).unwrap(), "asdf1");
 
         std::fs::remove_dir_all(root).unwrap();
@@ -1786,8 +1560,8 @@ mod tests {
         repl.compare("dead", "dead").unwrap();
         repl.rank().unwrap();
 
-        assert_eq!(repl.pin_positions(&dead, "*a".into()), [10, 19]);
-        assert_eq!(repl.pin_positions(&dead, "▲".into()), [19]);
+        assert_eq!(pin_positions(&dead, "*a"), [10, 19]);
+        assert_eq!(pin_positions(&dead, "▲"), [19]);
         let ReplResponse::SingleLayout { layout, .. } = repl.swap("dead", &["p*".into()]).unwrap()
         else {
             panic!("swap returns a layout")
