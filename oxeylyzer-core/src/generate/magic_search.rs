@@ -35,7 +35,7 @@ use crate::{
 /// The default limit for magic rules.
 pub const DEFAULT_MAX_RULES: usize = 10;
 /// The default limit for adaptive swaps.
-pub const DEFAULT_MAX_SWAPS: usize = 4;
+pub const DEFAULT_MAX_SWAPS: usize = 8;
 /// The default for [`MagicSearch::swaps_per_update`].
 pub const DEFAULT_SWAPS_PER_UPDATE: usize = 3;
 /// The default for [`MagicSearch::min_rule_usage`].

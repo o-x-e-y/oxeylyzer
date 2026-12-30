@@ -40,7 +40,7 @@ xflags::xflags! {
             /// Also search for the best adaptive swaps of two keys. Without this, generated layouts
             /// keep the swaps of the base layout. Can be combined with --search-rules.
             optional -s, --search-swaps
-            /// The most adaptive swaps to use with --search-swaps. 4 by default.
+            /// The most adaptive swaps to use with --search-swaps. 8 by default.
             optional --max-swaps max_swaps: usize
         }
         /// Saves a layout by index or name. Optionally, you can provide a save name as a second argument.
