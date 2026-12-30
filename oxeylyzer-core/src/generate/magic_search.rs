@@ -23,6 +23,7 @@ use crate::{
         engine::{Engine, filtered_swaps},
         ils::TUNED_PERTURB_SWAPS,
         rule_index::{BothWays, Pair, RuleIndex, Window},
+        swap_gains::LettersAfter,
         swap_table::{Arrangement, Climbed, Scratch, SwapTable, Swaps},
         trigram_counts::{TrigramCounts, Worth},
         visited::Visited,
@@ -569,6 +570,7 @@ struct State<'a> {
     tracked_pairs: usize,
     /// How often some pairs are next to each key, by the pair and then the key.
     pair_rows: Vec<BothWays>,
+    letters_after: LettersAfter,
     /// How often each pair of keys occurs together, by [`RuleIndex::number`].
     key_pairs: Box<[BothWays]>,
     rules: Rules,
@@ -651,6 +653,7 @@ impl<'a> State<'a> {
                 None => search.index.pair_amount(),
             },
             pair_rows: Vec::new(),
+            letters_after: LettersAfter::default(),
             key_pairs: search.key_pairs.clone(),
             rules: search.fixed_rules.clone(),
             chiral: search.chiral.clone(),
@@ -1265,15 +1268,11 @@ impl<'a> State<'a> {
 
         if self.rules.swaps.len() < max_swaps {
             let mut improvements = Vec::new();
-            for i in 0..self.possible_swaps.len() {
-                let swap = self.possible_swaps[i].swap;
-                if self.can_add(&swap) {
-                    let gain = self.gain(&[Change::AddSwap(swap)]);
-                    if gain > 0 {
-                        improvements.push((gain, swap));
-                    }
+            self.gains_of_swaps(|swap, gain| {
+                if gain > 0 {
+                    improvements.push((gain, swap));
                 }
-            }
+            });
             improvements.sort_by_key(|(gain, _)| std::cmp::Reverse(*gain));
 
             for (_, swap) in improvements {
@@ -1300,15 +1299,11 @@ impl<'a> State<'a> {
             let loss = self.gain(&removal);
 
             self.apply(&removal);
-            for i in 0..self.possible_swaps.len() {
-                let new = self.possible_swaps[i].swap;
-                if new != swap && self.can_add(&new) {
-                    let gain = loss + self.gain(&[Change::AddSwap(new)]);
-                    if gain > best.0 {
-                        best = (gain, Some((swap, new)));
-                    }
+            self.gains_of_swaps(|new, gain| {
+                if new != swap && loss + gain > best.0 {
+                    best = (loss + gain, Some((swap, new)));
                 }
-            }
+            });
             self.apply(&[Change::AddSwap(swap)]);
         }
 
@@ -1318,6 +1313,66 @@ impl<'a> State<'a> {
         self.apply(&[Change::RemoveSwap(old)]);
         self.apply(&[Change::AddSwap(new)]);
         true
+    }
+
+    /// Calls the function with every possible swap that can be added, and how much that would improve
+    /// the score.
+    fn gains_of_swaps(&mut self, mut f: impl FnMut(Swap, i64)) {
+        let possible_swaps = self.possible_swaps.clone();
+        let mut letters = std::mem::take(&mut self.letters_after);
+
+        for swaps in possible_swaps.chunk_by(|a, b| a.swap.after == b.swap.after) {
+            let after = swaps[0].swap.after;
+            let index = &self.search.index;
+            letters.update(after, index, &self.keys, &self.moved_from);
+            for &letter in self.rule_chars[1].clone().iter() {
+                self.update_pair_rows(&[Move {
+                    pair: (after, letter),
+                    ..Default::default()
+                }]);
+                let next_to = &self.pair_rows;
+                letters.count_letter(letter, index, &self.keys, &self.moved_from, next_to);
+            }
+
+            for swap in swaps.iter().map(|possible| possible.swap) {
+                if self.can_add(&swap) {
+                    let gain = self.swap_gain(&letters, swap);
+                    f(
+                        swap,
+                        gain.unwrap_or_else(|| self.gain(&[Change::AddSwap(swap)])),
+                    );
+                }
+            }
+        }
+
+        self.letters_after = letters;
+    }
+
+    /// The same as [`Self::gain`] for adding a swap, but faster. Returns nothing for the few swaps
+    /// that it doesn't work for.
+    fn swap_gain(&mut self, letters: &LettersAfter, swap: Swap) -> Option<i64> {
+        let index = &self.search.index;
+        if !letters.can_swap(swap.keys, &self.keys) {
+            return None;
+        }
+        let worth = Worth {
+            fingers: &self.fingers,
+            scores: &self.search.trigram_scores,
+            finger_count: NO_FINGER + 1,
+        };
+        let trigrams = &mut self.trigrams;
+        let trigram_gain = letters.trigram_gain(swap.keys, index, &self.keys, trigrams, &worth)?;
+
+        let [a, b] = swap.keys;
+        let moves = [(a, b), (b, a)].map(|(old_key, new_key)| Move {
+            pair: (swap.after, old_key),
+            old_key,
+            new_key,
+        });
+        self.pair_rows.clear();
+        self.pair_rows.extend(letters.next_to(a));
+        self.pair_rows.extend(letters.next_to(b));
+        Some(trigram_gain + self.pair_gain(&moves) + self.usage_gain(&moves))
     }
 
     fn can_add(&self, swap: &Swap) -> bool {
@@ -2598,6 +2653,42 @@ mod tests {
                 state.perturb(&swaps, 3, &mut rng);
             }
             assert_matches_fresh_analysis(&mut state);
+        }
+    }
+
+    #[test]
+    fn gains_of_all_swaps_are_exact() {
+        for layout in [test_util::opal_adaptive(), neon_with_magic()] {
+            for trigram_precision in [1000, 20, 0, usize::MAX] {
+                let mut search = search(&layout, Some(10), Some(4));
+                set_trigram_precision(&mut search, trigram_precision);
+                let layout = search.analyzer.fast_layout(&layout, &[]);
+                let swaps = Swaps::from(layout.possible_swaps.to_vec());
+                let mut state = State::new(&search, layout);
+                let mut rng = WyRand::new_seed(trigram_precision as u64);
+
+                for _ in 0..if cfg!(debug_assertions) { 2 } else { 20 } {
+                    for _ in 0..8 {
+                        let change = random_change(&state, &mut rng);
+                        state.apply(&[change]);
+                    }
+                    state.update_table();
+                    state.perturb(&swaps, 3, &mut rng);
+                    state.measure_distances();
+
+                    let mut gains = Vec::new();
+                    state.gains_of_swaps(|swap, gain| gains.push((swap, gain)));
+                    let possible_swaps = state.possible_swaps.clone();
+                    let can_add = |swap: &Swap| state.can_add(swap);
+                    let possible_swaps = possible_swaps.iter().map(|possible| possible.swap);
+                    let possible_swaps = possible_swaps.filter(can_add).collect::<Vec<_>>();
+                    assert!(possible_swaps.len() > 1000, "{}", possible_swaps.len());
+                    assert!(possible_swaps.iter().eq(gains.iter().map(|(swap, _)| swap)));
+                    for (swap, gain) in gains {
+                        assert_eq!(state.gain(&[Change::AddSwap(swap)]), gain, "{swap:?}");
+                    }
+                }
+            }
         }
     }
 

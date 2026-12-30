@@ -44,6 +44,14 @@ fn chunk(table: &[i32], start: usize) -> &[i32; CHUNK] {
     chunk.expect("rows are padded")
 }
 
+/// See [`TrigramCounts::start_gain`].
+#[derive(Default)]
+pub(crate) struct PartialGain {
+    gain: i64,
+    /// How many more trigrams are selected.
+    added: isize,
+}
+
 /// Which of these trigrams change while being frequent enough to be near the cutoff or selected,
 /// before or after that.
 #[inline]
@@ -109,6 +117,8 @@ pub(crate) struct TrigramCounts {
     precision: usize,
     /// Never negative, but comparing is faster with a sign.
     counts: Box<[i32]>,
+    /// At least the highest count of each row of `counts`.
+    highest_in_row: Box<[i32]>,
     /// How many trigrams occur at all.
     total: usize,
 
@@ -155,6 +165,7 @@ impl TrigramCounts {
             len,
             precision,
             counts: vec![0; size].into(),
+            highest_in_row: vec![0; 1 << (2 * bits)].into(),
             total: 0,
             near: Vec::new(),
             lowest: 0,
@@ -174,6 +185,8 @@ impl TrigramCounts {
             let i = counts.index(keys);
             counts.counts[i] = count as i32;
             counts.total += (count != 0) as usize;
+            let highest = &mut counts.highest_in_row[i >> bits];
+            *highest = (*highest).max(count as i32);
         }
         counts.sort_near_cutoff(RADIUS);
         counts
@@ -312,6 +325,105 @@ impl TrigramCounts {
         (gain, added)
     }
 
+    /// Whether a trigram with these first two keys can be near the cutoff or selected, before or
+    /// after occurring at most this much more often.
+    #[inline]
+    pub fn can_matter(&self, first: u8, second: u8, added: i32) -> bool {
+        let row = (first as usize) << self.bits | second as usize;
+        let highest = self.highest_in_row[row].saturating_add(added);
+        highest >= (self.lowest >> 32) as i32
+    }
+
+    /// Starts adding up a gain from parts that each have different trigrams. This is faster than
+    /// [`Self::gain`] when it's known where those are.
+    pub fn start_gain(&mut self) -> PartialGain {
+        self.selected.clear();
+        self.not_selected.clear();
+        PartialGain::default()
+    }
+
+    /// Adds the gain of changing trigrams with these first two keys, by the third key. With `NEGATE`,
+    /// everything that is added is removed instead and the other way around.
+    #[inline]
+    pub fn add_row_gain<const NEGATE: bool>(
+        &mut self,
+        partial: &mut PartialGain,
+        [first, second]: [u8; 2],
+        changes: &[i32],
+        worth: &Worth,
+    ) {
+        let row = self.index([first, second, 0]);
+        let worth = worth.row(first, second);
+        let lowest_count = (self.lowest >> 32) as i32;
+
+        for (chunk_number, changes) in changes.as_chunks().0.iter().enumerate() {
+            let changes = match NEGATE {
+                true => changes.map(i32::wrapping_neg),
+                false => *changes,
+            };
+            let start = chunk_number * CHUNK;
+            let counts = *chunk(&self.counts, row + start);
+            for i in changes_that_matter(&counts, &changes, lowest_count) {
+                let third = start + i;
+                self.add_gain(partial, row + third, changes[i], worth.of(third));
+            }
+        }
+    }
+
+    /// Adds the gain of changing a single trigram.
+    #[inline]
+    pub fn add_single_gain(
+        &mut self,
+        partial: &mut PartialGain,
+        keys: [u8; 3],
+        change: i32,
+        worth: &Worth,
+    ) {
+        let i = self.index(keys);
+        let count = self.counts[i];
+        if change != 0 && count.max(count + change) >= (self.lowest >> 32) as i32 {
+            let [first, second, third] = keys;
+            let worth = worth.row(first, second).of(third as usize);
+            self.add_gain(partial, i, change, worth);
+        }
+    }
+
+    #[inline]
+    fn add_gain(&mut self, partial: &mut PartialGain, i: usize, change: i32, worth: i64) {
+        let old_count = self.counts[i];
+        let new_count = old_count + change;
+        let old = entry(i, old_count);
+        let new = entry(i, new_count);
+        let was_selected = old >= self.cutoff;
+        let is_selected = new >= self.cutoff;
+
+        let old_count = if was_selected { old_count as i64 } else { 0 };
+        let new_count = if is_selected { new_count as i64 } else { 0 };
+        partial.gain += worth * (new_count - old_count);
+        partial.added += is_selected as isize - was_selected as isize;
+
+        let near = self.lowest..=self.highest;
+        if near.contains(&old) {
+            // Only for `cutoff_gain` to know that it's not what it was
+            self.changes[i] = change;
+            self.changed.push(i as u32);
+        }
+        if near.contains(&new) {
+            match is_selected {
+                true => self.selected.push(new),
+                false => self.not_selected.push(new),
+            }
+        }
+    }
+
+    /// The whole gain. Nothing if more trigrams have to be in order to know it, which
+    /// [`Self::gain`] takes care of.
+    pub fn finish_gain(&mut self, partial: PartialGain, worth: &Worth) -> Option<i64> {
+        let correction = self.cutoff_gain(partial.added, worth);
+        self.forget_changes();
+        Some(partial.gain + correction?)
+    }
+
     fn forget_changes(&mut self) {
         let len = self.len.next_multiple_of(CHUNK);
         for start in self.changed_rows.drain(..) {
@@ -425,6 +537,10 @@ impl TrigramCounts {
                 self.total += new_total as usize;
                 self.total -= old_total as usize;
             }
+            let row = row as usize;
+            let counts = &self.counts[row..row + self.len];
+            let highest = counts.iter().fold(0, |highest, count| highest.max(*count));
+            self.highest_in_row[row >> self.bits] = highest;
         }
         for &(i, added) in &self.single_changes {
             let count = &mut self.counts[i as usize];
@@ -435,6 +551,8 @@ impl TrigramCounts {
             self.total += (new_count != 0) as usize;
             self.total -= (*count != 0) as usize;
             *count = new_count;
+            let highest = &mut self.highest_in_row[i as usize >> self.bits];
+            *highest = (*highest).max(new_count);
         }
 
         if any_removed {
