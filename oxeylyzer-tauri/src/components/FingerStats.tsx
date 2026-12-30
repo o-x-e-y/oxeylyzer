@@ -14,6 +14,11 @@ export default function FingerStats(props: { stats: LayoutStats }) {
   const speed = () => (props.stats.finger_speed ?? []).map(Math.abs);
   const maxUsage = () => Math.max(...usage(), 1e-9);
   const maxSpeed = () => Math.max(...speed(), 1e-9);
+  const rows = (): [string, number[]][] => [
+    ["speed", props.stats.finger_speed],
+    ["off home", props.stats.off_home],
+    ["bottom row", props.stats.bottom_row],
+  ];
   const hand = (from: number, to: number) =>
     usage()
       .slice(from, to)
@@ -23,7 +28,7 @@ export default function FingerStats(props: { stats: LayoutStats }) {
     <div class="flex flex-col gap-2 border border-neutral-700 p-3 w-fit">
       <div class="text-xs text-neutral-500 uppercase tracking-widest">Finger Load</div>
 
-      <div class="flex items-end gap-1">
+      <div class="flex items-end gap-1 pl-20">
         <For each={FINGER_LABELS as unknown as string[]}>
           {(label, i) => (
             <div
@@ -50,6 +55,21 @@ export default function FingerStats(props: { stats: LayoutStats }) {
           )}
         </For>
       </div>
+
+      <For each={rows()}>
+        {([label, values]) => (
+          <div class="flex gap-1 font-mono text-[10px] text-neutral-400">
+            <span class="w-19 shrink-0 text-neutral-500">{label}</span>
+            <For each={values}>
+              {(value, i) => (
+                <span class="w-9 text-center" classList={{ "mr-3": i() === 4 }}>
+                  {value.toFixed(2)}
+                </span>
+              )}
+            </For>
+          </div>
+        )}
+      </For>
 
       <div class="flex gap-4 font-mono text-xs text-neutral-400">
         <span>

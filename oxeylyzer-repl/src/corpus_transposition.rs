@@ -5,7 +5,9 @@ use std::{
 };
 
 use itertools::Itertools;
-use oxeylyzer_core::{OxeylyzerResultExt, SHIFT_CHAR, corpus_cleaner::CorpusCleaner, data::Data};
+use oxeylyzer_core::{
+    OxeylyzerError, OxeylyzerResultExt, SHIFT_CHAR, corpus_cleaner::CorpusCleaner, data::Data,
+};
 use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, serde_conv};
 
@@ -159,7 +161,10 @@ impl CorpusConfig {
             false => self.into(),
         };
 
-        Ok(Data::from_paths(&sources, language, &cleaner)?)
+        match Data::from_paths(&sources, language, &cleaner)? {
+            data if data.char_total == 0 => Err(OxeylyzerError::EmptyData(language.into()).into()),
+            data => Ok(data),
+        }
     }
 
     pub fn new_cleaner<P: AsRef<Path>>(path: P) -> CorpusCleaner {

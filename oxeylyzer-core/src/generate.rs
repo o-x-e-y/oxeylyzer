@@ -495,6 +495,15 @@ where {
         })
     }
 
+    /// How many of all bigrams are the same character twice.
+    pub fn sfr(&self) -> f64 {
+        let total = (0..self.data.len() as u8)
+            .map(|u| self.data.get_bigram_u([u, u]))
+            .sum::<i64>();
+
+        total as f64 / self.data.bigram_total as f64
+    }
+
     /// The magic keys this analyzer was made for.
     pub fn magic(&self) -> &Arc<[MagicKey]> {
         &self.magic

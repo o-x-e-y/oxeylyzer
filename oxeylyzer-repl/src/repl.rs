@@ -633,14 +633,6 @@ impl Repl {
         Ok(ReplResponse::single_layout(layout, printable))
     }
 
-    pub fn sfr_freq(&self) -> f64 {
-        let total = (0..self.layout_gen.data.len() as u8)
-            .map(|u| self.layout_gen.data.get_bigram_u([u, u]))
-            .sum::<i64>();
-
-        total as f64 / self.layout_gen.data.bigram_total as f64
-    }
-
     fn bigram_stat(
         analyzer: &Oxeylyzer,
         pairs: &[BigramPair],
@@ -827,7 +819,7 @@ impl Repl {
             Ok(_) => println!(
                 "Set language to {}. Sfr: {:.2}%",
                 describe_languages(&self.languages),
-                self.sfr_freq() * 100.0
+                self.layout_gen.sfr() * 100.0
             ),
             Err(e) => println!("Failed to set language: {}", e),
         }

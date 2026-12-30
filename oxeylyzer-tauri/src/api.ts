@@ -1,11 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Layout, BigramEntry, TrigramEntry, NgramResult } from "./types";
+import type {
+  Layout,
+  BigramEntry,
+  TrigramEntry,
+  NgramResult,
+  Language,
+  Skipped,
+} from "./types";
 
 export async function backendStatus(): Promise<{ ready: boolean; error: string | null }> {
   return invoke("backend_status");
 }
 
-export async function listLayouts(): Promise<Layout[]> {
+export async function listLayouts(): Promise<{ layouts: Layout[]; skipped: Skipped[] }> {
   return invoke("list_layouts");
 }
 
@@ -13,8 +20,20 @@ export async function listLanguages(): Promise<string[]> {
   return invoke("list_languages");
 }
 
-export async function currentLanguage(): Promise<string> {
+export async function currentLanguage(): Promise<Language> {
   return invoke("current_language");
+}
+
+export async function listLayoutLanguages(): Promise<string[]> {
+  return invoke("list_layout_languages");
+}
+
+export async function includeLayouts(languages: string[]): Promise<void> {
+  return invoke("include_layouts", { languages });
+}
+
+export async function reload(): Promise<void> {
+  return invoke("reload");
 }
 
 export async function textDir(): Promise<string> {
@@ -49,8 +68,12 @@ export async function getCharFrequencies(): Promise<{ char: string; percent: num
   return invoke("get_char_frequencies");
 }
 
-export async function setLanguage(language: string): Promise<void> {
-  return invoke("set_language", { language });
+/** More than one language is a mix. Returns a warning, if there is one. */
+export async function setLanguage(
+  languages: [string, number][],
+  saveAs: string | null = null,
+): Promise<string | null> {
+  return invoke("set_language", { languages, saveAs });
 }
 
 export async function lookupNgram(ngram: string): Promise<NgramResult> {
@@ -61,13 +84,22 @@ export async function loadCorpus(language: string, raw: boolean): Promise<string
   return invoke("load_corpus", { language, raw });
 }
 
-export async function startGenerate(
-  baseLayout: string,
-  count: number,
-  pins: string,
-  algorithm: string,
-): Promise<void> {
-  return invoke("start_generate", { baseLayout, count, pins, algorithm });
+export async function loadAllCorpora(
+  raw: boolean,
+): Promise<{ loaded: string[]; failed: Skipped[] }> {
+  return invoke("load_all_corpora", { raw });
+}
+
+export async function startGenerate(options: {
+  baseLayout: string;
+  count: number;
+  pins: string;
+  algorithm: string;
+  /** Limits to search for magic rules or adaptive swaps with, or null to keep them */
+  maxRules: number | null;
+  maxSwaps: number | null;
+}): Promise<void> {
+  return invoke("start_generate", options);
 }
 
 export async function cancelGenerate(): Promise<void> {
@@ -92,6 +124,11 @@ export async function saveCustomLayout(
   newName: string,
 ): Promise<Layout> {
   return invoke("save_custom_layout", { baseName, keys, newName });
+}
+
+/** Saves a result of the last generation. Without a name, it gets the default one. */
+export async function saveGeneratedLayout(index: number, newName: string): Promise<Layout> {
+  return invoke("save_generated_layout", { index, newName });
 }
 
 export type WeightsDto = {
