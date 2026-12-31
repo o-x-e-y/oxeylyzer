@@ -197,8 +197,8 @@ export default function AnalyzeView(props: Props) {
     try {
       const saved = await saveCustomLayout(b.name, keys(), saveName());
       setSaveName("");
-      await show(saved.name);
-      setSaveMsg({ text: `Saved as "${saved.name}".`, ok: true });
+      await show(saved);
+      setSaveMsg({ text: `Saved as "${saved}".`, ok: true });
     } catch (e) {
       setSaveMsg({ text: String(e), ok: false });
     }

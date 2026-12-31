@@ -3,6 +3,7 @@ use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 use oxeylyzer_core::data::Data;
+use serde_json::Value;
 use zip::ZipArchive;
 
 use crate::ResourceError;
@@ -89,7 +90,8 @@ where
     let mut archive = download(&progress)?;
 
     progress(DownloadProgress::Extracting);
-    update_language_data(&mut archive, &dest.join("static/language_data"))?;
+    let added = update_language_data(&mut archive, &dest.join("static/language_data"))?;
+    update_layouts(&mut archive, &dest.join("static/layouts"), &added)?;
     fs::write(dest.join(VERSION_FILE), DATA_COMMIT)?;
 
     progress(DownloadProgress::Done);
@@ -97,12 +99,13 @@ where
 }
 
 /// Adds languages that aren't there yet, and replaces data that [`is_older_version`]. Everything else
-/// could be made by the user, so that stays the same.
+/// could be made by the user, so that stays the same. Returns the languages that were added.
 fn update_language_data<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     dir: &Path,
-) -> Result<(), ResourceError> {
+) -> Result<Vec<String>, ResourceError> {
     let prefix = format!("{}static/language_data/", zip_folder());
+    let mut added = Vec::new();
     fs::create_dir_all(dir)?;
 
     for i in 0..archive.len() {
@@ -115,9 +118,12 @@ fn update_language_data<R: Read + Seek>(
         }
 
         let path = dir.join(&name);
-        let new_path = dir.join(name + ".new");
+        let new_path = dir.join(format!("{name}.new"));
         std::io::copy(&mut file, &mut fs::File::create(&new_path)?)?;
 
+        if !path.exists() {
+            added.extend(name.strip_suffix(".json").map(str::to_string));
+        }
         if !path.exists() || is_older_version(&path, &new_path) {
             fs::rename(new_path, path)?;
         } else {
@@ -125,7 +131,66 @@ fn update_language_data<R: Read + Seek>(
         }
     }
 
+    Ok(added)
+}
+
+/// Replaces the layouts for these languages that had `*` as their accent key by the ones with a dead
+/// key. Language data has either the accented letters or `*`, so the layouts have to match.
+fn update_layouts<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    dir: &Path,
+    languages: &[String],
+) -> Result<(), ResourceError> {
+    let prefix = format!("{}static/layouts/", zip_folder());
+
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(extraction_error)?;
+        let Some((language, name)) = file
+            .name()
+            .strip_prefix(&prefix)
+            .and_then(|path| path.split_once('/'))
+            .map(|(language, name)| (language.to_string(), name.to_string()))
+        else {
+            continue;
+        };
+        if !languages.contains(&language) || name.contains(['/', '\\']) {
+            continue;
+        }
+
+        let path = dir.join(language).join(name);
+        let mut new = String::new();
+        if let Ok(old) = fs::read_to_string(&path)
+            && file.read_to_string(&mut new).is_ok()
+            && is_same_with_accent_key(&old, &new)
+        {
+            fs::write(path, new)?;
+        }
+    }
+
     Ok(())
+}
+
+/// Whether `old` is the layout `new` with `*` in place of its dead keys.
+fn is_same_with_accent_key(old: &str, new: &str) -> bool {
+    let (Ok(old), Ok(mut new)) = (
+        serde_json::from_str::<Value>(old),
+        serde_json::from_str::<Value>(new),
+    ) else {
+        return false;
+    };
+    let Some(Value::Object(dead)) = new.as_object_mut().and_then(|new| new.remove("dead")) else {
+        return false;
+    };
+    let rows = new["layers"]["main"].as_array_mut().into_iter().flatten();
+    for row in rows {
+        if let Value::String(row) = row {
+            for label in dead.keys() {
+                *row = row.replace(&format!("&{label}"), "*");
+            }
+        }
+    }
+
+    old == new
 }
 
 /// Whether `old` is the same corpus as `new`, but from before magic keys were supported, or the
@@ -233,7 +298,8 @@ mod tests {
             .unwrap();
         let mut archive = ZipArchive::new(zip.finish().unwrap()).unwrap();
 
-        update_language_data(&mut archive, &installed).unwrap();
+        let languages = update_language_data(&mut archive, &installed).unwrap();
+        assert_eq!(languages, ["added"]);
 
         for name in ["old", "added"] {
             assert_eq!(read(&installed, name), read(&new, name), "{name}");
@@ -241,6 +307,48 @@ mod tests {
         assert_eq!(read(&installed, "own"), own);
         assert_eq!(read(&installed, "current"), current);
         assert_eq!(fs::read_dir(&installed).unwrap().count(), 5);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn accent_keys_become_dead_keys_together_with_new_data() {
+        let root = std::env::temp_dir().join(format!("oxeylyzer-layouts-{}", std::process::id()));
+        let layout = |keys: &str, dead: &str| {
+            format!(r#"{{ "name": "x", "layers": {{ "main": ["{keys}", "a b"] }}{dead} }}"#)
+        };
+        let dead = r#", "dead": { "acc": { "a": "à" } }"#;
+        let new = layout("q &acc w", dead);
+        let installed = [
+            ("added/old.dof", layout("q * w", "")),
+            ("added/edited.dof", layout("* q w", "")),
+            ("added/own-dead.dof", layout("q &acc w", ", \"dead\": {}")),
+            ("added/broken.dof", "{".to_string()),
+            ("known/old.dof", layout("q * w", "")),
+        ];
+
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, old) in &installed {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, old).unwrap();
+            let path = format!("{}static/layouts/{name}", zip_folder());
+            zip.start_file(path, SimpleFileOptions::default()).unwrap();
+            zip.write_all(new.as_bytes()).unwrap();
+        }
+        let removed = format!("{}static/layouts/added/removed.dof", zip_folder());
+        zip.start_file(removed, SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(new.as_bytes()).unwrap();
+        let mut archive = ZipArchive::new(zip.finish().unwrap()).unwrap();
+
+        update_layouts(&mut archive, &root, &["added".to_string()]).unwrap();
+
+        for (name, old) in installed {
+            let expected = if name == "added/old.dof" { &new } else { &old };
+            assert_eq!(&fs::read_to_string(root.join(name)).unwrap(), expected);
+        }
+        assert!(!root.join("added/removed.dof").exists());
 
         fs::remove_dir_all(root).unwrap();
     }
