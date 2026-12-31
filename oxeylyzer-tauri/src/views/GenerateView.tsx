@@ -208,7 +208,7 @@ export default function GenerateView() {
 
   async function handleSave(i: number) {
     try {
-      const { name } = await saveGeneratedLayout(i, saveStates()[i].name);
+      const name = await saveGeneratedLayout(i, saveStates()[i].name);
       setError("");
       setSaveStates((prev) => prev.map((s, idx) => (idx === i ? { ...s, savedAs: name } : s)));
     } catch (e) {

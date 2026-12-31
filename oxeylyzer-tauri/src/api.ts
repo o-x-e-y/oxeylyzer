@@ -122,7 +122,7 @@ export async function saveCustomLayout(
   baseName: string,
   keys: string,
   newName: string,
-): Promise<Layout> {
+): Promise<string> {
   return invoke("save_custom_layout", { baseName, keys, newName });
 }
 
@@ -132,7 +132,7 @@ export async function analyzeGenerated(): Promise<Layout[]> {
 }
 
 /** Saves a result of the last generation. Without a name, it gets the default one. */
-export async function saveGeneratedLayout(index: number, newName: string): Promise<Layout> {
+export async function saveGeneratedLayout(index: number, newName: string): Promise<string> {
   return invoke("save_generated_layout", { index, newName });
 }
 

@@ -199,7 +199,9 @@ pub struct WeightsDto {
     pub bad_redirects: f64,
     pub bad_redirects_sfs: f64,
     pub finger_weights: FingerWeights,
+    #[serde(default)]
     pub off_home: WeightPerFinger,
+    #[serde(default)]
     pub bottom_row: WeightPerFinger,
 }
 
@@ -1439,7 +1441,7 @@ fn save_custom_layout(
     keys: String,
     new_name: String,
     state: tauri::State<'_, AppState>,
-) -> Result<LayoutDto, String> {
+) -> Result<String, String> {
     let layout = with_keys(&get_layout(&state, &base_name)?, &keys)?;
     save_new_layout(&state, &layout, &new_name)
 }
@@ -1450,14 +1452,15 @@ fn save_generated_layout(
     index: usize,
     new_name: String,
     state: tauri::State<'_, AppState>,
-) -> Result<LayoutDto, String> {
+) -> Result<String, String> {
     let layout = state.generated.lock().unwrap().get(index).cloned();
     let layout = layout.ok_or("This layout isn't available anymore.")?;
     save_new_layout(&state, &layout, &new_name)
 }
 
-fn save_new_layout(state: &AppState, layout: &Layout, name: &str) -> Result<LayoutDto, String> {
-    let engine = state.engine.lock().unwrap().clone();
+/// Returns the name that the layout was saved with. This doesn't analyze it, because the current
+/// language doesn't have to support its rules.
+fn save_new_layout(state: &AppState, layout: &Layout, name: &str) -> Result<String, String> {
     let language = layout_language(state);
     let mut layouts = state.layouts.lock().unwrap();
     let name = match name.trim() {
@@ -1479,8 +1482,7 @@ fn save_new_layout(state: &AppState, layout: &Layout, name: &str) -> Result<Layo
     };
     let json =
         serde_json::to_string_pretty(&layout).map_err(|e| format!("Serialization failed: {e}"))?;
-    let saved = write_layout(&mut layouts, path, &json)?;
-    layout_to_dto(&engine, &saved, &[])
+    Ok(write_layout(&mut layouts, path, &json)?.name)
 }
 
 /// The name that the REPL would give a layout, if that isn't taken yet.
@@ -2163,14 +2165,17 @@ mod tests {
         assert!(shown[0].name.ends_with("1-ma"), "{}", shown[0].name);
         assert!(shown[0].rules.magic[0].rules.len() <= 3);
 
-        let saved = save_new_layout(&state, &found, "").unwrap();
+        let analyzed = |name: String| {
+            layout_to_dto(&run.engine, &get_layout(&state, &name).unwrap(), &[]).unwrap()
+        };
+        let saved = analyzed(save_new_layout(&state, &found, "").unwrap());
         assert_eq!(saved.name, shown[0].name);
         assert_eq!(saved.rules, shown[0].rules);
         let loaded = get_layout(&state, &saved.name).unwrap();
         assert_eq!(loaded.magic, found.magic);
         assert_eq!(loaded.adaptive, found.adaptive);
         let second = save_new_layout(&state, &found, " ").unwrap();
-        assert!(second.name.ends_with("2-ma"), "{}", second.name);
+        assert!(second.ends_with("2-ma"), "{second}");
 
         let run = GenerateRun {
             max_rules: Some(3),
@@ -2193,7 +2198,7 @@ mod tests {
             keys.swap(0, 11);
             let swapped = with_keys(&layout, &keys.iter().collect::<String>()).unwrap();
             let saved = save_new_layout(&state, &swapped, &format!("{name} swapped")).unwrap();
-            let saved_layout = get_layout(&state, &saved.name).unwrap();
+            let saved_layout = get_layout(&state, &saved).unwrap();
             assert_eq!(saved_layout.keys, swapped.keys);
             assert_eq!(saved_layout.magic, layout.magic);
             assert_eq!(saved_layout.adaptive, layout.adaptive);
@@ -2252,7 +2257,7 @@ mod tests {
         }
         let saved = with_keys(&layout, &on_screen).unwrap();
         let saved = save_new_layout(&state, &saved, "").unwrap();
-        assert_eq!(saved.keys, on_screen);
+        assert_eq!(typed_keys(&get_layout(&state, &saved).unwrap()), on_screen);
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2329,6 +2334,9 @@ mod tests {
         assert_eq!(shown.len(), results.len());
         assert_eq!(state.generated.lock().unwrap().len(), results.len());
         assert!(generated_dtos(&state, &old_data, &results).is_err());
+        // They can still be saved
+        let name = save_new_layout(&state, &results[0], "").unwrap();
+        assert_eq!(get_layout(&state, &name).unwrap().keys, results[0].keys);
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2573,6 +2581,18 @@ mod tests {
         assert!(new_layout_path(&dirs, &layouts, "english", "QWERTY").is_err());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn presets_from_before_a_weight_existed_still_load() {
+        let weights = config_to_dto(&Config::with_defaults()).weights;
+        let mut preset = toml::Value::try_from(&weights).unwrap();
+        for new in ["skbs", "off_home", "bottom_row"] {
+            preset.as_table_mut().unwrap().remove(new).unwrap();
+        }
+        let loaded: WeightsDto = toml::from_str(&toml::to_string(&preset).unwrap()).unwrap();
+        assert_eq!(loaded.sfbs, weights.sfbs);
+        assert_eq!(loaded.off_home.pinky, 0.0);
     }
 
     #[test]
