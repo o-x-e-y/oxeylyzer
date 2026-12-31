@@ -192,7 +192,7 @@ impl Repl {
     pub fn new(dirs: OxeylyzerDirs) -> Result<Self> {
         dirs.ensure_config()?;
         let config = Config::with_loaded_weights(dirs.config_file())?;
-        let data = Data::load(dirs.data_dir().join(&config.corpus)).unwrap();
+        let data = Data::load(dirs.data_dir().join(&config.corpus))?;
         let language = data.name.clone();
 
         let corpus_configs = config.corpus_configs.clone();
@@ -478,8 +478,15 @@ impl Repl {
 
     fn placeholder_name(&self, layout: &FastLayout) -> Result<String> {
         Layout::from(layout.clone())
-            .default_name(|name| self.saved.contains_key(name))
+            .default_name(|name| self.saved.contains_key(name) || self.layout_path(name).exists())
             .ok_or(ReplError::FailedToFindPlaceholderName)
+    }
+
+    /// Where a layout with this name is saved.
+    fn layout_path(&self, name: &str) -> PathBuf {
+        let file = name.replace(' ', "_").to_lowercase();
+        let folder = self.dirs.layouts_dir().join(&self.languages[0].0);
+        folder.join(file).with_extension("dof")
     }
 
     pub fn save(&mut self, name_or_nr: &str, name: Option<String>) -> Result<ReplResponse> {
@@ -493,13 +500,7 @@ impl Repl {
         };
 
         layout.name = Some(new_name.clone());
-        let name_path = new_name.replace(' ', "_").to_lowercase();
-        let path = self
-            .dirs
-            .layouts_dir()
-            .join(&self.languages[0].0)
-            .join(name_path)
-            .with_extension("dof");
+        let path = self.layout_path(&new_name);
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder).path_context(folder)?;
         }
@@ -542,13 +543,7 @@ impl Repl {
             }
         }
         self.saved.remove(&key);
-        let name_path = key.replace(' ', "_");
-        let path = self
-            .dirs
-            .layouts_dir()
-            .join(&self.languages[0].0)
-            .join(&name_path)
-            .with_extension("dof");
+        let path = self.layout_path(&key);
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
@@ -854,10 +849,11 @@ impl Repl {
                 let layouts = load_layouts(self.dirs.layouts_dir().join(language.as_ref()))
                     .inspect_err(|e| eprintln!("{e}"))?;
 
-                println!(
-                    "Included layouts from language '{}'",
-                    language.as_ref().display()
-                );
+                let name = language.as_ref().display();
+                match layouts.is_empty() {
+                    true => println!("There are no layouts for language '{name}'"),
+                    false => println!("Included layouts from language '{name}'"),
+                }
 
                 Ok::<_, ReplError>(layouts)
             })
@@ -1478,9 +1474,11 @@ mod tests {
         assert_eq!(searched.magic, opal_adaptive.magic);
         assert_eq!(searched.adaptive.values().flatten().count(), 2);
 
+        // A name can also be taken by a file that isn't loaded
+        std::fs::write(repl.layout_path("nstd1-m"), "").unwrap();
         for (layout, name) in [
-            ("opal", "nstd1-m"),
             ("opal", "nstd2-m"),
+            ("opal", "nstd3-m"),
             ("opal-adaptive", "nstd1-ma"),
             ("neon", "ncts1-c"),
         ] {
@@ -1493,6 +1491,9 @@ mod tests {
         };
         assert_eq!(all.default_name(|_| false).unwrap(), "nstd1-mac");
         assert_eq!(REPL.placeholder_name(&QWERTY).unwrap(), "asdf1");
+
+        repl.respond("include klingon").unwrap();
+        repl.respond("generate opal 0").unwrap();
 
         std::fs::remove_dir_all(root).unwrap();
     }

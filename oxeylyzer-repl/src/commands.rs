@@ -130,9 +130,10 @@ impl Repl {
                 println!("{printable}");
             }
             (RR::MultipleLayouts { layouts, printable }, 0) => {
-                let mut layout = layouts[0].clone();
-                layout.name = format!("{original} (idx 0)");
-                self.insert_temp_layout(command, layout);
+                if let Some(mut layout) = layouts.into_iter().next() {
+                    layout.name = format!("{original} (idx 0)");
+                    self.insert_temp_layout(command, layout);
+                }
                 println!("{printable}");
             }
             (RR::SingleLayout { layout, .. }, _) => {
@@ -141,9 +142,10 @@ impl Repl {
                 self.insert_temp_layout(command, layout)
             }
             (RR::MultipleLayouts { layouts, .. }, _) => {
-                let mut layout = layouts[0].clone();
-                layout.name = format!("{original} (idx 0)");
-                self.insert_temp_layout(command, layout)
+                if let Some(mut layout) = layouts.into_iter().next() {
+                    layout.name = format!("{original} (idx 0)");
+                    self.insert_temp_layout(command, layout)
+                }
             }
             _ => {}
         }
