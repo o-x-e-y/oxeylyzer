@@ -30,7 +30,8 @@ type Props = {
   shape: number[];
   class?: string;
   highlight?: string[];
-  heatmap?: Record<string, number>;
+  /** How often each key is pressed in %, by position or by character */
+  heatmap?: number[] | Record<string, number>;
   /** Enable drag-and-drop swapping */
   draggable?: boolean;
   onSwap?: (_fromIdx: number, _toIdx: number) => void;
@@ -202,9 +203,10 @@ export default function KeyboardDisplay(props: Props) {
   const isHighlighted = (key: string) => props.highlight?.includes(key) ?? false;
   const isPinned = (key: string) => props.pinned?.has(key) ?? false;
 
-  const heatStyle = (key: string): string => {
-    if (!props.heatmap) return "";
-    return heatStyleFor(props.heatmap[key] ?? 0);
+  const heatStyle = (key: string, idx: number): string => {
+    const heatmap = props.heatmap;
+    if (!heatmap) return "";
+    return heatStyleFor((Array.isArray(heatmap) ? heatmap[idx] : heatmap[key]) ?? 0);
   };
 
   const handleDragEnd = ({ draggable, droppable }: DragEvent) => {
@@ -253,7 +255,7 @@ export default function KeyboardDisplay(props: Props) {
                   isHighlighted={isHighlighted(char())}
                   isPinned={isPinned(char())}
                   isDisabled={props.disabledIndices?.has(flatIdx) ?? false}
-                  heatStyle={heatStyle(char())}
+                  heatStyle={heatStyle(char(), flatIdx)}
                   fingerColor={props.fingerColors?.[flatIdx]}
                   interactive={props.interactive ?? false}
                   draggableEnabled={props.draggable ?? false}

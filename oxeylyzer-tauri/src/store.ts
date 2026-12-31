@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
 import { createStore } from "solid-js/store";
 import { listLayouts, listLanguages, currentLanguage, getCharFrequencies } from "./api";
-import type { Layout } from "./types";
+import type { Language, Layout, Skipped } from "./types";
 
 export type HeatScheme = "original" | "playground" | "v2";
 export const [heatScheme, setHeatScheme] = createSignal<HeatScheme>("playground");
@@ -14,16 +14,19 @@ export const [backendError, setBackendError] = createSignal<string | null>(null)
 
 type AppStore = {
   layouts: Layout[];
+  /** Layouts that couldn't be loaded or analyzed */
+  skipped: Skipped[];
   languages: string[];
-  currentLanguage: string;
-  /** char → frequency percent (0–100), for heatmap coloring */
+  language: Language;
+  /** char → frequency percent (0–100), for coloring keys that aren't analyzed yet */
   charFrequencies: Record<string, number>;
 };
 
 export const [appStore, setAppStore] = createStore<AppStore>({
   layouts: [],
+  skipped: [],
   languages: [],
-  currentLanguage: "",
+  language: { description: "", languages: [], sfr: 0, included: [] },
   charFrequencies: {},
 });
 
@@ -40,7 +43,7 @@ export async function refreshStore(): Promise<void> {
 }
 
 export async function fetchStore(): Promise<void> {
-  const [layouts, languages, lang, freqList] = await Promise.all([
+  const [{ layouts, skipped }, languages, language, freqList] = await Promise.all([
     listLayouts(),
     listLanguages(),
     currentLanguage(),
@@ -54,8 +57,9 @@ export async function fetchStore(): Promise<void> {
 
   setAppStore({
     layouts,
+    skipped,
     languages,
-    currentLanguage: lang,
+    language,
     charFrequencies,
   });
   setDataVersion((v) => v + 1);

@@ -16,6 +16,7 @@ pub mod context_ngrams;
 pub mod corpus_cleaner;
 /// Basic data structures for corpus information.
 pub mod data;
+pub mod dead;
 /// Fast layout representation for optimization.
 pub mod fast_layout;
 /// Layout generation algorithms.
@@ -23,6 +24,7 @@ pub mod generate;
 /// Layout representation and evaluation.
 pub mod layout;
 pub mod magic;
+pub mod rule_usage;
 /// Trigram pattern analysis.
 pub mod trigram_patterns;
 /// Miscellaneous utility functions.
@@ -112,8 +114,27 @@ pub enum OxeylyzerError {
     /// A layout has more magic keys than there are characters for.
     #[error("Layouts can have at most {max} magic keys, found {0}.", max = magic::MAGIC_CHARS.len())]
     TooManyMagicKeys(usize),
-    /// The corpus or layout uses a character that represents a magic key.
-    #[error("'{0}' is used to represent a magic key, so it can't be a normal character as well.")]
+    /// A layout has more dead keys than there are characters for.
+    #[error("Layouts can have at most {max} dead keys, found {0}.", max = dead::DEAD_CHARS.len())]
+    TooManyDeadKeys(usize),
+    /// Two sequences with a dead key type the same character and are equally short.
+    #[error(
+        "'{output}' can be typed with both '{}' and '{}', so it's unclear which one should be used.",
+        .sequences[0], .sequences[1]
+    )]
+    AmbiguousDeadKey {
+        /// What both sequences type.
+        output: char,
+        /// The keys of both sequences.
+        sequences: [String; 2],
+    },
+    /// Dead keys together with something that doesn't support them.
+    #[error("Dead keys can't be used together with {0} yet.")]
+    UnsupportedWithDeadKeys(&'static str),
+    /// The corpus or layout uses a character that represents a magic or dead key.
+    #[error(
+        "'{0}' is used to represent a magic or dead key, so it can't be a normal character as well."
+    )]
     ReservedCharacter(char),
     /// The corpus is too large to search for magic rules with.
     #[error("The corpus is too large to search for magic rules with.")]
@@ -121,13 +142,23 @@ pub enum OxeylyzerError {
     /// A layout has multiple keys for the same character, which the rule search doesn't support.
     #[error("Searching for magic rules needs a layout with only one key for '{0}'.")]
     RepeatedKey(char),
-    /// The language data is too old to analyze magic keys with.
+    /// The layout has no magic key to search rules for.
+    #[error("This layout has no magic key to search rules for. Add one to its .dof as `&name`.")]
+    NoMagicKeys,
+    /// The data of these languages is too old to analyze magic keys with.
     #[error(
-        "The data for language '{0}' doesn't contain what is needed to analyze magic keys and \
-        adaptive swaps. \
-        Run `load {0}` to generate it again from the corpus."
+        "The data for language '{}' doesn't contain what is needed to analyze magic keys, \
+        adaptive swaps and dead keys. \
+        Run `load {}` to generate it again from the corpus.",
+        .0.join("' and '"), .0.join("` and `load ")
     )]
-    MissingContextNgrams(String),
+    MissingContextNgrams(Vec<String>),
+    /// The share of a language in a mix is too low or too high.
+    #[error("The share of '{0}' has to be above 0 and at most {max}, not {1}.", max = data::mix::MAX_SHARE)]
+    InvalidShare(String, f64),
+    /// A language without any characters can't be part of a mix.
+    #[error("The data for language '{0}' is empty.")]
+    EmptyData(String),
 
     /// Wrapper for general anyhow errors.
     #[error("{0:#}")]

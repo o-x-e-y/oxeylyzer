@@ -1,10 +1,7 @@
 //! Counts that are needed to find out what changing a magic rule does. These are the same for every
 //! search, so they are made once for a layout and then only read.
 
-use crate::{
-    OxeylyzerError, Result, analyzer_data::AnalyzerData, generate::trigram_counts::CHUNK,
-    magic::ContextCounts,
-};
+use crate::{analyzer_data::AnalyzerData, generate::trigram_counts::CHUNK, magic::ContextCounts};
 use itertools::Itertools;
 use std::{ops::Range, sync::Arc};
 
@@ -115,16 +112,14 @@ impl RuleIndex {
         chars: Box<[u8]>,
         chiral: &[u8],
         common_count: i64,
-    ) -> Result<Self> {
+    ) -> Self {
         let len = context_counts.mapping.len();
         let bigrams = context_counts.context_bigrams.to_vec();
         let contexts = [0, 1, 2].map(|i| context_counts.contexts[i].to_vec());
         let middles = contexts[0].iter().filter(|([_, _, b, _], _)| *b != 0);
 
-        // Nothing can happen more often than there are characters
-        if context_counts.char_total() > i32::MAX as i64 {
-            return Err(OxeylyzerError::CorpusTooLarge);
-        }
+        // Nothing can happen more often than there are characters, which `Data::capped` limits
+        assert!(context_counts.char_total() <= i32::MAX as i64);
 
         let mut trigram_counts = vec![0u32; len.pow(3)];
         for &([_, a, b, c], count) in middles.clone() {
@@ -243,7 +238,7 @@ impl RuleIndex {
             }
         }
 
-        Ok(Self {
+        Self {
             context_counts: context_counts.clone(),
             followers: ByPair::new(followers, pair_amount),
             after: after.into(),
@@ -261,7 +256,7 @@ impl RuleIndex {
             common_windows: common_windows.map(|w| ByPair::new(w, pair_amount)),
             pairs_together: pairs_together.into(),
             pairs_with_char: pairs_with_char.into(),
-        })
+        }
     }
 
     /// The amount of characters on the layout.

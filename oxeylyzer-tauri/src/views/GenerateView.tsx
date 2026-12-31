@@ -1,19 +1,22 @@
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import KeyboardDisplay from "../components/KeyboardDisplay";
 import LayoutSearch from "../components/LayoutSearch";
+import RuleList from "../components/RuleList";
 import Dropdown from "../components/Dropdown";
-import { appStore } from "../store";
-import { startGenerate, saveCustomLayout, cancelGenerate } from "../api";
+import FingerStats from "../components/FingerStats";
+import { AnalyzeStatColumns } from "../components/StatColumns";
+import { appStore, dataVersion } from "../store";
+import { analyzeGenerated, startGenerate, saveGeneratedLayout, cancelGenerate } from "../api";
 import type { Layout } from "../types";
 import { listen } from "@tauri-apps/api/event";
 
 type SaveState = { name: string; savedAs: string | null };
 
-/** The first four keys of the second row, e.g. "stnd" — the default name for a save. */
-function defaultName(layout: Layout): string {
-  const start = layout.shape[0] ?? 0;
-  return Array.from(layout.keys).slice(start, start + 4).join("");
-}
+// The same defaults as in the REPL. Searching for rules or swaps takes a lot longer for each layout.
+const DEFAULT_COUNT = 700;
+const DEFAULT_COUNT_WITH_SEARCH = 250;
+const DEFAULT_MAX_RULES = 10;
+const DEFAULT_MAX_SWAPS = 8;
 
 const ALGORITHMS: { id: string; label: string; hint: string }[] = [
   { id: "hill", label: "hill climb", hint: "fastest — many layouts per second" },
@@ -22,21 +25,86 @@ const ALGORITHMS: { id: string; label: string; hint: string }[] = [
   { id: "lahc", label: "late acceptance", hint: "consistent results, slower" },
 ];
 
+function SearchOption(props: {
+  label: string;
+  hint: string;
+  disabled: boolean;
+  checked: boolean;
+  onCheck: (_on: boolean) => void;
+  max: number;
+  onMax: (_max: number) => void;
+}) {
+  return (
+    <div class="flex items-center gap-2 font-mono text-sm text-neutral-300">
+      <label
+        class="flex items-center gap-1.5 w-40 select-none"
+        classList={{ "opacity-40": props.disabled, "cursor-pointer": !props.disabled }}
+      >
+        <input
+          type="checkbox"
+          class="accent-neutral-400"
+          checked={props.checked}
+          disabled={props.disabled}
+          onChange={(e) => props.onCheck(e.currentTarget.checked)}
+        />
+        {props.label}
+      </label>
+      <Show when={props.checked}>
+        <span class="text-neutral-500">at most</span>
+        <input
+          type="number"
+          class="bg-neutral-800 border border-neutral-600 text-neutral-100 px-2 py-0.5 w-16"
+          value={props.max}
+          min={1}
+          max={100}
+          onInput={(e) => {
+            const max = parseInt(e.currentTarget.value);
+            if (max >= 1) props.onMax(max);
+          }}
+          onBlur={(e) => (e.currentTarget.value = String(props.max))}
+        />
+      </Show>
+      <span class="text-xs text-neutral-500">{props.hint}</span>
+    </div>
+  );
+}
+
 export default function GenerateView() {
-  const [baseName, setBaseNameRaw] = createSignal(appStore.layouts[0]?.name ?? "");
+  // Nothing chosen means the best layout, whichever that is at the moment.
+  const [chosenBase, setChosenBase] = createSignal<string | null>(null);
+  const baseLayout = createMemo(
+    () => appStore.layouts.find((l) => l.name === chosenBase()) ?? appStore.layouts[0],
+  );
+  const baseName = () => baseLayout()?.name ?? "";
   // Pins are characters of the base layout, so they don't carry over to another one.
   const setBaseName = (name: string) => {
     if (name !== baseName()) setPinnedChars(new Set<string>());
-    setBaseNameRaw(name);
+    setChosenBase(name);
   };
-  const [countStr, setCountStr] = createSignal("1000");
-  const count = () => Math.max(1, parseInt(countStr()) || 1);
+
+  const [wantsRules, setWantsRules] = createSignal(false);
+  const [wantsSwaps, setWantsSwaps] = createSignal(false);
+  const [maxRules, setMaxRules] = createSignal(DEFAULT_MAX_RULES);
+  const [maxSwaps, setMaxSwaps] = createSignal(DEFAULT_MAX_SWAPS);
+  const hasDeadKeys = () => (baseLayout()?.rules.dead.length ?? 0) > 0;
+  const hasMagicKeys = () => (baseLayout()?.rules.magic.length ?? 0) > 0;
+  const searchesRules = () => wantsRules() && hasMagicKeys() && !hasDeadKeys();
+  const searchesSwaps = () => wantsSwaps() && !hasDeadKeys();
+  const usesAlgorithm = () =>
+    !searchesRules() && !searchesSwaps() && (baseLayout()?.rules.chiral.length ?? 0) === 0;
+
+  const [countStr, setCountStr] = createSignal<string | null>(null);
+  const defaultCount = () =>
+    searchesRules() || searchesSwaps() ? DEFAULT_COUNT_WITH_SEARCH : DEFAULT_COUNT;
+  const count = () => {
+    const n = parseInt(countStr() ?? "");
+    return isNaN(n) ? defaultCount() : Math.max(1, n);
+  };
   const [visibleCount, setVisibleCount] = createSignal(10);
   const [pinnedChars, setPinnedChars] = createSignal<Set<string>>(new Set());
   const [algorithm, setAlgorithm] = createSignal("ils");
 
   const pins = createMemo(() => [...pinnedChars()].join(""));
-  const baseLayout = createMemo(() => appStore.layouts.find((l) => l.name === baseName()));
 
   function togglePin(char: string) {
     setPinnedChars((prev) => {
@@ -51,9 +119,31 @@ export default function GenerateView() {
   const [wasCancelled, setWasCancelled] = createSignal(false);
   const [progress, setProgress] = createSignal<{ done: number; total: number } | null>(null);
   const [results, setResults] = createSignal<Layout[]>([]);
-  // The layout the shown results were generated from; saves derive from it.
-  const [runBase, setRunBase] = createSignal("");
+  // Whether the shown results have rules of their own.
+  const [foundRules, setFoundRules] = createSignal(false);
   const [saveStates, setSaveStates] = createSignal<SaveState[]>([]);
+  const [expanded, setExpanded] = createSignal<number | null>(null);
+  // The stats of the results are for the language and weights at this version of the data.
+  let resultsVersion = 0;
+
+  /** Results keep their order, since that's how they are saved. */
+  async function updateResults() {
+    const version = dataVersion();
+    if (running() || results().length === 0 || version === resultsVersion) return;
+    resultsVersion = version;
+    try {
+      const updated = await analyzeGenerated();
+      if (running() || version !== dataVersion()) return;
+      setError("");
+      // Unchanged ones stay the same objects, so typing a name isn't interrupted
+      setResults((prev) =>
+        updated.map((l, i) => (l.stats.score === prev[i]?.stats.score ? prev[i] : l)),
+      );
+    } catch (e) {
+      setError(`These results still have the stats from before the last change: ${e}`);
+    }
+  }
+  createEffect(on(dataVersion, updateResults, { defer: true }));
   const [error, setError] = createSignal("");
 
   onMount(() => {
@@ -70,6 +160,9 @@ export default function GenerateView() {
         setRunning(false);
         setCancelling(false);
         setProgress(null);
+        setExpanded(null);
+        // The language can have changed while it was running
+        updateResults();
       }),
     ];
     onCleanup(() => unlisteners.forEach((u) => u.then((unlisten) => unlisten())));
@@ -82,10 +175,18 @@ export default function GenerateView() {
     setResults([]);
     setProgress({ done: 0, total: count() });
     setError("");
-    setRunBase(baseName());
+    setFoundRules(searchesRules() || searchesSwaps());
+    resultsVersion = dataVersion();
 
     try {
-      await startGenerate(baseName(), count(), pins(), algorithm());
+      await startGenerate({
+        baseLayout: baseName(),
+        count: count(),
+        pins: pins(),
+        algorithm: algorithm(),
+        maxRules: searchesRules() ? maxRules() : null,
+        maxSwaps: searchesSwaps() ? maxSwaps() : null,
+      });
     } catch (e) {
       setError(String(e));
       setRunning(false);
@@ -106,10 +207,8 @@ export default function GenerateView() {
   }
 
   async function handleSave(i: number) {
-    const layout = results()[i];
-    const name = saveStates()[i].name.trim() || defaultName(layout);
     try {
-      await saveCustomLayout(runBase(), layout.keys, name);
+      const name = await saveGeneratedLayout(i, saveStates()[i].name);
       setError("");
       setSaveStates((prev) => prev.map((s, idx) => (idx === i ? { ...s, savedAs: name } : s)));
     } catch (e) {
@@ -127,7 +226,10 @@ export default function GenerateView() {
         <div class="flex items-center gap-3">
           <label class="text-sm text-neutral-400 font-mono w-28 shrink-0">Based on</label>
           <LayoutSearch value={baseName()} onSelect={setBaseName} />
-          <span class="text-xs text-neutral-400 font-mono">{baseName()}</span>
+          <span class="text-xs text-neutral-400 font-mono">
+            {baseName()}
+            {chosenBase() === null ? " (the best one)" : ""}
+          </span>
         </div>
 
         {/* Count */}
@@ -136,16 +238,45 @@ export default function GenerateView() {
           <input
             type="number"
             class="bg-neutral-800 border border-neutral-600 text-neutral-100 font-mono text-sm px-2 py-1 w-28"
-            value={countStr()}
+            value={countStr() ?? defaultCount()}
             min={1}
-            max={10000}
-            onInput={(e) => setCountStr(e.currentTarget.value)}
+            onInput={(e) => setCountStr(e.currentTarget.value || null)}
+            onBlur={(e) => (e.currentTarget.value = String(count()))}
           />
-          <span class="text-xs text-neutral-500">500–1000 recommended</span>
+        </div>
+
+        {/* Rules */}
+        <div class="flex items-start gap-3">
+          <label class="text-sm text-neutral-400 font-mono w-28 shrink-0">Search for</label>
+          <div class="flex flex-col gap-1.5">
+            <SearchOption
+              label="magic rules"
+              hint={hasMagicKeys() ? "not counting repeats" : "this layout has no magic key"}
+              disabled={!hasMagicKeys() || hasDeadKeys()}
+              checked={searchesRules()}
+              onCheck={setWantsRules}
+              max={maxRules()}
+              onMax={setMaxRules}
+            />
+            <SearchOption
+              label="adaptive swaps"
+              hint=""
+              disabled={hasDeadKeys()}
+              checked={searchesSwaps()}
+              onCheck={setWantsSwaps}
+              max={maxSwaps()}
+              onMax={setMaxSwaps}
+            />
+            <div class="text-xs text-neutral-500">
+              {hasDeadKeys()
+                ? "Searching doesn't work with dead keys yet."
+                : "Otherwise the results keep the rules of the base layout."}
+            </div>
+          </div>
         </div>
 
         {/* Algorithm */}
-        <div class="flex items-center gap-3">
+        <div class="flex items-center gap-3" classList={{ hidden: !usesAlgorithm() }}>
           <label class="text-sm text-neutral-400 font-mono w-28 shrink-0">Algorithm</label>
           <Dropdown value={algorithm()} onChange={setAlgorithm}>
             <For each={ALGORITHMS}>{(a) => <option value={a.id}>{a.label}</option>}</For>
@@ -169,7 +300,7 @@ export default function GenerateView() {
                     keys={bl().keys}
                     keyboard={bl().keyboard}
                     shape={bl().shape}
-                    heatmap={appStore.charFrequencies}
+                    heatmap={bl().key_usage}
                     interactive={true}
                     pinned={pinnedChars()}
                     onKeyClick={(ch) => togglePin(ch)}
@@ -265,6 +396,12 @@ export default function GenerateView() {
                     <span class="text-neutral-500 text-xs">
                       sfb: {layout.stats.sfb.toFixed(3)}%
                     </span>
+                    <button
+                      class="ml-auto border border-neutral-600 text-xs font-mono px-2 py-0.5 hover:bg-neutral-700"
+                      onClick={() => setExpanded((prev) => (prev === i() ? null : i()))}
+                    >
+                      {expanded() === i() ? "▲ hide" : "▼ stats"}
+                    </button>
                   </div>
 
                   <div class="pl-8 w-96">
@@ -272,9 +409,21 @@ export default function GenerateView() {
                       keys={layout.keys}
                       keyboard={layout.keyboard}
                       shape={layout.shape}
-                      heatmap={appStore.charFrequencies}
+                      heatmap={layout.key_usage}
                     />
                   </div>
+                  <Show when={foundRules() || expanded() === i()}>
+                    <div class="pl-8">
+                      <RuleList rules={layout.rules} />
+                    </div>
+                  </Show>
+
+                  <Show when={expanded() === i()}>
+                    <div class="pl-8 flex flex-col gap-4">
+                      <AnalyzeStatColumns stats={layout.stats} />
+                      <FingerStats stats={layout.stats} />
+                    </div>
+                  </Show>
 
                   <div class="pl-8 flex items-center gap-2">
                     <Show
@@ -288,7 +437,7 @@ export default function GenerateView() {
                       <label class="text-xs text-neutral-500 font-mono shrink-0">Save as</label>
                       <input
                         class="bg-neutral-800 border border-neutral-600 text-neutral-100 font-mono text-xs px-2 py-0.5 w-44"
-                        placeholder={defaultName(layout)}
+                        placeholder={layout.name}
                         value={save()?.name ?? ""}
                         onInput={(e) => updateSaveName(i(), e.currentTarget.value)}
                       />

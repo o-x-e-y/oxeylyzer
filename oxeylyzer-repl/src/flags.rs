@@ -15,7 +15,8 @@ xflags::xflags! {
         /// swap sturdy ab -> swaps ab
         /// swap sturdy abc -> swaps a -> b -> c
         /// swap sturdy ab abc -> swaps a -> b and then a -> b -> c
-        /// `*` is the magic key. For a letter on both hands, uppercase is the one on the right.
+        /// `*` is the magic key, or the dead key if there is no magic key. For a letter on both hands,
+        /// uppercase is the one on the right.
         cmd swap {
             required name: String
             repeated swaps: String
@@ -30,7 +31,7 @@ xflags::xflags! {
             optional name: String
             optional count: usize
             /// Sets pinned characters on the layout to optimize, `-p abc` pins `abc`. `*` pins the
-            /// magic key.
+            /// magic and dead keys.
             optional -p, --pins pins: String
             /// Also search for the best rules for the magic key. Without this, generated layouts
             /// keep the magic rules of the base layout.
@@ -84,9 +85,13 @@ xflags::xflags! {
             required name: String
             optional -c, --count count: usize
             }
-        /// Set a language to be used for analysis. Tries to load corpus when not present.
+        /// Set a language to be used for analysis, or a mix with a share for each language:
+        /// language italian:70 english:30 -> 70% of the characters are italian, 30% english
+        /// Shares don't have to add up to 100.
         cmd language l lang {
-            optional language: PathBuf
+            repeated languages: String
+            /// Save the mix as a new language with this name, and switch to that.
+            optional --save name: String
         }
         /// Include layouts stored under a different language
         cmd include {

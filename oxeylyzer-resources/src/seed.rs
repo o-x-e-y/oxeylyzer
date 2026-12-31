@@ -45,7 +45,7 @@ pub fn ensure_config(dirs: &OxeylyzerDirs) -> Result<(), ResourceError> {
 /// pointing into the data root for this installation.
 fn default_config_toml(dirs: &OxeylyzerDirs) -> Result<String, ResourceError> {
     let config = Config {
-        corpus: dirs.language_data_dir().join("shai.json"),
+        corpus: dirs.language_data_dir().join("english.json"),
         layouts: vec![
             dirs.layouts_dir().join("english").join("*.dof"),
             dirs.layouts_dir().join("shai").join("*.dof"),
@@ -55,4 +55,21 @@ fn default_config_toml(dirs: &OxeylyzerDirs) -> Result<String, ResourceError> {
     };
 
     toml::to_string_pretty(&config).map_err(|e| ResourceError::Config(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_installs_start_with_english() {
+        let root = std::env::temp_dir().join(format!("oxeylyzer-seed-{}", std::process::id()));
+        let dirs = OxeylyzerDirs::with_override(root.clone());
+
+        ensure_config(&dirs).unwrap();
+        let config = Config::with_loaded_weights(dirs.config_file()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(config.corpus, dirs.language_data_dir().join("english.json"));
+    }
 }

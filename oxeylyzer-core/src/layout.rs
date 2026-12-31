@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     adaptive::{self, AdaptiveSwaps},
+    dead::{DEAD_CHARS, DeadKeys},
     fast_layout::FastLayout,
     magic::{self, MAGIC_CHARS, MagicKey},
     *,
@@ -94,6 +95,9 @@ pub struct Layout {
     /// The letters with a key on both hands. In [`Self::keys`], the right key of each one is
     /// represented by a character of its own, see [`typed_char`](chiral::typed_char).
     pub chiral: Arc<[char]>,
+    /// The dead keys on the layout. In [`Self::keys`], each one is represented by a character from
+    /// [`DEAD_CHARS`].
+    pub dead: Arc<DeadKeys>,
 }
 
 impl Layout {
@@ -108,9 +112,56 @@ impl Layout {
         }
     }
 
-    /// Whether some characters are typed with a different key after certain other ones.
+    /// The same layout with other keys in the same places. A letter with a key on both hands is
+    /// chiral, wherever those keys were before.
+    pub fn with_keys(&self, keys: &[char]) -> Self {
+        let typed = keys.iter().map(|&c| chiral::typed_char(c, &self.chiral));
+        let mut keys = typed.collect::<Vec<_>>();
+        let chiral = chiral::mark_right_keys(&mut keys, &self.fingers).into();
+
+        Self {
+            keys: keys.into(),
+            chiral,
+            ..self.clone()
+        }
+    }
+
+    /// The first four keys of the home row and a number, then `-` and which of `m`agic,
+    /// `a`daptive, `c`hiral and `d`ead keys the layout has, if any. The number is the first one with a
+    /// name that isn't taken.
+    pub fn default_name(&self, is_taken: impl Fn(&str) -> bool) -> Option<String> {
+        let features = [
+            ('m', !self.magic.is_empty()),
+            ('a', !self.adaptive.is_empty()),
+            ('c', !self.chiral.is_empty()),
+            ('d', !self.dead.is_empty()),
+        ];
+        let features = features.iter().filter(|(_, used)| *used).map(|(c, _)| c);
+        let mut suffix = features.collect::<String>();
+        if !suffix.is_empty() {
+            suffix.insert(0, '-');
+        }
+
+        let home_row = self.shape.inner().first().copied().unwrap_or_default();
+        let keys = self.keys.iter().skip(home_row).take(4);
+        let keys = keys
+            .map(|&key| chiral::typed_char(key, &self.chiral))
+            .collect::<String>()
+            .replace('*', "-")
+            .replace(MAGIC_CHARS, "-")
+            .replace(DEAD_CHARS, "-");
+
+        (1..1000)
+            .map(|i| format!("{keys}{i}{suffix}"))
+            .find(|name| !is_taken(name))
+    }
+
+    /// Whether some characters aren't always typed with only their own key.
     pub fn has_rules(&self) -> bool {
-        !self.magic.is_empty() || !self.adaptive.is_empty() || !self.chiral.is_empty()
+        !self.magic.is_empty()
+            || !self.adaptive.is_empty()
+            || !self.chiral.is_empty()
+            || !self.dead.is_empty()
     }
 
     /// Loads a layout from a JSON file. This JSON file should use the [`Dof`](libdof::Dof) format,
@@ -162,7 +213,9 @@ impl TryFrom<Dof> for Layout {
     fn try_from(dof: Dof) -> Result<Self> {
         use libdof::prelude::{Key, SpecialKey};
 
+        let dead = DeadKeys::from_dof(&dof)?;
         let labels = dof.main_layer().keys().filter_map(Key::magic_label);
+        let labels = labels.filter(|label| dof.dead().key(label).is_none());
         let magic = magic::from_dof(labels, dof.magic())?;
         let adaptive = adaptive::from_dof(dof.adaptive())?;
 
@@ -180,7 +233,9 @@ impl TryFrom<Dof> for Layout {
                 Key::Magic { label } => magic
                     .iter()
                     .zip(MAGIC_CHARS)
-                    .find(|(key, _)| key.label == *label)
+                    .map(|(key, c)| (&key.label, c))
+                    .chain(dead.labels.iter().zip(DEAD_CHARS))
+                    .find(|(other, _)| *other == label)
                     .map_or(REPLACEMENT_CHAR, |(_, c)| c),
                 // There is no layer below the main one, and corpora use `*` for the accent key
                 Key::Transparent => '*',
@@ -192,7 +247,7 @@ impl TryFrom<Dof> for Layout {
             .main_layer()
             .keys()
             .filter_map(Key::char_output)
-            .find(|c| MAGIC_CHARS[..magic.len()].contains(c))
+            .find(|c| MAGIC_CHARS[..magic.len()].contains(c) || dead.chars().contains(c))
         {
             return Err(OxeylyzerError::ReservedCharacter(c));
         }
@@ -236,6 +291,7 @@ impl TryFrom<Dof> for Layout {
             magic,
             adaptive,
             chiral,
+            dead: dead.into(),
         })
     }
 }
@@ -252,10 +308,13 @@ impl From<Layout> for Dof {
             parsed_board,
         } = layout.metadata.as_ref().clone();
 
-        let magic_key = |c| {
-            let mut keys = layout.magic.iter().zip(MAGIC_CHARS);
-            keys.find(|(_, magic_char)| *magic_char == c)
-                .map(|(key, _)| key)
+        let label = |c| {
+            let magic = layout.magic.iter().map(|key| &key.label);
+            let dead = layout.dead.labels.iter();
+            let mut labels = magic.zip(MAGIC_CHARS).chain(dead.zip(DEAD_CHARS));
+            labels
+                .find(|(_, label_char)| *label_char == c)
+                .map(|(label, _)| label.clone())
         };
 
         let mut key_iter = layout.keys.iter();
@@ -272,10 +331,8 @@ impl From<Layout> for Dof {
                         REPEAT_KEY => Key::Special(SpecialKey::Repeat),
                         SPACE_CHAR => Key::Special(SpecialKey::Space),
                         SHIFT_CHAR => Key::Special(SpecialKey::Shift),
-                        c => match magic_key(c) {
-                            Some(key) => Key::Magic {
-                                label: key.label.clone(),
-                            },
+                        c => match label(c) {
+                            Some(label) => Key::Magic { label },
                             None => Key::Char(c),
                         },
                     })
@@ -312,6 +369,7 @@ impl From<Layout> for Dof {
             anchor,
             magic: magic::to_dof(&layout.magic),
             adaptive: adaptive::to_dof(&layout.adaptive),
+            dead: layout.dead.to_dof(),
             combos: Combos::default(),
             fingering: fingering.into(),
             fingering_name,
@@ -354,6 +412,7 @@ impl From<FastLayout> for Layout {
             magic: layout.magic,
             adaptive: layout.adaptive,
             chiral,
+            dead: layout.dead,
         }
     }
 }

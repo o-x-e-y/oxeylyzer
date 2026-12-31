@@ -4,8 +4,10 @@ on:
   push:
     tags:
       - 'v*'
-  # Builds and checks the installers without releasing them
+  # Builds and checks the installers. The tag of a release uses these, so bump the version before
+  # merging into main.
   pull_request:
+    branches: [ main ]
     paths:
       - '.github/workflows/publish-tauri.yml'
       - 'oxeylyzer-tauri/src-tauri/Cargo.toml'
@@ -17,7 +19,41 @@ permissions:
   contents: read
 
 jobs:
+  find-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: find the installers of the merged pull request
+        id: find
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version oxeylyzer-tauri/src-tauri/tauri.conf.json)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but the version is $version"
+            exit 1
+          fi
+
+          # Only if the merged code is exactly what the pull request built
+          if git diff --quiet HEAD^2 HEAD 2> /dev/null; then
+            run=$(gh run list --workflow publish-tauri.yml --event pull_request --status success \
+              --commit "$(git rev-parse HEAD^2)" --limit 1 --json databaseId --jq '.[].databaseId')
+          fi
+          echo "run: ${run:-none, building the installers}"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: find-build
+    if: needs.find-build.outputs.run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -133,27 +169,26 @@ jobs:
             ${{ env.BUNDLE }}/msi/*.msi
 
   release:
-    if: github.event_name == 'push'
-    needs: build
+    needs: [ find-build, build ]
+    if: github.event_name == 'push' && !failure() && !cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v8
         with:
           path: installers
+          run-id: ${{ needs.find-build.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: make a draft release with the installers
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(jq -r .version oxeylyzer-tauri/src-tauri/tauri.conf.json)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::the tag is $GITHUB_REF_NAME, but the version is $version"
-            exit 1
-          fi
           find installers -type f -print0 | xargs -0 gh release create "oxeylyzer-v$version" \
             --draft \
             --target "$GITHUB_SHA" \

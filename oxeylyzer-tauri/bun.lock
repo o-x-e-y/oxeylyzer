@@ -8,7 +8,7 @@
         "@tauri-apps/api": "^2",
         "@tauri-apps/plugin-opener": "^2",
         "@thisbeyond/solid-dnd": "^0.7.5",
-        "libdof": "^0.25.0",
+        "libdof": "^0.27.0",
         "solid-js": "^1.9.3",
       },
       "devDependencies": {
@@ -473,7 +473,7 @@
 
     "levn": ["levn@0.4.1", "", { "dependencies": { "prelude-ls": "^1.2.1", "type-check": "~0.4.0" } }, "sha512-+bT2uH4E5LGE7h/n3evcS/sQlJXCpIp6ym8OWJ5eV6+67Dsql/LaaT7qJBAt2rzfoa/5QBGBhxDix1dMt2kQKQ=="],
 
-    "libdof": ["libdof@0.25.0", "", {}, "sha512-JzoFjPxhYAKe1Jm+7iNdDdg9BWdyJGMO88k8qwYQ9nt/jyN8XzV4WJReU/0a3882vdeQzemlyn3JJFdq4gpYHQ=="],
+    "libdof": ["libdof@0.27.0", "", {}, "sha512-7GM8TfuTweRPEiS8USKvFY5Z/D7/d4g2N5Otg+6buqSPHjtTgE08Vv6U7EYLRrtrGagY5dt33CCvbMCjikI/uA=="],
 
     "lightningcss": ["lightningcss@1.32.0", "", { "dependencies": { "detect-libc": "^2.0.3" }, "optionalDependencies": { "lightningcss-android-arm64": "1.32.0", "lightningcss-darwin-arm64": "1.32.0", "lightningcss-darwin-x64": "1.32.0", "lightningcss-freebsd-x64": "1.32.0", "lightningcss-linux-arm-gnueabihf": "1.32.0", "lightningcss-linux-arm64-gnu": "1.32.0", "lightningcss-linux-arm64-musl": "1.32.0", "lightningcss-linux-x64-gnu": "1.32.0", "lightningcss-linux-x64-musl": "1.32.0", "lightningcss-win32-arm64-msvc": "1.32.0", "lightningcss-win32-x64-msvc": "1.32.0" } }, "sha512-NXYBzinNrblfraPGyrbPoD19C1h9lfI/1mzgWYvXUTe414Gz/X1FD2XBZSZM7rRTrMA8JL3OtAaGifrIKhQ5yQ=="],
 

@@ -6,7 +6,10 @@
 //! Changing a rule changes the n-gram counts, so every search has its own copy of those. What a
 //! change does to the score is looked up from counts in [`RuleIndex`], see [`State::gain`].
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use itertools::Itertools;
 use libdof::prelude::{Finger, Hand};
@@ -114,6 +117,8 @@ pub struct MagicSearch {
     pub perturb_swaps: usize,
     /// The amount of times to perturb and climb again.
     pub rounds: usize,
+    /// Once this is set, a search returns the best layout it found so far.
+    pub cancelled: Arc<AtomicBool>,
 }
 
 impl MagicSearch {
@@ -125,6 +130,12 @@ impl MagicSearch {
         max_rules: Option<usize>,
         max_swaps: Option<usize>,
     ) -> Result<Self> {
+        if !layout.dead.is_empty() {
+            return Err(OxeylyzerError::UnsupportedWithDeadKeys(
+                "a search for magic rules or adaptive swaps",
+            ));
+        }
+
         let without_rules = layout
             .magic
             .iter()
@@ -247,7 +258,7 @@ impl MagicSearch {
         let data = &analyzer.data;
         let common_count = data.char_total / RARE_PAIR_FRACTION;
         let letters = chiral.letters(len);
-        let index = RuleIndex::new(&context_counts, chars.into(), &letters, common_count)?;
+        let index = RuleIndex::new(&context_counts, chars.into(), &letters, common_count);
         let common_pairs = index.common_pairs();
         let common_pair_counts = common_pairs
             .iter()
@@ -291,6 +302,7 @@ impl MagicSearch {
                 (None, None) => DEFAULT_ROUNDS_WITH_FIXED_RULES,
                 _ => DEFAULT_ROUNDS,
             },
+            cancelled: Arc::default(),
         })
     }
 
@@ -365,6 +377,9 @@ impl Engine for MagicSearch {
 
         let mut best = state.save();
         for _ in 0..self.rounds {
+            if state.is_cancelled() {
+                return state.into_layout();
+            }
             state.perturb(&swaps, self.perturb_swaps, &mut rng);
             // Every state that a climb has been in leads to one that wasn't better than the best
             let is_new = state.climb_to_new(&swaps);
@@ -952,9 +967,15 @@ impl<'a> State<'a> {
         self.try_all_rules();
         self.climb(swaps);
 
-        while self.improve_with_any_swap(swaps) || self.improve_with_other_defaults(swaps) {
+        while !self.is_cancelled()
+            && (self.improve_with_any_swap(swaps) || self.improve_with_other_defaults(swaps))
+        {
             self.climb(swaps);
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.search.cancelled.load(Ordering::Relaxed)
     }
 
     /// Tries changing rules and swaps with every default for chiral keys. Returns whether that
@@ -1145,7 +1166,7 @@ impl<'a> State<'a> {
         mut should_continue: impl FnMut(&mut Self, usize) -> bool,
     ) -> bool {
         loop {
-            if !should_continue(self, 0) {
+            if self.is_cancelled() || !should_continue(self, 0) {
                 return false;
             }
             let no_better_swap = match self.climb_swaps(swaps, &mut should_continue) {
@@ -1216,10 +1237,11 @@ impl<'a> State<'a> {
                 return true;
             }
         } else {
-            while self.improve_rules()
-                || self.move_rule()
-                || self.replace_rule()
-                || self.improve_swaps()
+            while !self.is_cancelled()
+                && (self.improve_rules()
+                    || self.move_rule()
+                    || self.replace_rule()
+                    || self.improve_swaps())
             {
                 any_changed = true;
             }
@@ -1298,6 +1320,9 @@ impl<'a> State<'a> {
         let mut best = (0, None);
 
         for swap in self.rules.swaps.clone() {
+            if self.is_cancelled() {
+                return false;
+            }
             let removal = [Change::RemoveSwap(swap)];
             let loss = self.gain(&removal);
 
@@ -2621,7 +2646,7 @@ fn add_products(totals: &mut [f32], costs: &[(usize, f32)], counts: &[f32], stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generate::test_util;
+    use crate::{corpus_cleaner::CorpusCleaner, data::Data, generate::test_util, weights::Config};
 
     /// Only does one round, so tests don't take too long.
     fn search(layout: &Layout, max_rules: Option<usize>, max_swaps: Option<usize>) -> MagicSearch {
@@ -2730,7 +2755,7 @@ mod tests {
                     let change = RuleChange {
                         key: pick(&[0, 1, 2, 3]) as usize % state.rules.magic.len(),
                         from: pick(from),
-                        to: Some(pick(to)).filter(|_| pick(&[0, 1, 2, 3]) != 0),
+                        to: (pick(&[0, 1, 2, 3]) != 0).then_some(pick(to)),
                     };
                     if state.rules.is_unambiguous(change)
                         && state.rules.magic[change.key][change.from as usize] != change.to
@@ -3354,6 +3379,34 @@ mod tests {
             assert_eq!(generated.keys[2], opal.keys[2]);
             assert_eq!(generated.keys[10], opal.keys[10]);
         }
+    }
+
+    #[test]
+    fn layouts_for_a_mix_have_the_same_score_when_analyzed() {
+        let text = "der schnelle braune fuchs springt über den faulen hund ".repeat(500);
+        let other = text.replace(' ', "␣").as_str().into();
+        let cleaner = CorpusCleaner::builder().with_chars('a'..='z').build();
+        let path = concat!(
+            std::env!("CARGO_MANIFEST_DIR"),
+            "/../static/text/monkeyracer/mr.txt"
+        );
+        let monkeyracer = Data::from_paths(&[path], "monkeyracer", &cleaner).unwrap();
+        let mix = Data::mix(&[(monkeyracer, 2.0), (other, 1.0)]).unwrap();
+        let analyzer = Oxeylyzer::new(mix, Config::with_defaults());
+
+        let opal = test_util::opal();
+        let search = MagicSearch::new(&analyzer, &opal, Some(5), Some(2)).unwrap();
+        let layout = search.analyzer.fast_layout(&opal, &[]);
+        let swaps = Swaps::from(filtered_swaps(&layout, &[]));
+        let mut state = State::new(&search, layout);
+        state.climb_to_new(&swaps);
+        state.finish(&swaps);
+        let score = state.score();
+
+        let generated = Layout::from(state.into_layout());
+        let fresh = analyzer.for_layout(&generated).unwrap();
+        let generated = fresh.fast_layout(&generated, &[]);
+        assert_eq!(fresh.initialize_cache(&generated).total_score(), score);
     }
 
     #[test]

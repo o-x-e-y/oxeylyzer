@@ -55,6 +55,7 @@ The root `Cargo.toml` is both the workspace manifest and the binary crate; the b
 Raw text files (static/text/<lang>/)
   → CorpusCleaner (corpus_cleaner.rs, rules from corpus_config/*.toml)
   → Data (data.rs) — character / bigram / trigram counts, serialized as JSON
+  → Data::mix / Data::capped (data/mix.rs) — optional mix of languages, and at most 2 billion characters
   → AnalyzerData (analyzer_data.rs) — pre-weighted flat arrays (i64), baked from Data + Config
   → Oxeylyzer (generate.rs) — holds AnalyzerData + per-char trigram groups, entry point for scoring/generation
 ```
@@ -74,13 +75,17 @@ Scoring is integer-only (`i64`). Weights are scaled by 100× at startup and bake
 - `per_char_trigrams: HashMap<[u8; 2], TrigramData>` — trigrams grouped by character pair so a swap only re-evaluates the ~1% of trigrams that could have changed.
 - `trigram_patterns: Arc<[TrigramPattern; 1000]>` — lookup table: `finger_a * 100 + finger_b * 10 + finger_c → TrigramPattern`. Zero branching.
 
-### Magic keys, adaptive swaps and chiral keys
+### Magic keys, adaptive swaps, chiral keys and dead keys
 
-The key that types a character is a function of that character and the one before it (`KeyTable` in `magic.rs`). `Oxeylyzer::for_layout` rewrites the corpus counts into key press counts for a layout with `ContextCounts`, exactly, and scoring doesn't know about any of it. See `docs/magic-keys.md`, `docs/adaptive-swaps.md`, `docs/chiral-keys.md` and `docs/generation-speed.md`. After changing anything in generation, compare with a reference checkout: `oxeylyzer-bench/verify-magic.sh` and `verify-rules.sh`.
+The key that types a character is a function of that character and the one before it (`KeyTable` in `magic.rs`). `Oxeylyzer::for_layout` rewrites the corpus counts into key press counts for a layout with `ContextCounts`, exactly, and scoring doesn't know about any of it. Dead keys (`dead.rs`) type one character with up to three presses, which is exact except for the longer skipgrams. See `docs/magic-keys.md`, `docs/adaptive-swaps.md`, `docs/chiral-keys.md`, `docs/dead-keys.md` and `docs/generation-speed.md`. After changing anything in generation, compare with a reference checkout: `oxeylyzer-bench/verify-magic.sh` and `verify-rules.sh`.
 
 ### Generation algorithm
 
 `Oxeylyzer::generate_n_iter(n, basis)` → Rayon parallel iterator. Each task: randomly shuffle unpinned keys → greedy hill-climb via `best_swap_cached` until no improving swap exists (up to 200 swaps). All shared data is `Arc`-wrapped; no locks needed.
+
+### Shared by the REPL and the GUI
+
+Both have to give the same results, and the REPL leads. `Oxeylyzer::prepare` gives the analyzer and `FastLayout` for a layout with any rules, `rule_usage.rs` how much those rules are used, `generate/search.rs` generates from any base layout, and `oxeylyzer-repl/src/languages.rs` loads and mixes languages. The test `everything_is_the_same_as_in_the_repl` in the Tauri crate compares them, for all layouts in a data folder with `OXEYLYZER_PARITY_DATA=<folder>`.
 
 ### Search algorithms (`Engine` trait)
 

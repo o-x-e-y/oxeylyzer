@@ -7,10 +7,11 @@ use nanorand::WyRand;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use crate::adaptive::AdaptiveSwaps;
-use crate::analyzer_data::AnalyzerData;
+use crate::analyzer_data::{AnalyzerData, Counts};
 use crate::char_mapping::CharMapping;
 use crate::chiral::{ChiralKeys, right_key};
 use crate::data::Data;
+use crate::dead::{DEAD_CHARS, DeadKeys};
 use crate::fast_layout::*;
 use crate::generate::climber::Climber;
 use crate::generate::swap_table::PatternScores;
@@ -19,7 +20,7 @@ use crate::magic::{ContextCounts, KeyTable, MAGIC_CHARS, MagicKey};
 use crate::trigram_patterns::{TrigramPattern, get_trigram_combinations};
 use crate::utility::random_seed;
 use crate::weights::{AnalyzerWeights, Config, Weights};
-use crate::{OxeylyzerError, Result};
+use crate::{OxeylyzerError, REPEAT_KEY, Result, SHIFT_CHAR, SPACE_CHAR};
 
 /// Data structure for holding character frequencies.
 ///
@@ -246,7 +247,12 @@ pub struct Oxeylyzer {
     magic: Arc<[MagicKey]>,
     adaptive: Arc<AdaptiveSwaps>,
     chiral_defaults: Vec<Hand>,
+    dead: Arc<DeadKeys>,
+    /// The score for all presses that dead keys add, see [`Self::with_dead_keys`].
+    pub(crate) extra_presses_score: i64,
     context_counts: Option<Arc<ContextCounts>>,
+    /// The languages in a mix because of which there are no `context_counts`.
+    missing_context: Vec<String>,
 }
 
 impl Oxeylyzer {
@@ -260,8 +266,10 @@ impl Oxeylyzer {
     /// let oxeylyzer = Oxeylyzer::new(data, config);
     /// assert_eq!(oxeylyzer.language, "");
     /// ```
-    pub fn new(mut data: Data, config: Config) -> Self
+    pub fn new(data: Data, config: Config) -> Self
 where {
+        let mut data = data.capped();
+        let missing_context = std::mem::take(&mut data.missing_context);
         let context_data = Data {
             chars: data.chars.clone(),
             bigrams: data.bigrams.clone(),
@@ -273,14 +281,17 @@ where {
         let data = AnalyzerData::new(data, &config.weights);
         let context_counts = ContextCounts::new(&context_data, &data.mapping).map(Arc::new);
 
-        Self::from_analyzer_data(
-            data,
-            config.weights,
-            config.trigram_precision,
-            Default::default(),
-            Default::default(),
-            context_counts,
-        )
+        Self {
+            missing_context,
+            ..Self::from_analyzer_data(
+                data,
+                config.weights,
+                config.trigram_precision,
+                Default::default(),
+                Default::default(),
+                context_counts,
+            )
+        }
     }
 
     fn from_analyzer_data(
@@ -310,7 +321,10 @@ where {
             magic,
             adaptive,
             chiral_defaults: Vec::new(),
+            dead: Default::default(),
+            extra_presses_score: 0,
             context_counts,
+            missing_context: Vec::new(),
         }
     }
 
@@ -338,6 +352,9 @@ where {
     /// characters that don't come after a key on either hand, it uses the key that gives the layout
     /// the best score.
     pub fn for_layout(&self, layout: &Layout) -> Result<Self> {
+        if !layout.dead.is_empty() {
+            return self.with_dead_keys(layout);
+        }
         if layout.chiral.is_empty() {
             return self.with_rules(&layout.magic, &layout.adaptive);
         }
@@ -375,6 +392,58 @@ where {
         Ok(best.expect("there is always at least one combination").1)
     }
 
+    /// The analyzer for the rules of a layout, and the layout for that analyzer.
+    pub fn prepare(self: &Arc<Self>, layout: &Layout) -> Result<(Arc<Self>, FastLayout)> {
+        // Layouts with a letter on both hands also have to work with language data from before
+        // chiral keys were supported
+        if !layout.chiral.is_empty() && !self.supports_rules() {
+            return self.prepare(&layout.without_chiral());
+        }
+
+        let analyzer = match layout.has_rules() {
+            false => self.clone(),
+            true => Arc::new(self.for_layout(layout)?),
+        };
+        let fast_layout = analyzer.fast_layout(layout, &[]);
+
+        Ok((analyzer, fast_layout))
+    }
+
+    /// [`Self::for_layout`] for layouts with dead keys.
+    ///
+    /// An extra press also adds a trigram. All of those count as if they subtract the best possible
+    /// trigram, so that pressing more keys never makes a score better because of the added trigram.
+    fn with_dead_keys(&self, layout: &Layout) -> Result<Self> {
+        let Layout {
+            magic,
+            adaptive,
+            dead,
+            ..
+        } = layout;
+        if !layout.chiral.is_empty() {
+            return Err(OxeylyzerError::UnsupportedWithDeadKeys(
+                "a letter that has a key on both hands",
+            ));
+        }
+
+        let context_counts = self.context_counts()?;
+        let mut mapping = context_counts.key_mapping(magic, adaptive, &[])?;
+        dead.add_to(&mut mapping)?;
+        let chiral = ChiralKeys::new(&mapping, &[]);
+        let keys = KeyTable::new(&mapping, magic, adaptive, &chiral);
+
+        let counts = context_counts.key_presses_with_dead_keys(&mapping, &keys, dead);
+        let extra_presses = counts.chars.iter().sum::<i64>() - context_counts.char_total();
+        let patterns = self.trigram_patterns.iter();
+        let best_trigram = patterns.map(|p| self.pattern_weight(*p)).max();
+
+        Ok(Self {
+            dead: dead.clone(),
+            extra_presses_score: -extra_presses * best_trigram.unwrap_or(0).max(0),
+            ..self.with_counts(counts, mapping, magic, adaptive)
+        })
+    }
+
     pub(crate) fn with_key_table(
         &self,
         context_counts: &ContextCounts,
@@ -384,6 +453,17 @@ where {
         adaptive: &Arc<AdaptiveSwaps>,
     ) -> Self {
         let counts = context_counts.key_presses(keys);
+
+        self.with_counts(counts, mapping, magic, adaptive)
+    }
+
+    fn with_counts(
+        &self,
+        counts: Counts,
+        mapping: CharMapping,
+        magic: &Arc<[MagicKey]>,
+        adaptive: &Arc<AdaptiveSwaps>,
+    ) -> Self {
         let data = self.data.with_counts(counts, mapping, &self.config_weights);
 
         Self::from_analyzer_data(
@@ -407,9 +487,21 @@ where {
     }
 
     pub(crate) fn context_counts(&self) -> Result<&Arc<ContextCounts>> {
-        self.context_counts
-            .as_ref()
-            .ok_or_else(|| OxeylyzerError::MissingContextNgrams(self.language.clone()))
+        self.context_counts.as_ref().ok_or_else(|| {
+            OxeylyzerError::MissingContextNgrams(match self.missing_context.as_slice() {
+                [] => vec![self.language.clone()],
+                languages => languages.to_vec(),
+            })
+        })
+    }
+
+    /// How many of all bigrams are the same character twice.
+    pub fn sfr(&self) -> f64 {
+        let total = (0..self.data.len() as u8)
+            .map(|u| self.data.get_bigram_u([u, u]))
+            .sum::<i64>();
+
+        total as f64 / self.data.bigram_total as f64
     }
 
     /// The magic keys this analyzer was made for.
@@ -426,6 +518,44 @@ where {
     /// the previous character isn't on either hand.
     pub fn chiral_defaults(&self) -> &[Hand] {
         &self.chiral_defaults
+    }
+
+    /// The dead keys this analyzer was made for.
+    pub fn dead(&self) -> &Arc<DeadKeys> {
+        &self.dead
+    }
+
+    /// How often the dead key at `index` is pressed, as a fraction of all typed characters.
+    pub fn dead_usage(&self, index: usize) -> f64 {
+        self.data.get_char(DEAD_CHARS[index]) as f64 / self.data.char_total as f64
+    }
+
+    /// How often a character is typed with a dead key, as a fraction of all typed characters.
+    pub fn typed_with_dead_key(&self, c: char) -> Result<f64> {
+        let context_counts = self.context_counts()?;
+        let magic_rules = self.magic.iter().flat_map(|key| &key.rules);
+        let with_magic = magic_rules
+            .filter(|(_, to)| **to == c)
+            .map(|(from, _)| context_counts.bigram(*from, c))
+            .sum::<i64>();
+        let count = context_counts.char(c) - with_magic;
+
+        Ok(count as f64 / self.data.char_total as f64)
+    }
+
+    /// The characters that the layout has no way to type, with how often they are used as a fraction
+    /// of all typed characters. Most used first, and without space and shift.
+    pub fn untypable(&self, layout: &FastLayout) -> Vec<(char, f64)> {
+        let known = [SPACE_CHAR, SHIFT_CHAR, REPEAT_KEY];
+        let counts = (1..self.data.len() as u8)
+            .filter(|u| !layout.keys.contains(u))
+            .map(|u| (self.mapping.get_c(u), self.data.get_char_u(u)))
+            .filter(|(c, count)| *count > 0 && !known.contains(c));
+
+        counts
+            .sorted_by_key(|(c, count)| (std::cmp::Reverse(*count), *c))
+            .map(|(c, count)| (c, count as f64 / self.data.char_total as f64))
+            .collect()
     }
 
     /// How often the magic key at `index` is pressed, as a fraction of all key presses.
@@ -519,16 +649,19 @@ where {
             magic: layout.magic.clone(),
             adaptive: layout.adaptive.clone(),
             chiral: layout.chiral.clone(),
+            dead: layout.dead.clone(),
         }
     }
 
-    /// The mapping with the magic and swapped keys of the layout. If this analyzer wasn't made
+    /// The mapping with the magic, swapped and dead keys of the layout. If this analyzer wasn't made
     /// for them, they would be lost when turning the layout back into a [`Layout`] otherwise.
     fn mapping_for(&self, layout: &Layout) -> Arc<CharMapping> {
         let magic_chars = MAGIC_CHARS[..layout.magic.len()].iter().copied();
         let swapped = layout.adaptive.values().flatten().flatten().copied();
+        let dead = layout.dead.chars().iter().copied();
         let missing = magic_chars
             .chain(swapped)
+            .chain(dead)
             .filter(|c| self.mapping.get_u(*c) == 0)
             .collect::<Vec<_>>();
 
@@ -756,7 +889,7 @@ where {
         let pinky_ring = self.pinky_ring_score(layout);
         let trigram_score = self.trigram_score_iter(layout, self.data.gen_trigrams());
 
-        trigram_score + fspeed_usage + pinky_ring
+        trigram_score + fspeed_usage + pinky_ring + self.extra_presses_score
     }
 
     /// Calculates the total score for a given layout.
@@ -788,7 +921,7 @@ where {
         let trigram_score = self.trigram_score_iter(layout, trigram_iter);
         let stretch_score = self.stretch_score(layout);
 
-        trigram_score + stretch_score + fspeed_usage + pinky_ring
+        trigram_score + stretch_score + fspeed_usage + pinky_ring + self.extra_presses_score
     }
 
     /// Groups trigrams by pairs of these characters, so a swap only has to look at the trigrams
@@ -1066,7 +1199,7 @@ where {
         res.trigrams_total = self.trigram_score_iter(
             layout,
             self.data.gen_trigrams().iter().take(self.trigram_precision),
-        );
+        ) + self.extra_presses_score;
 
         res
     }
@@ -1365,6 +1498,8 @@ pub mod depth;
 
 /// Searches for magic rules and key positions at the same time.
 pub mod magic_search;
+
+pub mod search;
 
 mod climber;
 mod rule_index;
