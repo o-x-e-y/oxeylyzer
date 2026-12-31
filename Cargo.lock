@@ -3122,6 +3122,7 @@ version = "0.3.2"
 dependencies = [
  "directories",
  "oxeylyzer-core",
+ "serde_json",
  "thiserror 2.0.18",
  "toml 0.9.12+spec-1.1.0",
  "ureq",

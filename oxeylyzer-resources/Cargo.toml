@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 directories = { workspace = true }
 oxeylyzer-core = { path = "../oxeylyzer-core" }
+serde_json = { workspace = true }
 toml = { workspace = true }
 ureq = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
